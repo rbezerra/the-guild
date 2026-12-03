@@ -1,0 +1,207 @@
+#!/usr/bin/env node
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { cleanupDockerContainers, killProcessTree } from "../src/core/process.mjs";
+import { writeState } from "../src/core/store.mjs";
+import { runBardCommand } from "../src/commands/bard.mjs";
+import { runDoctorCommand } from "../src/commands/doctor.mjs";
+import { runQuestCommand } from "../src/commands/quest.mjs";
+
+const DEFAULT_GUILD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+export const CLI_PARSE_OPTIONS = {
+  strict: true,
+  allowPositionals: true,
+  options: {
+    "with-paladin": { type: "boolean" },
+    "re-audit": { type: "boolean" },
+    "allow-open-checkpoints": { type: "boolean" },
+    force: { type: "boolean" },
+    "to-base": { type: "boolean" },
+    verbose: { type: "boolean" },
+    help: { type: "boolean", short: "h" },
+    repo: { type: "string" },
+    config: { type: "string" },
+    issue: { type: "string" },
+    lenses: { type: "string" },
+    branch: { type: "string" },
+    adapter: { type: "string" },
+    model: { type: "string" },
+    effort: { type: "string" },
+    "grant-retries": { type: "string" },
+    lang: { type: "string" },
+  },
+};
+
+export function parseGuildCliArgs(argv) {
+  return parseArgs({
+    args: argv,
+    ...CLI_PARSE_OPTIONS,
+  });
+}
+
+export function formatHelpText() {
+  return [
+    "The Guild — Agent-Agnostic Software Factory",
+    "",
+    "Usage:",
+    "  guild doctor [--repo <path-or-name> | --config <path>] [--verbose]",
+    "  guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-paladin] [--adapter <name>] [--model <name>] [--effort <level>] [--verbose]",
+    "  guild quest revise <quest-id> [--re-audit] [--verbose]",
+    "  guild quest approve <quest-id> [--with-paladin] [--allow-open-checkpoints] [--force] [--verbose]",
+    "  guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--verbose]",
+    "  guild quest status [<quest-id>]",
+    "  guild quest abort <quest-id> [--to-base]",
+    "  guild bard <quest-id> [--lang pt-BR|en] [--verbose]",
+    "",
+    "Exit Codes:",
+    "  0  Success / Checkpoint 1 or 2 pause",
+    "  1  CLI usage or unrecoverable failure",
+    "  2  PAUSED_QUOTA",
+    "  3  BLOCKED_DM",
+    "",
+  ].join("\n");
+}
+
+/**
+ * Creates a re-entrant-safe SIGINT/SIGTERM cleanup handler that kills active child process trees,
+ * cleans up quest-labeled Docker containers, flushes active quest state, and exits with 130.
+ */
+export function createSignalHandler(signalContext, {
+  killTree = killProcessTree,
+  cleanupDocker = cleanupDockerContainers,
+  flushState = writeState,
+  exitFn = (code) => process.exit(code),
+} = {}) {
+  let handling = false;
+
+  return async function handleSignal() {
+    if (handling) {
+      return;
+    }
+    handling = true;
+
+    try {
+      const pids = signalContext?.activePids ? [...signalContext.activePids] : [];
+      if (pids.length > 0) {
+        await Promise.allSettled(pids.map((pid) => killTree(pid)));
+      }
+      if (signalContext?.activeQuestId) {
+        await cleanupDocker(signalContext.activeQuestId).catch(() => {});
+      }
+      if (signalContext?.activeQuestDir && signalContext?.activeState) {
+        try {
+          signalContext.activeState.updatedAt = new Date().toISOString();
+          flushState(signalContext.activeQuestDir, signalContext.activeState);
+        } catch {
+          // Best-effort state flush on interrupt
+        }
+      }
+      if (typeof signalContext?.releaseLock === "function") {
+        try {
+          signalContext.releaseLock();
+        } catch {
+          // Best-effort lock release on interrupt
+        }
+      }
+    } finally {
+      exitFn(130);
+    }
+  };
+}
+
+export async function runGuildCli(argv = process.argv.slice(2), {
+  guildRoot = DEFAULT_GUILD_ROOT,
+  stdin = process.stdin,
+  stdout = process.stdout,
+  stderr = process.stderr,
+} = {}) {
+  let parsed;
+  try {
+    parsed = parseGuildCliArgs(argv);
+  } catch (err) {
+    stderr.write(`Argument error: ${err.message}\n`);
+    stderr.write(formatHelpText());
+    return 1;
+  }
+
+  const { values, positionals } = parsed;
+  if (values.help || positionals.length === 0 || positionals[0] === "help") {
+    stdout.write(formatHelpText());
+    return 0;
+  }
+
+  const signalContext = {
+    activePids: new Set(),
+    activeQuestId: null,
+    activeQuestDir: null,
+    activeState: null,
+    releaseLock: null,
+  };
+
+  const onSignal = createSignalHandler(signalContext);
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  const command = positionals[0];
+  try {
+    if (command === "doctor") {
+      const res = await runDoctorCommand({ guildRoot, values, stdout, stderr });
+      return res.exitCode;
+    }
+    if (command === "quest") {
+      const res = await runQuestCommand({
+        guildRoot,
+        positionals,
+        values,
+        stdin,
+        stdout,
+        stderr,
+        signalContext,
+      });
+      return res.exitCode;
+    }
+    if (command === "bard") {
+      const res = await runBardCommand({
+        guildRoot,
+        positionals,
+        values,
+        stdout,
+        stderr,
+      });
+      return res.exitCode;
+    }
+
+    stderr.write(`Unknown command "${command}". Run "guild --help" for usage.\n`);
+    return 1;
+  } catch (err) {
+    stderr.write(`Error: ${err?.message || String(err)}\n`);
+    return 1;
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  }
+}
+
+function isExecutedDirectly() {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    const selfPath = fs.realpathSync(fileURLToPath(import.meta.url));
+    const entryPath = fs.realpathSync(process.argv[1]);
+    return process.platform === "win32"
+      ? selfPath.toLowerCase() === entryPath.toLowerCase()
+      : selfPath === entryPath;
+  } catch {
+    return false;
+  }
+}
+
+if (isExecutedDirectly()) {
+  const exitCode = await runGuildCli(process.argv.slice(2));
+  process.exitCode = exitCode;
+}

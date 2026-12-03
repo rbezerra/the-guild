@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "defaultAdapter": "agy",
+  "model": null,
+  "effort": null,
+  "secretEnvVars": [],
+  "adapters": {
+    "agy": {
+      "binaryPath": null
+    }
+  },
+  "repos": {
+    "ticket-rush": {
+      "repoPath": "<local-checkout-path>",
+      "gitGlobalArgs": ["-c", "http.sslBackend=schannel"]
+    }
+  }
+}

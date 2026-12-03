@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "name": "ticket-rush",
+  "baseBranch": "main",
+  "branchTemplate": "feature/issue-{issue_number}-{slug}",
+  "commitStyle": "conventional",
+  "defaultLenses": ["zoom-out", "design", "readiness"],
+  "paladinEnabled": false,
+  "contextFiles": [
+    "AGENTS.md",
+    "docs/2026-11-25-ticket-rush-design.md",
+    "docs/plans/2026-11-25-ticket-rush-implementation-plan.md",
+    "docs/notes/progress.md"
+  ],
+  "protectedPaths": [
+    ".github/workflows/**",
+    "docker-compose*.yml",
+    "**/Dockerfile*",
+    "Makefile",
+    "scripts/**",
+    "docs/notes/**"
+  ],
+  "testFilePatterns": ["api/test/**", "*_test.exs"],
+  "retryLimits": {
+    "spec": 5,
+    "gauntlet": 3,
+    "paladin": 2,
+    "maxArtificerAttempts": 5
+  },
+  "timeoutsSec": {
+    "sage": 300,
+    "goldfish": 240,
+    "artificer": 600,
+    "paladin": 240,
+    "gauntlet": 300,
+    "bard": 240
+  },
+  "gauntlet": {
+    "preflightCmd": ["docker", "compose", "exec", "-T", "db", "pg_isready", "-U", "postgres"],
+    "commands": [
+      {
+        "name": "test",
+        "cmd": ["docker", "compose", "run", "--rm", "-e", "MIX_ENV=test", "api", "mix", "test"],
+        "required": true,
+        "continueOnFail": true
+      },
+      {
+        "name": "compile-strict",
+        "cmd": ["docker", "compose", "run", "--rm", "-e", "MIX_ENV=test", "api", "mix", "compile", "--warnings-as-errors"],
+        "required": true
+      },
+      {
+        "name": "format-check",
+        "cmd": ["docker", "compose", "run", "--rm", "api", "mix", "format", "--check-formatted"],
+        "required": false
+      }
+    ]
+  }
+}

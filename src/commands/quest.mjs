@@ -1,0 +1,301 @@
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline/promises";
+import { resolveConfig } from "../config/manifest.mjs";
+import * as defaultGithub from "../core/github.mjs";
+import { findQuestDir, listQuests, readState } from "../core/store.mjs";
+import {
+  abortQuest,
+  approveSpec,
+  reviseSpec,
+  resumeQuest,
+  startQuest,
+} from "../fsm/engine.mjs";
+
+export function mapStateToExitCode(stateName) {
+  if (stateName === "PAUSED_QUOTA") return 2;
+  if (stateName === "BLOCKED_DM") return 3;
+  if (stateName === "FAILED") return 1;
+  return 0;
+}
+
+async function promptIssueSelection({ repoPath, github, stdin, stdout }) {
+  const issues = await github.listOpenIssues(repoPath);
+  if (!Array.isArray(issues) || issues.length === 0) {
+    throw new Error("No open GitHub issues found for this repository.");
+  }
+
+  stdout.write("Open GitHub Issues:\n");
+  for (let i = 0; i < issues.length; i += 1) {
+    const issue = issues[i];
+    const labels = issue.labels?.length ? ` [${issue.labels.join(", ")}]` : "";
+    stdout.write(`  ${i + 1}) #${issue.number} ${issue.title}${labels}\n`);
+  }
+
+  const rl = readline.createInterface({ input: stdin, output: stdout });
+  try {
+    const answer = (await rl.question("Select issue (list number or #issue): ")).trim();
+    if (!answer) {
+      throw new Error("No issue selected.");
+    }
+    if (answer.startsWith("#")) {
+      const issueNum = Number.parseInt(answer.slice(1), 10);
+      const found = issues.find((iss) => iss.number === issueNum);
+      if (!found) {
+        throw new Error(`Issue #${issueNum} is not in the open issues list.`);
+      }
+      return found.number;
+    }
+    const num = Number.parseInt(answer, 10);
+    if (!Number.isInteger(num) || num <= 0) {
+      throw new Error(`Invalid selection: "${answer}"`);
+    }
+    if (num <= issues.length) {
+      return issues[num - 1].number;
+    }
+    const byIssueNumber = issues.find((iss) => iss.number === num);
+    if (byIssueNumber) {
+      return byIssueNumber.number;
+    }
+    throw new Error(`Selection "${answer}" did not match any listed issue.`);
+  } finally {
+    rl.close();
+  }
+}
+
+function formatDuration(createdAt, updatedAt) {
+  const start = Date.parse(createdAt);
+  const end = Date.parse(updatedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) {
+    return "unknown";
+  }
+  const sec = Math.floor((end - start) / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  return `${min}m ${remSec}s`;
+}
+
+function printQuestList(quests, stdout) {
+  if (quests.length === 0) {
+    stdout.write("No quests found.\n");
+    return;
+  }
+  stdout.write("Quests:\n");
+  for (const q of quests) {
+    stdout.write(`- ${q.questId} | ${q.repoSlug} | ${q.state} | ${q.updatedAt}\n`);
+  }
+}
+
+function printQuestDetail(questDir, state, stdout) {
+  const revKey = String(state.specRevision ?? 1);
+  const substeps = state.substeps?.[revKey] ?? {};
+  const completedLenses = Object.keys(substeps.lenses ?? {});
+  const elapsed = formatDuration(state.createdAt, state.updatedAt);
+
+  stdout.write(`Quest: ${state.questId}\n`);
+  stdout.write(`Repo: ${state.repoSlug}\n`);
+  stdout.write(`State: ${state.state}\n`);
+  stdout.write(`Adapter: ${state.adapter ?? "default"} (model=${state.model ?? "default"}, effort=${state.effort ?? "default"})\n`);
+  stdout.write(`Branch: ${state.branchName} (base=${state.baseBranch})\n`);
+  stdout.write(`Spec Revision: ${state.specRevision} (mode=${substeps.mode ?? "none"}, lenses=${completedLenses.join(", ") || "none"})\n`);
+  stdout.write(
+    `Retries: spec=${state.retryCounts?.spec ?? 0}, artificer=${state.retryCounts?.artificerAttempts ?? 0}, gauntlet=${state.retryCounts?.gauntlet ?? 0}, paladin=${state.retryCounts?.paladin ?? 0}\n`
+  );
+  stdout.write(`Elapsed: ${elapsed}\n`);
+  if (state.pr?.url) {
+    stdout.write(`PR: #${state.pr.number} (${state.pr.state}) ${state.pr.url}\n`);
+  }
+  if (state.escalation?.reason) {
+    stdout.write(`Escalation: [${state.escalation.failedState}] ${state.escalation.reason}\n`);
+  }
+  stdout.write(`Quest Dir: ${questDir}\n`);
+  stdout.write(`Spec Path: ${path.join(questDir, "spec.md")}\n`);
+  stdout.write(`Chronicle: ${path.join(questDir, "events.jsonl")}\n`);
+  stdout.write(`Artifacts: ${path.join(questDir, "artifacts")}\n`);
+  stdout.write(`Logs: ${path.join(questDir, "logs")}\n`);
+}
+
+/**
+ * Executes `guild quest <start|revise|approve|resume|status|abort>` subcommands.
+ */
+export async function runQuestCommand({
+  guildRoot,
+  positionals = [],
+  values = {},
+  stdin = process.stdin,
+  stdout = process.stdout,
+  stderr = process.stderr,
+  isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY),
+  github = defaultGithub,
+  signalContext = null,
+} = {}) {
+  const subcommand = positionals[1];
+
+  if (subcommand === "start") {
+    let issueNumber;
+    if (values.issue !== undefined) {
+      issueNumber = Number(values.issue);
+      if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+        stderr.write(`Invalid --issue "${values.issue}": expected a positive integer.\n`);
+        return { exitCode: 1 };
+      }
+    } else {
+      if (!isTTY) {
+        stderr.write("--issue <N> is required in non-interactive mode.\n");
+        return { exitCode: 1 };
+      }
+      const { repoPath } = resolveConfig({
+        guildRoot,
+        repoArg: values.repo,
+        configArg: values.config,
+      });
+      issueNumber = await promptIssueSelection({ repoPath, github, stdin, stdout });
+    }
+
+    const res = await startQuest({
+      guildRoot,
+      repoArg: values.repo,
+      configArg: values.config,
+      issueNumber,
+      lenses: values.lenses,
+      branch: values.branch,
+      withPaladin: values["with-paladin"] ? true : undefined,
+      adapter: values.adapter,
+      model: values.model,
+      effort: values.effort,
+      verbose: Boolean(values.verbose),
+      github,
+      signalContext,
+    });
+
+    if (res.ok) {
+      stdout.write(`Quest started: ${res.questId}\n`);
+      stdout.write(`State: ${res.state.state}\n`);
+      stdout.write(`Spec: ${res.specPath}\n`);
+      stdout.write(`Unresolved checkpoints (🛑): ${res.unresolvedCheckpoints?.length ?? 0}\n`);
+    } else {
+      stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
+    }
+    return { exitCode: mapStateToExitCode(res.state.state), result: res };
+  }
+
+  if (subcommand === "revise") {
+    const questId = positionals[2];
+    if (!questId) {
+      stderr.write("Usage: guild quest revise <quest-id> [--re-audit] [--verbose]\n");
+      return { exitCode: 1 };
+    }
+    const res = await reviseSpec({
+      guildRoot,
+      questId,
+      reAudit: Boolean(values["re-audit"]),
+      verbose: Boolean(values.verbose),
+      signalContext,
+    });
+    if (res.ok) {
+      stdout.write(`Spec revised (rev ${res.state.specRevision}): ${res.specPath}\n`);
+      stdout.write(`Archived DM edit: ${res.archivedSpecPath}\n`);
+      if (res.diffSummary) {
+        stdout.write(`--- Diff vs DM edit ---\n${res.diffSummary}\n`);
+      }
+    } else {
+      stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
+    }
+    return { exitCode: mapStateToExitCode(res.state.state), result: res };
+  }
+
+  if (subcommand === "approve") {
+    const questId = positionals[2];
+    if (!questId) {
+      stderr.write(
+        "Usage: guild quest approve <quest-id> [--with-paladin] [--allow-open-checkpoints] [--force] [--verbose]\n"
+      );
+      return { exitCode: 1 };
+    }
+    const res = await approveSpec({
+      guildRoot,
+      questId,
+      withPaladin: values["with-paladin"] ? true : undefined,
+      allowOpenCheckpoints: Boolean(values["allow-open-checkpoints"]),
+      force: Boolean(values.force),
+      verbose: Boolean(values.verbose),
+      github,
+      signalContext,
+    });
+    if (res.ok) {
+      stdout.write(`Quest ${res.questId} reached ${res.state.state}\n`);
+      if (res.pr?.url) {
+        stdout.write(`Pull Request: ${res.pr.url}\n`);
+      }
+    } else {
+      stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
+    }
+    return { exitCode: mapStateToExitCode(res.state.state), result: res };
+  }
+
+  if (subcommand === "resume") {
+    const questId = positionals[2];
+    if (!questId) {
+      stderr.write(
+        "Usage: guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--verbose]\n"
+      );
+      return { exitCode: 1 };
+    }
+    const res = await resumeQuest({
+      guildRoot,
+      questId,
+      adapter: values.adapter,
+      model: values.model,
+      effort: values.effort,
+      grantRetries: values["grant-retries"] !== undefined ? Number(values["grant-retries"]) : undefined,
+      verbose: Boolean(values.verbose),
+      github,
+      signalContext,
+    });
+    if (res.ok) {
+      stdout.write(`Quest ${res.questId} state: ${res.state.state}\n`);
+      if (res.pr?.url) {
+        stdout.write(`Pull Request (${res.pr.state}): ${res.pr.url}\n`);
+      }
+    } else {
+      stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
+    }
+    return { exitCode: mapStateToExitCode(res.state.state), result: res };
+  }
+
+  if (subcommand === "status") {
+    const questId = positionals[2];
+    if (!questId) {
+      const quests = listQuests(guildRoot);
+      printQuestList(quests, stdout);
+      return { exitCode: 0, quests };
+    }
+    const { questDir } = findQuestDir(guildRoot, questId);
+    const state = readState(questDir);
+    printQuestDetail(questDir, state, stdout);
+    return { exitCode: 0, state, questDir };
+  }
+
+  if (subcommand === "abort") {
+    const questId = positionals[2];
+    if (!questId) {
+      stderr.write("Usage: guild quest abort <quest-id> [--to-base]\n");
+      return { exitCode: 1 };
+    }
+    const res = await abortQuest({
+      guildRoot,
+      questId,
+      toBase: Boolean(values["to-base"]),
+      verbose: Boolean(values.verbose),
+      signalContext,
+    });
+    stdout.write(`Quest ${res.questId} marked ${res.state.state}.\n`);
+    return { exitCode: 0, result: res };
+  }
+
+  stderr.write(
+    `Unknown quest subcommand "${String(subcommand ?? "")}". Expected: start | revise | approve | resume | status | abort.\n`
+  );
+  return { exitCode: 1 };
+}
