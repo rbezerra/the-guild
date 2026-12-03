@@ -506,6 +506,35 @@ test("buildAgentEnv + createAdapterExec enforce SCM/SSH isolation (Git 2.24 & 2.
   }
 });
 
+test("buildAgentEnv preserves proxy and TLS CA bundle vars while stripping Antigravity session vars", () => {
+  const guildRoot = makeTempDir("guild-tls-env-");
+  try {
+    const runtimeDirs = ensureRuntimeDirs(guildRoot);
+    const { env } = buildAgentEnv({
+      baseEnv: {
+        PATH: process.env.PATH || "/usr/bin",
+        HTTPS_PROXY: "http://proxy.local:8080",
+        SSL_CERT_FILE: "C:/certs/ca-bundle.pem",
+        NODE_EXTRA_CA_CERTS: "C:/certs/extra.pem",
+        GH_TOKEN: "ghp_should_be_stripped",
+        ANTIGRAVITY_APP_DATA_DIR: "C:/Users/example/.gemini/antigravity",
+        AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP: "1",
+      },
+      requiredEnvVars: { passthrough: ["AGY_ACCOUNT"], secret: [] },
+      runtimeDirs,
+    });
+
+    assert.equal(env.HTTPS_PROXY, "http://proxy.local:8080");
+    assert.equal(env.SSL_CERT_FILE, "C:/certs/ca-bundle.pem");
+    assert.equal(env.NODE_EXTRA_CA_CERTS, "C:/certs/extra.pem");
+    assert.equal(env.GH_TOKEN, undefined);
+    assert.equal(env.ANTIGRAVITY_APP_DATA_DIR, undefined);
+    assert.equal(env.AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP, undefined);
+  } finally {
+    fs.rmSync(guildRoot, { recursive: true, force: true });
+  }
+});
+
 test("mock adapter executes scripted scenarios, GUILD_MOCK_SCENARIO_FILE, file edits, .env creation, and unauthorized commits", async () => {
   const repoDir = makeTempDir("guild-mock-repo-");
   const scenarioFile = path.join(repoDir, "scenario.json");

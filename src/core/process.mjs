@@ -28,6 +28,15 @@ const ALLOWED_PROXY_VARS = [
   "no_proxy",
 ];
 
+const ALLOWED_TLS_VARS = [
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "CURL_CA_BUNDLE",
+  "REQUESTS_CA_BUNDLE",
+  "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+];
+
 function lookupEnv(env, name) {
   if (!env || typeof env !== "object") {
     return undefined;
@@ -189,7 +198,7 @@ export function buildAgentEnv({
 
   const env = {};
 
-  for (const name of [...ALLOWED_OS_VARS, ...ALLOWED_PROXY_VARS]) {
+  for (const name of [...ALLOWED_OS_VARS, ...ALLOWED_PROXY_VARS, ...ALLOWED_TLS_VARS]) {
     const val = lookupEnv(baseEnv, name);
     if (val !== undefined) {
       env[name] = String(val);
