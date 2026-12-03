@@ -1,0 +1,512 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  injectDockerQuestLabel,
+  distillFailureExcerpt,
+  runPreflight,
+  runGauntlet,
+} from "../src/core/gauntlet.mjs";
+import {
+  checkAuth,
+  listOpenIssues,
+  viewIssue,
+  findOpenPullRequest,
+  createPullRequest,
+  viewPullRequestState,
+} from "../src/core/github.mjs";
+
+function makeTempDir(prefix = "guild-gauntlet-test-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeNodeCmd(code) {
+  return [process.execPath, "-e", code];
+}
+
+test("injectDockerQuestLabel splices --label at index 3 for docker compose run without mutating input", () => {
+  const original = ["docker", "compose", "run", "--rm", "-e", "MIX_ENV=test", "api", "mix", "test"];
+  const snapshot = [...original];
+
+  const labeled = injectDockerQuestLabel(original, "ticket-rush-issue-4-20261202-150012-a1b2");
+  assert.deepEqual(original, snapshot);
+  assert.deepEqual(labeled, [
+    "docker",
+    "compose",
+    "run",
+    "--label",
+    "guild.quest=ticket-rush-issue-4-20261202-150012-a1b2",
+    "--rm",
+    "-e",
+    "MIX_ENV=test",
+    "api",
+    "mix",
+    "test",
+  ]);
+
+  const execCmd = ["docker", "compose", "exec", "-T", "db", "pg_isready"];
+  const execResult = injectDockerQuestLabel(execCmd, "q-123");
+  assert.deepEqual(execResult, execCmd);
+  assert.notEqual(execResult, execCmd);
+
+  const nonDocker = ["npm", "test"];
+  assert.deepEqual(injectDockerQuestLabel(nonDocker, "q-123"), ["npm", "test"]);
+
+  assert.deepEqual(injectDockerQuestLabel(original, null), original);
+  assert.deepEqual(injectDockerQuestLabel(original, ""), original);
+});
+
+test("distillFailureExcerpt allocates equal shares keeping tail lines within maxBytes", () => {
+  assert.equal(distillFailureExcerpt([], 12288), "");
+
+  const bigOut1 = Array.from({ length: 400 }, (_, i) => `test-line-${i + 1}: ${"x".repeat(40)}`).join("\n");
+  const bigOut2 = Array.from({ length: 400 }, (_, i) => `compile-warn-${i + 1}: ${"y".repeat(40)}`).join("\n");
+
+  const excerpt = distillFailureExcerpt(
+    [
+      { name: "test", exitCode: 1, output: bigOut1 },
+      { name: "compile-strict", exitCode: 2, output: bigOut2 },
+    ],
+    12288
+  );
+
+  assert.ok(Buffer.byteLength(excerpt, "utf8") <= 12288);
+  assert.ok(excerpt.includes("[command: test exit=1]"));
+  assert.ok(excerpt.includes("[command: compile-strict exit=2]"));
+
+  // Tail lines are preserved while early lines are dropped
+  assert.ok(excerpt.includes("test-line-400:"));
+  assert.ok(!excerpt.includes("test-line-1:"));
+  assert.ok(excerpt.includes("compile-warn-400:"));
+  assert.ok(!excerpt.includes("compile-warn-1:"));
+
+  const [firstPart, secondPart] = excerpt.split("\n\n");
+  assert.ok(Buffer.byteLength(firstPart, "utf8") <= 6144);
+  assert.ok(Buffer.byteLength(secondPart, "utf8") <= 6144);
+});
+
+test("runPreflight returns ok on success, redacts secrets, and reports failure/timeout cleanly", async () => {
+  const tmpDir = makeTempDir();
+  try {
+    const logFile = path.join(tmpDir, "logs", "preflight.log");
+    const secret = "super-secret-pg-pass-1234";
+
+    const okRes = await runPreflight({
+      preflightCmd: makeNodeCmd(`console.log("db ok token=${secret}");`),
+      repoPath: tmpDir,
+      logFile,
+      secretValues: [secret],
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.exitCode, 0);
+    assert.ok(!okRes.stdoutText.includes(secret));
+    assert.ok(okRes.stdoutText.includes("[REDACTED]"));
+    const logText = fs.readFileSync(logFile, "utf8");
+    assert.ok(!logText.includes(secret));
+    assert.ok(logText.includes("[REDACTED]"));
+
+    const failRes = await runPreflight({
+      preflightCmd: makeNodeCmd(`console.error("pg_isready failed ${secret}"); process.exit(2);`),
+      repoPath: tmpDir,
+      secretValues: [secret],
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.exitCode, 2);
+    assert.ok(!failRes.stderrText.includes(secret));
+    assert.ok(!failRes.summary.includes(secret));
+    assert.ok(failRes.summary.includes("exit 2"));
+
+    const timeoutRes = await runPreflight({
+      preflightCmd: makeNodeCmd("setTimeout(() => {}, 5000);"),
+      repoPath: tmpDir,
+      timeoutMs: 150,
+    });
+    assert.equal(timeoutRes.ok, false);
+    assert.ok(timeoutRes.summary.includes("timed out"));
+
+    const unconfigured = await runPreflight({
+      preflightCmd: null,
+      repoPath: tmpDir,
+    });
+    assert.equal(unconfigured.ok, true);
+    assert.equal(unconfigured.exitCode, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runGauntlet routes preflight failure without running commands and writes report", async () => {
+  const tmpDir = makeTempDir();
+  try {
+    const reportOutPath = path.join(tmpDir, "artifacts", "gauntlet-report-1.json");
+    const logFile = path.join(tmpDir, "logs", "gauntlet-1.log");
+    const markerFile = path.join(tmpDir, "should-not-exist.txt");
+
+    const manifest = {
+      timeoutsSec: { gauntlet: 30 },
+      gauntlet: {
+        preflightCmd: makeNodeCmd('console.error("db down"); process.exit(1);'),
+        commands: [
+          {
+            name: "test",
+            cmd: makeNodeCmd(`require("node:fs").writeFileSync(${JSON.stringify(markerFile)}, "ran");`),
+            required: true,
+          },
+        ],
+      },
+    };
+
+    const report = await runGauntlet({
+      manifest,
+      repoPath: tmpDir,
+      questId: "q-preflight-fail",
+      attempt: 1,
+      logFile,
+      reportOutPath,
+    });
+
+    assert.equal(report.schemaVersion, 1);
+    assert.equal(report.attempt, 1);
+    assert.equal(report.verdict, "FAIL");
+    assert.equal(report.preflightOk, false);
+    assert.deepEqual(report.commands, []);
+    assert.ok(report.excerpt.includes("[command: preflight exit=1]"));
+    assert.ok(report.excerpt.includes("db down"));
+    assert.equal(report.logPath, logFile);
+    assert.equal(fs.existsSync(markerFile), false);
+
+    const diskReport = JSON.parse(fs.readFileSync(reportOutPath, "utf8"));
+    assert.deepEqual(diskReport, report);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runGauntlet honors continueOnFail, stops immediately when false, and preserves PASS for required: false", async () => {
+  const tmpDir = makeTempDir();
+  try {
+    // 1. continueOnFail: true runs subsequent command and collects both excerpts
+    const secret = "ghp_1234567890abcdefghijklmn";
+    const verboseLines = [];
+    const report1Path = path.join(tmpDir, "report1.json");
+    const log1Path = path.join(tmpDir, "gauntlet1.log");
+
+    const manifestContinue = {
+      timeoutsSec: { gauntlet: 30 },
+      gauntlet: {
+        commands: [
+          {
+            name: "test",
+            cmd: makeNodeCmd(`console.log("line1"); console.error("test failed ${secret}"); process.exit(1);`),
+            required: true,
+            continueOnFail: true,
+          },
+          {
+            name: "compile-strict",
+            cmd: makeNodeCmd('console.error("warning treated as error"); process.exit(2);'),
+            required: true,
+            continueOnFail: false,
+          },
+          {
+            name: "format-check",
+            cmd: makeNodeCmd('console.log("should not run after compile-strict");'),
+            required: false,
+          },
+        ],
+      },
+    };
+
+    const report1 = await runGauntlet({
+      manifest: manifestContinue,
+      repoPath: tmpDir,
+      questId: "q-1",
+      attempt: 1,
+      logFile: log1Path,
+      reportOutPath: report1Path,
+      secretValues: [secret],
+      onVerboseLine: (line, stream) => verboseLines.push({ line, stream }),
+    });
+
+    assert.equal(report1.verdict, "FAIL");
+    assert.equal(report1.preflightOk, true);
+    assert.equal(report1.commands.length, 2);
+    assert.equal(report1.commands[0].name, "test");
+    assert.equal(report1.commands[0].passed, false);
+    assert.equal(report1.commands[0].exitCode, 1);
+    assert.equal(report1.commands[1].name, "compile-strict");
+    assert.equal(report1.commands[1].passed, false);
+    assert.equal(report1.commands[1].exitCode, 2);
+    assert.ok(report1.excerpt.includes("[command: test exit=1]"));
+    assert.ok(report1.excerpt.includes("[command: compile-strict exit=2]"));
+    assert.ok(!report1.excerpt.includes(secret));
+    assert.ok(report1.excerpt.includes("[REDACTED]"));
+
+    const log1 = fs.readFileSync(log1Path, "utf8");
+    assert.ok(!log1.includes(secret));
+    assert.ok(verboseLines.some((v) => v.line.includes("[REDACTED]")));
+
+    // 2. required: false failure keeps verdict PASS
+    const report2Path = path.join(tmpDir, "report2.json");
+    const manifestOptionalFail = {
+      timeoutsSec: { gauntlet: 30 },
+      gauntlet: {
+        commands: [
+          {
+            name: "test",
+            cmd: makeNodeCmd('console.log("all tests pass");'),
+            required: true,
+          },
+          {
+            name: "format-check",
+            cmd: makeNodeCmd('console.error("needs formatting"); process.exit(1);'),
+            required: false,
+          },
+        ],
+      },
+    };
+
+    const report2 = await runGauntlet({
+      manifest: manifestOptionalFail,
+      repoPath: tmpDir,
+      questId: "q-2",
+      attempt: 2,
+      reportOutPath: report2Path,
+    });
+
+    assert.equal(report2.verdict, "PASS");
+    assert.equal(report2.preflightOk, true);
+    assert.equal(report2.commands.length, 2);
+    assert.equal(report2.commands[0].passed, true);
+    assert.equal(report2.commands[1].required, false);
+    assert.equal(report2.commands[1].passed, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runGauntlet splices docker quest label and forwards gauntlet timeout", async () => {
+  const calls = [];
+  const manifest = {
+    timeoutsSec: { gauntlet: 120 },
+    gauntlet: {
+      preflightCmd: ["docker", "compose", "exec", "-T", "db", "pg_isready"],
+      commands: [
+        {
+          name: "test",
+          cmd: ["docker", "compose", "run", "--rm", "api", "mix", "test"],
+          required: true,
+        },
+      ],
+    },
+  };
+
+  const report = await runGauntlet({
+    manifest,
+    repoPath: "/tmp/repo",
+    questId: "ticket-rush-issue-4-20261202-150012-abcd",
+    attempt: 1,
+    exec: async ({ command, args, cwd, timeoutMs }) => {
+      calls.push({ command, args, cwd, timeoutMs });
+      return { exitCode: 0, durationMs: 10, timedOut: false, stdoutText: "ok", stderrText: "" };
+    },
+  });
+
+  assert.equal(report.verdict, "PASS");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].args, ["compose", "exec", "-T", "db", "pg_isready"]);
+  assert.deepEqual(calls[1].args, [
+    "compose",
+    "run",
+    "--label",
+    "guild.quest=ticket-rush-issue-4-20261202-150012-abcd",
+    "--rm",
+    "api",
+    "mix",
+    "test",
+  ]);
+  assert.equal(calls[1].cwd, "/tmp/repo");
+  assert.equal(calls[1].timeoutMs, 120000);
+});
+
+test("github wrapper invokes exact gh CLI arguments and parses responses", async () => {
+  const calls = [];
+  const makeExec = (handler) => async (req) => {
+    calls.push({ command: req.command, args: req.args, cwd: req.cwd });
+    return handler(req);
+  };
+
+  // checkAuth success + redaction
+  const authOk = await checkAuth({
+    exec: makeExec(() => ({
+      exitCode: 0,
+      timedOut: false,
+      stdoutText: "",
+      stderrText: "Logged in to github.com using token ghp_1234567890abcdefghijklmn",
+    })),
+  });
+  assert.equal(authOk.ok, true);
+  assert.ok(!authOk.details.includes("ghp_123456"));
+  assert.ok(authOk.details.includes("[REDACTED]"));
+  assert.deepEqual(calls.at(-1).args, ["auth", "status"]);
+
+  // checkAuth missing binary via real spawnProcess path
+  const authMissing = await checkAuth({ ghBin: "nonexistent-gh-cli-binary-xyz" });
+  assert.equal(authMissing.ok, false);
+  assert.ok(authMissing.details.length > 0);
+
+  // listOpenIssues
+  const issues = await listOpenIssues("/repos/demo", {
+    exec: makeExec(() => ({
+      exitCode: 0,
+      timedOut: false,
+      stdoutText: JSON.stringify([
+        {
+          number: 4,
+          title: "Phase 4 Boss",
+          labels: [{ name: "boss" }, { name: "otp" }],
+          state: "OPEN",
+          url: "https://github.com/org/demo/issues/4",
+          updatedAt: "2026-12-02T10:00:00Z",
+        },
+      ]),
+      stderrText: "",
+    })),
+  });
+  assert.deepEqual(calls.at(-1), {
+    command: "gh",
+    args: [
+      "issue",
+      "list",
+      "--state",
+      "open",
+      "--limit",
+      "50",
+      "--json",
+      "number,title,labels,state,url,updatedAt",
+    ],
+    cwd: "/repos/demo",
+  });
+  assert.deepEqual(issues, [
+    {
+      number: 4,
+      title: "Phase 4 Boss",
+      labels: ["boss", "otp"],
+      state: "OPEN",
+      url: "https://github.com/org/demo/issues/4",
+      updatedAt: "2026-12-02T10:00:00Z",
+    },
+  ]);
+
+  // viewIssue
+  const issue = await viewIssue("/repos/demo", 4, {
+    exec: makeExec(() => ({
+      exitCode: 0,
+      timedOut: false,
+      stdoutText: JSON.stringify({
+        number: 4,
+        title: "Phase 4 Boss",
+        body: "Implement EventArbiter",
+        labels: [{ name: "boss" }],
+        state: "OPEN",
+        url: "https://github.com/org/demo/issues/4",
+      }),
+      stderrText: "",
+    })),
+  });
+  assert.deepEqual(calls.at(-1).args, [
+    "issue",
+    "view",
+    "4",
+    "--json",
+    "number,title,body,labels,state,url",
+  ]);
+  assert.equal(issue.body, "Implement EventArbiter");
+  assert.deepEqual(issue.labels, ["boss"]);
+
+  // findOpenPullRequest: empty -> null, non-empty -> { number, url }
+  const noPr = await findOpenPullRequest("/repos/demo", "feature/issue-4", {
+    exec: makeExec(() => ({ exitCode: 0, timedOut: false, stdoutText: "[]", stderrText: "" })),
+  });
+  assert.equal(noPr, null);
+  assert.deepEqual(calls.at(-1).args, [
+    "pr",
+    "list",
+    "--state",
+    "open",
+    "--head",
+    "feature/issue-4",
+    "--json",
+    "number,url",
+  ]);
+
+  const foundPr = await findOpenPullRequest("/repos/demo", "feature/issue-4", {
+    exec: makeExec(() => ({
+      exitCode: 0,
+      timedOut: false,
+      stdoutText: JSON.stringify([{ number: 12, url: "https://github.com/org/demo/pull/12" }]),
+      stderrText: "",
+    })),
+  });
+  assert.deepEqual(foundPr, { number: 12, url: "https://github.com/org/demo/pull/12" });
+
+  // createPullRequest
+  const createdPr = await createPullRequest(
+    {
+      repoPath: "/repos/demo",
+      base: "main",
+      head: "feature/issue-4",
+      title: "[Issue #4] Phase 4 Boss",
+      bodyFile: "/tmp/pr-body.md",
+    },
+    {
+      exec: makeExec(() => ({
+        exitCode: 0,
+        timedOut: false,
+        stdoutText: "https://github.com/org/demo/pull/19\n",
+        stderrText: "",
+      })),
+    }
+  );
+  assert.deepEqual(calls.at(-1).args, [
+    "pr",
+    "create",
+    "--base",
+    "main",
+    "--head",
+    "feature/issue-4",
+    "--title",
+    "[Issue #4] Phase 4 Boss",
+    "--body-file",
+    "/tmp/pr-body.md",
+  ]);
+  assert.deepEqual(createdPr, { number: 19, url: "https://github.com/org/demo/pull/19" });
+
+  // viewPullRequestState
+  const prState = await viewPullRequestState("/repos/demo", 19, {
+    exec: makeExec(() => ({
+      exitCode: 0,
+      timedOut: false,
+      stdoutText: JSON.stringify({
+        number: 19,
+        url: "https://github.com/org/demo/pull/19",
+        state: "MERGED",
+      }),
+      stderrText: "",
+    })),
+  });
+  assert.deepEqual(calls.at(-1).args, [
+    "pr",
+    "view",
+    "19",
+    "--json",
+    "number,url,state",
+  ]);
+  assert.deepEqual(prState, {
+    number: 19,
+    url: "https://github.com/org/demo/pull/19",
+    state: "MERGED",
+  });
+});

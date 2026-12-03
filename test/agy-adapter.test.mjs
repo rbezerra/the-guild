@@ -1,0 +1,594 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { getAdapter } from "../src/adapters/index.mjs";
+import {
+  classifyAgyFailure,
+  createAgyAdapter,
+  parseAgyJsonEnvelope,
+  parseAgyUsageTsv,
+} from "../src/adapters/agy.mjs";
+import { resetMockScenario, setMockScenario } from "../src/adapters/mock.mjs";
+import {
+  buildAgentEnv,
+  createAdapterExec,
+  ensureRuntimeDirs,
+} from "../src/core/process.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURES_PATH = path.join(__dirname, "fixtures", "agy-envelope.fixtures.json");
+const fixtures = JSON.parse(fs.readFileSync(FIXTURES_PATH, "utf8"));
+
+function makeTempDir(prefix = "guild-adapter-test-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function runGit(cwd, args) {
+  const res = spawnSync("git", args, {
+    cwd,
+    shell: false,
+    windowsHide: true,
+    encoding: "utf8",
+  });
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+  }
+  return res.stdout.trim();
+}
+
+test("getAdapter resolves agy and mock adapters and rejects unknown names", () => {
+  const agy = getAdapter("agy", { adapters: { agy: { binaryPath: "/opt/bin/agy" } } });
+  assert.equal(agy.name, "agy");
+  assert.equal(typeof agy.probe, "function");
+  assert.equal(typeof agy.requiredEnvVars, "function");
+  assert.equal(typeof agy.run, "function");
+
+  const mock = getAdapter("mock");
+  assert.equal(mock.name, "mock");
+  assert.equal(typeof mock.probe, "function");
+  assert.equal(typeof mock.requiredEnvVars, "function");
+  assert.equal(typeof mock.run, "function");
+
+  assert.throws(() => getAdapter("claude"), /Unknown adapter "claude"/);
+  assert.throws(() => getAdapter(""), /non-empty string/);
+});
+
+test("agy.requiredEnvVars declares AGY_ACCOUNT passthrough with empty secret list", () => {
+  const adapter = createAgyAdapter();
+  assert.deepEqual(adapter.requiredEnvVars(), {
+    passthrough: ["AGY_ACCOUNT"],
+    secret: [],
+  });
+});
+
+test("parseAgyUsageTsv parses healthy and zero-quota 4-column TSV fixtures", () => {
+  const healthy = parseAgyUsageTsv(fixtures.usageTsvHealthy);
+  assert.equal(healthy.hasZeroQuota, false);
+  assert.equal(healthy.windows.length, 3);
+  assert.deepEqual(healthy.windows[0], {
+    family: "Gemini Models",
+    window: "Weekly Limit Remaining",
+    percent: 59,
+    resetAt: "2026-12-08T17:10:26Z",
+  });
+  assert.match(healthy.details, /59%/);
+  assert.doesNotMatch(healthy.details, /WARNING/i);
+
+  const exhausted = parseAgyUsageTsv(fixtures.usageTsvExhausted);
+  assert.equal(exhausted.hasZeroQuota, true);
+  assert.equal(exhausted.windows.length, 2);
+  assert.equal(exhausted.windows[0].percent, 0);
+  assert.match(exhausted.details, /WARNING.*0% quota remaining/i);
+});
+
+test("probe resolves binary in precedence order: localConfig -> PATH -> LOCALAPPDATA", async () => {
+  // 1. Explicit localConfig.adapters.agy.binaryPath takes precedence
+  const calls1 = [];
+  const adapterConfigured = createAgyAdapter({
+    adapters: { agy: { binaryPath: "/custom/agy-bin" } },
+  });
+  const probe1 = await adapterConfigured.probe(async (req) => {
+    calls1.push(req);
+    if (req.args[0] === "--version") {
+      return { exitCode: 0, timedOut: false, stdoutText: "agy 1.5.22\n", stderrText: "" };
+    }
+    if (req.args[0] === "usage") {
+      return { exitCode: 0, timedOut: false, stdoutText: fixtures.usageTsvHealthy, stderrText: "" };
+    }
+    throw new Error(`Unexpected command: ${req.command} ${req.args.join(" ")}`);
+  });
+  assert.equal(probe1.ok, true);
+  assert.equal(probe1.binaryPath, "/custom/agy-bin");
+  assert.equal(probe1.version, "agy 1.5.22");
+  assert.equal(calls1.length, 2);
+  assert.equal(calls1[0].command, "/custom/agy-bin");
+
+  // 2. PATH lookup via where.exe / which (skipping .cmd/.bat shims)
+  const adapterPath = createAgyAdapter({});
+  const locatorCmd = process.platform === "win32" ? "where.exe" : "which";
+  const pathTarget =
+    process.platform === "win32"
+      ? "C:\\Tools\\agy\\agy.exe"
+      : "/usr/local/bin/agy";
+  const whereOutput =
+    process.platform === "win32"
+      ? `C:\\Tools\\agy\\agy.cmd\r\n${pathTarget}\r\n`
+      : `${pathTarget}\n`;
+
+  const probe2 = await adapterPath.probe(async (req) => {
+    if (req.command === locatorCmd) {
+      return { exitCode: 0, timedOut: false, stdoutText: whereOutput, stderrText: "" };
+    }
+    if (req.command === pathTarget && req.args[0] === "--version") {
+      return { exitCode: 0, timedOut: false, stdoutText: "1.5.22\n", stderrText: "" };
+    }
+    if (req.command === pathTarget && req.args[0] === "usage") {
+      return { exitCode: 0, timedOut: false, stdoutText: fixtures.usageTsvExhausted, stderrText: "" };
+    }
+    return { exitCode: 1, timedOut: false, stdoutText: "", stderrText: "unexpected" };
+  });
+  assert.equal(probe2.ok, true);
+  assert.equal(probe2.binaryPath, pathTarget);
+  assert.match(probe2.details, /WARNING.*0%/i);
+
+  // 3. Fallback to %LOCALAPPDATA%\agy\bin\agy.exe when PATH lookup fails
+  const tmpLocalAppData = makeTempDir("guild-localappdata-");
+  const prevLocalAppData = process.env.LOCALAPPDATA;
+  try {
+    const fallbackBinDir = path.join(tmpLocalAppData, "agy", "bin");
+    fs.mkdirSync(fallbackBinDir, { recursive: true });
+    const fallbackExe = path.join(fallbackBinDir, "agy.exe");
+    fs.writeFileSync(fallbackExe, "stub", "utf8");
+    process.env.LOCALAPPDATA = tmpLocalAppData;
+
+    const adapterFallback = createAgyAdapter({});
+    const probe3 = await adapterFallback.probe(async (req) => {
+      if (req.command === locatorCmd) {
+        return { exitCode: 1, timedOut: false, stdoutText: "", stderrText: "not found" };
+      }
+      if (req.command === fallbackExe && req.args[0] === "--version") {
+        return { exitCode: 0, timedOut: false, stdoutText: "1.5.22\n", stderrText: "" };
+      }
+      if (req.command === fallbackExe && req.args[0] === "usage") {
+        return { exitCode: 0, timedOut: false, stdoutText: fixtures.usageTsvHealthy, stderrText: "" };
+      }
+      return { exitCode: 1, timedOut: false, stdoutText: "", stderrText: "unexpected" };
+    });
+    assert.equal(probe3.ok, true);
+    assert.equal(probe3.binaryPath, fallbackExe);
+  } finally {
+    if (prevLocalAppData === undefined) {
+      delete process.env.LOCALAPPDATA;
+    } else {
+      process.env.LOCALAPPDATA = prevLocalAppData;
+    }
+    fs.rmSync(tmpLocalAppData, { recursive: true, force: true });
+  }
+});
+
+test("probe fails when --version or usage exits non-zero", async () => {
+  const adapter = createAgyAdapter({ adapters: { agy: { binaryPath: "/bin/agy" } } });
+
+  const failVersion = await adapter.probe(async (req) => {
+    if (req.args[0] === "--version") {
+      return { exitCode: 1, timedOut: false, stdoutText: "", stderrText: "broken binary" };
+    }
+    throw new Error("usage should not be called after --version failure");
+  });
+  assert.equal(failVersion.ok, false);
+  assert.match(failVersion.details, /--version failed/);
+
+  const failUsage = await adapter.probe(async (req) => {
+    if (req.args[0] === "--version") {
+      return { exitCode: 0, timedOut: false, stdoutText: "1.5.22\n", stderrText: "" };
+    }
+    return { exitCode: 2, timedOut: false, stdoutText: "", stderrText: "not logged in" };
+  });
+  assert.equal(failUsage.ok, false);
+  assert.equal(failUsage.version, "1.5.22");
+  assert.match(failUsage.details, /usage failed/);
+});
+
+test("agy.run builds exact CLI args for read_only and workspace_write modes", async () => {
+  const adapter = createAgyAdapter({ adapters: { agy: { binaryPath: "/bin/agy" } } });
+  const promptFile = path.join(os.tmpdir(), "quest-1", "logs", "prompt-sage.md");
+  const schemaFile = path.join(os.tmpdir(), "schemas", "review-report.schema.json");
+
+  const captured = [];
+  const exec = async (req) => {
+    captured.push(req);
+    return {
+      exitCode: fixtures.successText.exitCode,
+      stdoutText: fixtures.successText.stdout,
+      stderrText: fixtures.successText.stderr,
+      timedOut: false,
+      durationMs: 4200,
+    };
+  };
+
+  // read_only: --mode plan --sandbox, NO --disable-slash-commands, plus --print-timeout clamp
+  const roRes = await adapter.run({
+    role: "sage",
+    promptFile,
+    cwd: os.tmpdir(),
+    permissionMode: "read_only",
+    model: "gemini-2.5-pro",
+    effort: "high",
+    timeoutMs: 300_000,
+    exec,
+  });
+  assert.equal(roRes.status, "ok");
+  assert.deepEqual(captured[0].args, [
+    "--add-dir",
+    path.dirname(promptFile),
+    `--print=Follow every instruction in the file: ${promptFile}`,
+    "--output-format",
+    "json",
+    "--print-timeout",
+    "290s",
+    "--mode",
+    "plan",
+    "--sandbox",
+    "--model",
+    "gemini-2.5-pro",
+    "--effort",
+    "high",
+  ]);
+  assert.ok(!captured[0].args.includes("--disable-slash-commands"));
+
+  // workspace_write + outputSchemaPath + short timeout clamped to 10s
+  await adapter.run({
+    role: "artificer",
+    promptFile,
+    cwd: os.tmpdir(),
+    permissionMode: "workspace_write",
+    outputSchemaPath: schemaFile,
+    timeoutMs: 12_000,
+    exec: async (req) => {
+      captured.push(req);
+      return {
+        exitCode: fixtures.successStructuredFenced.exitCode,
+        stdoutText: fixtures.successStructuredFenced.stdout,
+        stderrText: fixtures.successStructuredFenced.stderr,
+        timedOut: false,
+        durationMs: 3100,
+      };
+    },
+  });
+  assert.deepEqual(captured[1].args, [
+    "--add-dir",
+    path.dirname(promptFile),
+    `--print=Follow every instruction in the file: ${promptFile}`,
+    "--output-format",
+    "json",
+    "--print-timeout",
+    "10s",
+    "--mode",
+    "accept-edits",
+    "--sandbox",
+    "--disable-slash-commands",
+    "--json-schema",
+    schemaFile,
+  ]);
+});
+
+test("parseAgyJsonEnvelope unwraps fixtures, strips ```json fences, and flags invalid structured output", () => {
+  const plain = parseAgyJsonEnvelope(fixtures.successText.stdout);
+  assert.equal(plain.ok, true);
+  assert.equal(plain.resultText, "# Spec\n\nReady.");
+  assert.deepEqual(plain.usage, {
+    inputTokens: 1200,
+    outputTokens: 350,
+    estimated: false,
+  });
+  assert.equal(plain.structuredOutput, undefined);
+
+  const fenced = parseAgyJsonEnvelope(fixtures.successStructuredFenced.stdout, {
+    expectStructured: true,
+  });
+  assert.equal(fenced.ok, true);
+  assert.deepEqual(fenced.structuredOutput, {
+    verdict: "APPROVE",
+    summary: "Clean",
+    findings: [],
+  });
+  assert.deepEqual(fenced.usage, {
+    inputTokens: 900,
+    outputTokens: 120,
+    estimated: false,
+  });
+
+  // Preamble log lines before final JSON envelope line
+  const noisy = parseAgyJsonEnvelope(`Initializing session...\nLoading context...\n${fixtures.successText.stdout}\n`);
+  assert.equal(noisy.ok, true);
+  assert.equal(noisy.resultText, "# Spec\n\nReady.");
+
+  // Invalid JSON inside structured response
+  const badStructuredStdout = JSON.stringify({
+    conversation_id: "99999999-9999-9999-9999-999999999999",
+    status: "OK",
+    response: "```json\n{not valid json\n```",
+    error: "",
+    duration_seconds: 1.2,
+    num_turns: 1,
+    usage: { input_tokens: 10, output_tokens: 5 },
+    finished_reason: "stop",
+  });
+  const badStructured = parseAgyJsonEnvelope(badStructuredStdout, { expectStructured: true });
+  assert.equal(badStructured.ok, false);
+  assert.equal(badStructured.structuredOutput, undefined);
+  assert.match(badStructured.parseError, /Failed to parse structured JSON/);
+});
+
+test("classifyAgyFailure and agy.run map AGY_ERROR fixtures, regex fallbacks, and empty exit-0", async () => {
+  const adapter = createAgyAdapter({ adapters: { agy: { binaryPath: "/bin/agy" } } });
+  const promptFile = path.join(os.tmpdir(), "prompt.md");
+
+  const cases = [
+    ["timeoutEnvelope", "timeout"],
+    ["rateLimitedError", "rate_limited"],
+    ["quotaExhaustedError", "quota_exhausted"],
+    ["authError", "auth_error"],
+    ["emptyResponseExitZero", "crash"],
+  ];
+
+  for (const [fixtureName, expectedStatus] of cases) {
+    const fx = fixtures[fixtureName];
+    const res = await adapter.run({
+      role: "goldfish",
+      promptFile,
+      cwd: os.tmpdir(),
+      permissionMode: "read_only",
+      timeoutMs: 60_000,
+      exec: async () => ({
+        exitCode: fx.exitCode,
+        timedOut: false,
+        durationMs: 100,
+        stdoutText: fx.stdout,
+        stderrText: fx.stderr,
+      }),
+    });
+    assert.equal(res.status, expectedStatus, `Expected ${fixtureName} -> ${expectedStatus}`);
+  }
+
+  // Invalid structured JSON on exit 0 maps to crash
+  const invalidStructuredRes = await adapter.run({
+    role: "paladin",
+    promptFile,
+    cwd: os.tmpdir(),
+    permissionMode: "read_only",
+    outputSchemaPath: "review-report.schema.json",
+    timeoutMs: 60_000,
+    exec: async () => ({
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 50,
+      stdoutText: JSON.stringify({
+        status: "OK",
+        response: "Here is my review in prose rather than JSON.",
+        usage: { input_tokens: 50, output_tokens: 20 },
+      }),
+      stderrText: "",
+    }),
+  });
+  assert.equal(invalidStructuredRes.status, "crash");
+
+  // Regex fallback checks without AGY_ERROR JSON
+  assert.equal(classifyAgyFailure({ exitCode: null, timedOut: true, stderrText: "" }), "timeout");
+  assert.equal(classifyAgyFailure({ exitCode: 1, stderrText: "RPC error: DEADLINE_EXCEEDED" }), "timeout");
+  assert.equal(classifyAgyFailure({ exitCode: 1, stderrText: "HTTP 429 Retry-After: 15" }), "rate_limited");
+  assert.equal(classifyAgyFailure({ exitCode: 1, stderrText: "RESOURCE_EXHAUSTED: quota exceeded" }), "quota_exhausted");
+  assert.equal(classifyAgyFailure({ exitCode: 1, stderrText: "UNAUTHENTICATED: please login" }), "auth_error");
+  assert.equal(classifyAgyFailure({ exitCode: 139, stderrText: "Segmentation fault" }), "crash");
+});
+
+test("buildAgentEnv + createAdapterExec enforce SCM/SSH isolation (Git 2.24 & 2.32), AGY_ACCOUNT passthrough, and redaction", async () => {
+  const guildRoot = makeTempDir("guild-iso-root-");
+  const logDir = path.join(guildRoot, "logs");
+  const fakeXdg = path.join(guildRoot, "fake-xdg");
+  fs.mkdirSync(path.join(fakeXdg, "git"), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeXdg, "git", "config"),
+    "[credential]\n\thelper = !echo leaked-xdg-helper\n[user]\n\tname = HostXdgUser\n",
+    "utf8"
+  );
+
+  try {
+    const runtimeDirs = ensureRuntimeDirs(guildRoot);
+    const agy = getAdapter("agy", {
+      adapters: { agy: { binaryPath: process.execPath } },
+    });
+
+    const { env, secretValues } = buildAgentEnv({
+      baseEnv: {
+        ...process.env,
+        XDG_CONFIG_HOME: fakeXdg,
+        AGY_ACCOUNT: "work-account",
+        GH_TOKEN: "ghp_secretTokenValue1234567890",
+        CUSTOM_TOKEN: "custom-secret-token-value",
+      },
+      requiredEnvVars: agy.requiredEnvVars(),
+      runtimeDirs,
+      secretEnvNames: ["CUSTOM_TOKEN"],
+    });
+
+    // AGY_ACCOUNT passed through; neutralizers enforced for Git >= 2.24 & >= 2.32
+    assert.equal(env.AGY_ACCOUNT, "work-account");
+    assert.equal(env.GH_TOKEN, undefined);
+    assert.equal(env.CUSTOM_TOKEN, undefined);
+    assert.equal(env.GH_CONFIG_DIR, runtimeDirs.emptyGhConfig);
+    assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
+    assert.equal(env.XDG_CONFIG_HOME, runtimeDirs.emptyGitConfigDir);
+    assert.equal(env.GIT_CONFIG_GLOBAL, runtimeDirs.emptyGitConfigFile);
+    assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+    assert.equal(env.GIT_ASKPASS, "");
+    assert.equal(env.SSH_AUTH_SOCK, "");
+    assert.equal(env.GIT_CONFIG_COUNT, "2");
+    assert.equal(env.GIT_CONFIG_KEY_0, "credential.helper");
+    assert.equal(env.GIT_CONFIG_VALUE_0, "");
+    assert.equal(env.GIT_CONFIG_KEY_1, "core.sshCommand");
+    assert.equal(env.GIT_CONFIG_VALUE_1, env.GIT_SSH_COMMAND);
+
+    const exec = createAdapterExec({
+      cwd: guildRoot,
+      env,
+      secretValues,
+      logDir,
+      logPrefix: "iso",
+    });
+
+    // Verify git inside isolated env does not load fake XDG credential helper
+    const gitCfg = await exec({
+      command: "git",
+      args: ["config", "--list"],
+      timeoutMs: 10_000,
+      logName: "git-cred",
+    });
+    assert.equal(gitCfg.exitCode, 0);
+    assert.ok(!gitCfg.stdoutText.includes("leaked-xdg-helper"));
+    assert.ok(!gitCfg.stdoutText.includes("HostXdgUser"));
+
+    // Verify SSH transport fails fast under GIT_SSH_COMMAND neutralizer
+    const sshFail = await exec({
+      command: "git",
+      args: ["ls-remote", "ssh://git@127.0.0.1:1/nonexistent/repo.git"],
+      timeoutMs: 10_000,
+      logName: "git-ssh",
+    });
+    assert.notEqual(sshFail.exitCode, 0);
+    assert.equal(sshFail.timedOut, false);
+
+    // Verify node subprocess via agy.run passes secret redaction to logDir
+    const promptDir = path.join(guildRoot, "prompts");
+    fs.mkdirSync(promptDir, { recursive: true });
+    const promptFile = path.join(promptDir, "prompt.md");
+    fs.writeFileSync(promptFile, "# Test", "utf8");
+
+    const fakeAgyScript = path.join(guildRoot, "fake-agy.mjs");
+    fs.writeFileSync(
+      fakeAgyScript,
+      [
+        "console.log('AGY_ACCOUNT=' + process.env.AGY_ACCOUNT);",
+        "console.error('leak check: ghp_secretTokenValue1234567890 and custom-secret-token-value');",
+        `console.log(${JSON.stringify(fixtures.successText.stdout)});`,
+      ].join("\n"),
+      "utf8"
+    );
+
+    const runRes = await agy.run({
+      role: "sage",
+      promptFile,
+      cwd: guildRoot,
+      permissionMode: "read_only",
+      timeoutMs: 60_000,
+      exec: async ({ args, timeoutMs, logName }) =>
+        exec({
+          command: process.execPath,
+          args: [fakeAgyScript, ...args],
+          timeoutMs,
+          logName,
+        }),
+    });
+
+    assert.equal(runRes.status, "ok");
+    assert.equal(runRes.resultText, "# Spec\n\nReady.");
+    const stderrLog = fs.readFileSync(path.join(logDir, "iso-sage.stderr.log"), "utf8");
+    assert.ok(!stderrLog.includes("ghp_secretTokenValue1234567890"));
+    assert.ok(!stderrLog.includes("custom-secret-token-value"));
+    assert.match(stderrLog, /\[REDACTED\]/);
+  } finally {
+    fs.rmSync(guildRoot, { recursive: true, force: true });
+  }
+});
+
+test("mock adapter executes scripted scenarios, GUILD_MOCK_SCENARIO_FILE, file edits, .env creation, and unauthorized commits", async () => {
+  const repoDir = makeTempDir("guild-mock-repo-");
+  const scenarioFile = path.join(repoDir, "scenario.json");
+  const prevScenarioEnv = process.env.GUILD_MOCK_SCENARIO_FILE;
+  resetMockScenario();
+
+  try {
+    runGit(repoDir, ["init"]);
+    runGit(repoDir, ["config", "user.name", "Test User"]);
+    runGit(repoDir, ["config", "user.email", "test@example.com"]);
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Test Repo\n", "utf8");
+    runGit(repoDir, ["add", "README.md"]);
+    runGit(repoDir, ["commit", "-m", "chore: initial commit"]);
+    const baseSha = runGit(repoDir, ["rev-parse", "HEAD"]);
+
+    // 1. In-memory setMockScenario
+    const mock = getAdapter("mock");
+    const probe = await mock.probe();
+    assert.equal(probe.ok, true);
+    assert.deepEqual(mock.requiredEnvVars(), {
+      passthrough: ["GUILD_MOCK_SCENARIO_FILE"],
+      secret: [],
+    });
+
+    setMockScenario([
+      { status: "rate_limited", durationMs: 12, resultText: "" },
+      {
+        status: "ok",
+        resultText: "Implemented change",
+        mutateFiles: { "src/app.txt": "hello world\n" },
+        createEnvFile: true,
+        createGitCommit: "feat: unauthorized commit",
+      },
+      {
+        status: "ok",
+        structuredOutput: { verdict: "REQUEST_CHANGES", summary: "Fix bug", findings: [] },
+      },
+    ]);
+
+    const r1 = await mock.run({ role: "sage", cwd: repoDir });
+    assert.equal(r1.status, "rate_limited");
+    assert.equal(r1.exitCode, 1);
+
+    const r2 = await mock.run({ role: "artificer", cwd: repoDir });
+    assert.equal(r2.status, "ok");
+    assert.equal(r2.resultText, "Implemented change");
+    assert.equal(fs.readFileSync(path.join(repoDir, "src", "app.txt"), "utf8"), "hello world\n");
+    assert.ok(fs.existsSync(path.join(repoDir, ".env")));
+    const headAfterR2 = runGit(repoDir, ["rev-parse", "HEAD"]);
+    assert.notEqual(headAfterR2, baseSha);
+
+    const r3 = await mock.run({ role: "paladin", cwd: repoDir, outputSchemaPath: "schema.json" });
+    assert.equal(r3.status, "ok");
+    assert.deepEqual(r3.structuredOutput, {
+      verdict: "REQUEST_CHANGES",
+      summary: "Fix bug",
+      findings: [],
+    });
+
+    // 2. GUILD_MOCK_SCENARIO_FILE fallback when queue is reset/empty
+    resetMockScenario();
+    fs.writeFileSync(
+      scenarioFile,
+      JSON.stringify([
+        { status: "quota_exhausted", exitCode: 1, resultText: "" },
+        { status: "ok", resultText: "# Spec from file\n\nBody." },
+      ]),
+      "utf8"
+    );
+    process.env.GUILD_MOCK_SCENARIO_FILE = scenarioFile;
+
+    const f1 = await mock.run({ role: "sage", cwd: repoDir });
+    assert.equal(f1.status, "quota_exhausted");
+    const f2 = await mock.run({ role: "sage", cwd: repoDir });
+    assert.equal(f2.status, "ok");
+    assert.equal(f2.resultText, "# Spec from file\n\nBody.");
+  } finally {
+    resetMockScenario();
+    if (prevScenarioEnv === undefined) {
+      delete process.env.GUILD_MOCK_SCENARIO_FILE;
+    } else {
+      process.env.GUILD_MOCK_SCENARIO_FILE = prevScenarioEnv;
+    }
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

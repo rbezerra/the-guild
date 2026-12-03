@@ -1,0 +1,486 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import {
+  archiveAndRollback,
+  assertBranchAvailable,
+  assertCleanWorkingTree,
+  assertUnchangedRepo,
+  auditWriteChanges,
+  checkBaseSync,
+  checkoutFeatureBranch,
+  createCheckpointCommit,
+  createSquashedCommit,
+  detectUnpersistedSquash,
+  diffFilesNoIndex,
+  getCurrentBranch,
+  getDiff,
+  getHeadSha,
+  listModifiedPreexistingTests,
+  pushBranch,
+  snapshotIgnoredFiles,
+  switchBranch,
+} from "../src/core/git.mjs";
+
+const tempDirs = [];
+
+function makeTempDir(prefix = "guild-git-test-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function rawGit(cwd, args) {
+  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+function initMainRepo(dir, { withUserConfig = true } = {}) {
+  rawGit(dir, ["init"]);
+  rawGit(dir, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+  rawGit(dir, ["config", "core.autocrlf", "false"]);
+  if (withUserConfig) {
+    rawGit(dir, ["config", "user.name", "Test User"]);
+    rawGit(dir, ["config", "user.email", "test@example.com"]);
+  }
+}
+
+function createRepoWithRemote({ withUserConfig = true } = {}) {
+  const root = makeTempDir();
+  const bareDir = path.join(root, "origin.git");
+  const repoDir = path.join(root, "repo");
+  const guildRoot = path.join(root, "guild-root");
+  fs.mkdirSync(bareDir, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(guildRoot, { recursive: true });
+
+  rawGit(bareDir, ["init", "--bare"]);
+  rawGit(bareDir, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+  initMainRepo(repoDir, { withUserConfig });
+  fs.writeFileSync(path.join(repoDir, "README.md"), "# Sample\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, ".gitignore"), ".env\n*.log\n", "utf8");
+  fs.mkdirSync(path.join(repoDir, "api/test"), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, "api"), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, "api/Dockerfile.dev"), "FROM node:22\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, "api/test/arbiter_test.exs"), "defmodule ArbiterTest do\nend\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, ".env.example"), "API_KEY=\n", "utf8");
+
+  rawGit(repoDir, ["add", "."]);
+  rawGit(repoDir, [
+    "-c",
+    "user.name=Test User",
+    "-c",
+    "user.email=test@example.com",
+    "commit",
+    "--no-verify",
+    "-m",
+    "chore: initial commit",
+  ]);
+  rawGit(repoDir, ["remote", "add", "origin", bareDir]);
+  rawGit(repoDir, ["push", "-u", "origin", "main"]);
+
+  return { root, bareDir, repoDir, guildRoot };
+}
+
+describe("preflight, branch management, and base sync", () => {
+  it("checks clean working tree, branch, head SHA, diff, and branch switching", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+
+    assert.equal(await getCurrentBranch(repoDir, opts), "main");
+    const head1 = await getHeadSha(repoDir, opts);
+    assert.match(head1, /^[0-9a-f]{40}$/);
+
+    // Ignored files do not fail assertCleanWorkingTree
+    fs.writeFileSync(path.join(repoDir, "debug.log"), "ignored\n", "utf8");
+    const clean = await assertCleanWorkingTree(repoDir, opts);
+    assert.equal(clean.clean, true);
+
+    // Untracked non-ignored file fails assertCleanWorkingTree
+    fs.writeFileSync(path.join(repoDir, "untracked.txt"), "dirty\n", "utf8");
+    await assert.rejects(() => assertCleanWorkingTree(repoDir, opts), {
+      code: "DIRTY_WORKING_TREE",
+    });
+    fs.unlinkSync(path.join(repoDir, "untracked.txt"));
+
+    const { branchName, baseSha } = await checkoutFeatureBranch(
+      repoDir,
+      "main",
+      "feature/issue-4-arbiter",
+      opts
+    );
+    assert.equal(branchName, "feature/issue-4-arbiter");
+    assert.equal(baseSha, head1);
+    assert.equal(await getCurrentBranch(repoDir, opts), "feature/issue-4-arbiter");
+
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Updated\n", "utf8");
+    const diffWt = await getDiff(repoDir, baseSha, null, opts);
+    assert.match(diffWt, /\+.# Updated|\+# Updated/);
+
+    rawGit(repoDir, ["checkout", "--", "README.md"]);
+    await switchBranch(repoDir, "main", opts);
+    assert.equal(await getCurrentBranch(repoDir, opts), "main");
+  });
+
+  it("checks base sync in online and offline modes", async () => {
+    const { root, bareDir, repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+
+    // Create a second clone to push an upstream commit to origin/main
+    const peerDir = path.join(root, "peer");
+    rawGit(root, ["clone", bareDir, peerDir]);
+    rawGit(peerDir, ["config", "user.name", "Peer"]);
+    rawGit(peerDir, ["config", "user.email", "peer@example.com"]);
+    fs.writeFileSync(path.join(peerDir, "upstream.txt"), "from peer\n", "utf8");
+    rawGit(peerDir, ["add", "upstream.txt"]);
+    rawGit(peerDir, ["commit", "-m", "feat: upstream commit"]);
+    rawGit(peerDir, ["push", "origin", "main"]);
+    const upstreamSha = rawGit(peerDir, ["rev-parse", "HEAD"]);
+
+    // Offline does not fetch so behind stays 0
+    const offlineSync = await checkBaseSync(repoDir, "main", { ...opts, offline: true });
+    assert.equal(offlineSync.fetched, false);
+    assert.equal(offlineSync.behind, 0);
+    assert.equal(offlineSync.ahead, 0);
+
+    // Online fetches and detects behind === 1
+    const onlineSync = await checkBaseSync(repoDir, "main", { ...opts, offline: false });
+    assert.equal(onlineSync.fetched, true);
+    assert.equal(onlineSync.behind, 1);
+    assert.equal(onlineSync.ahead, 0);
+    assert.equal(onlineSync.originSha, upstreamSha);
+  });
+
+  it("refuses local and remote branch collisions", async () => {
+    const { root, bareDir, repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+
+    // Existing local branch collision
+    rawGit(repoDir, ["branch", "feature/local-taken"]);
+    await assert.rejects(
+      () => assertBranchAvailable(repoDir, "feature/local-taken", opts),
+      { code: "BRANCH_EXISTS" }
+    );
+    await assert.rejects(
+      () => checkoutFeatureBranch(repoDir, "main", "feature/local-taken", opts),
+      { code: "BRANCH_EXISTS" }
+    );
+
+    // Existing remote branch collision
+    const peerDir = path.join(root, "peer-branch");
+    rawGit(root, ["clone", bareDir, peerDir]);
+    rawGit(peerDir, ["config", "user.name", "Peer"]);
+    rawGit(peerDir, ["config", "user.email", "peer@example.com"]);
+    rawGit(peerDir, ["checkout", "-b", "feature/remote-taken"]);
+    rawGit(peerDir, ["push", "-u", "origin", "feature/remote-taken"]);
+
+    await assert.rejects(
+      () => assertBranchAvailable(repoDir, "feature/remote-taken", opts),
+      { code: "BRANCH_EXISTS" }
+    );
+  });
+});
+
+describe("pre-subcommand gitGlobalArgs, empty hooks dir, and commit.gpgsign=false", () => {
+  it("prepends gitGlobalArgs before subcommand and neutralizes failing repo hooks and gpgsign", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote({ withUserConfig: false });
+
+    // Poison repo-local hooks, custom core.hooksPath, and gpg signing
+    const repoHooksDir = path.join(repoDir, ".git/hooks");
+    fs.mkdirSync(repoHooksDir, { recursive: true });
+    fs.writeFileSync(path.join(repoHooksDir, "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+
+    const customHooksDir = path.join(guildRoot, "poison-hooks");
+    fs.mkdirSync(customHooksDir, { recursive: true });
+    fs.writeFileSync(path.join(customHooksDir, "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    rawGit(repoDir, ["config", "core.hooksPath", customHooksDir]);
+    rawGit(repoDir, ["config", "commit.gpgsign", "true"]);
+    rawGit(repoDir, ["config", "gpg.program", "nonexistent-gpg-binary"]);
+
+    const opts = {
+      guildRoot,
+      gitGlobalArgs: ["-c", "user.name=Guild Control", "-c", "user.email=guild@example.com"],
+    };
+
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", "feature/hooks-test", opts);
+    fs.writeFileSync(path.join(repoDir, "work.txt"), "hello\n", "utf8");
+    const patchPath = path.join(guildRoot, "attempt-1.patch");
+
+    const cp = await createCheckpointCommit(repoDir, 1, patchPath, opts);
+    assert.match(cp.sha, /^[0-9a-f]{40}$/);
+    assert.equal(rawGit(repoDir, ["show", "-s", "--format=%an", cp.sha]), "Guild Control");
+
+    const { squashedSha } = await createSquashedCommit(
+      repoDir,
+      baseSha,
+      cp.sha,
+      "feat(issue-1): hooks neutralized",
+      opts
+    );
+    assert.match(squashedSha, /^[0-9a-f]{40}$/);
+    assert.equal(rawGit(repoDir, ["show", "-s", "--format=%an", squashedSha]), "Guild Control");
+  });
+});
+
+describe("read-only and write-scoped security/boundary audits", () => {
+  it("assertUnchangedRepo detects dirty working tree and HEAD changes", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const headSha = await getHeadSha(repoDir, opts);
+
+    // Pre-existing ignored file is allowed
+    fs.writeFileSync(path.join(repoDir, "runtime.log"), "ok\n", "utf8");
+    const okRes = await assertUnchangedRepo(repoDir, headSha, opts);
+    assert.equal(okRes.ok, true);
+
+    // Tracked edit fails
+    fs.writeFileSync(path.join(repoDir, "README.md"), "mutated\n", "utf8");
+    await assert.rejects(() => assertUnchangedRepo(repoDir, headSha, opts), {
+      code: "REPO_MUTATION_VIOLATION",
+    });
+    rawGit(repoDir, ["checkout", "--", "README.md"]);
+
+    // Unexpected commit fails
+    fs.writeFileSync(path.join(repoDir, "extra.txt"), "1\n", "utf8");
+    rawGit(repoDir, ["add", "extra.txt"]);
+    rawGit(repoDir, ["commit", "-m", "unauthorized"]);
+    await assert.rejects(() => assertUnchangedRepo(repoDir, headSha, opts), {
+      code: "REPO_MUTATION_VIOLATION",
+    });
+  });
+
+  it("blocks protected paths (including :(glob,icase) api/Dockerfile.dev), unauthorized commits, secrets, and zero-diff while exempting .env.example", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const protectedPaths = [
+      ".github/workflows/**",
+      "docker-compose*.yml",
+      "**/Dockerfile*",
+      "Makefile",
+      "scripts/**",
+    ];
+    const testFilePatterns = ["**/test/**", "*_test.exs"];
+
+    // Pre-existing ignored .env should be tolerated if unchanged/pre-existing
+    fs.writeFileSync(path.join(repoDir, ".env"), "OLD_SECRET=1\n", "utf8");
+    const preIgnored = await snapshotIgnoredFiles(repoDir, opts);
+    assert.equal(preIgnored.has(".env"), true);
+
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", "feature/audit-test", opts);
+
+    // 1. Zero-diff fails
+    await assert.rejects(
+      () => auditWriteChanges(repoDir, baseSha, baseSha, protectedPaths, testFilePatterns, preIgnored, opts),
+      { code: "ZERO_DIFF" }
+    );
+
+    // 2. Protected path match via :(glob,icase) on api/Dockerfile.dev
+    fs.writeFileSync(path.join(repoDir, "api/Dockerfile.dev"), "FROM node:24\n", "utf8");
+    await assert.rejects(
+      () => auditWriteChanges(repoDir, baseSha, baseSha, protectedPaths, testFilePatterns, preIgnored, opts),
+      (err) => err.code === "PROTECTED_PATH_VIOLATION" && err.files.includes("api/Dockerfile.dev")
+    );
+    rawGit(repoDir, ["checkout", "--", "api/Dockerfile.dev"]);
+
+    // 3. Protected path match case-insensitively on Makefile / .github/workflows
+    fs.mkdirSync(path.join(repoDir, ".GITHUB/workflows"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, ".GITHUB/workflows/ci.yml"), "name: ci\n", "utf8");
+    await assert.rejects(
+      () => auditWriteChanges(repoDir, baseSha, baseSha, protectedPaths, testFilePatterns, preIgnored, opts),
+      { code: "PROTECTED_PATH_VIOLATION" }
+    );
+    fs.rmSync(path.join(repoDir, ".GITHUB"), { recursive: true, force: true });
+
+    // 4. Newly created .env.local (ignored by .env*) or .pem fails
+    fs.writeFileSync(path.join(repoDir, "server.pem"), "PEM\n", "utf8");
+    await assert.rejects(
+      () => auditWriteChanges(repoDir, baseSha, baseSha, protectedPaths, testFilePatterns, preIgnored, opts),
+      (err) => err.code === "SECRET_FILE_VIOLATION" && err.files.includes("server.pem")
+    );
+    fs.unlinkSync(path.join(repoDir, "server.pem"));
+
+    // 5. Exempt .env.example / .env.sample + flag modified pre-existing tests vs new tests
+    fs.writeFileSync(path.join(repoDir, ".env.example"), "API_KEY=demo\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, ".env.sample"), "SAMPLE=1\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "api/test/arbiter_test.exs"), "defmodule ArbiterTest do\n  # edited\nend\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "api/test/brand_new_test.exs"), "defmodule BrandNewTest do\nend\n", "utf8");
+
+    const audit = await auditWriteChanges(
+      repoDir,
+      baseSha,
+      baseSha,
+      protectedPaths,
+      testFilePatterns,
+      preIgnored,
+      opts
+    );
+    assert.equal(audit.ok, true);
+    assert.deepEqual(audit.modifiedPreexistingTests, ["api/test/arbiter_test.exs"]);
+    assert.equal(audit.filesChanged.includes("api/test/brand_new_test.exs"), true);
+
+    // 6. Unauthorized commit check
+    rawGit(repoDir, ["add", "."]);
+    rawGit(repoDir, ["commit", "-m", "rogue commit"]);
+    await assert.rejects(
+      () => auditWriteChanges(repoDir, baseSha, baseSha, protectedPaths, testFilePatterns, preIgnored, opts),
+      { code: "UNAUTHORIZED_COMMIT" }
+    );
+  });
+});
+
+describe("checkpoints, archiveAndRollback, squash, detectUnpersistedSquash, pushBranch, diffFilesNoIndex", () => {
+  it("creates incremental checkpoints, lists modified pre-existing tests, squashes via commit-tree, detects unpersisted squash, and pushes idempotently", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", "feature/issue-7-squash", opts);
+
+    // Attempt 1: modify README + modify pre-existing test
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Attempt 1\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "api/test/arbiter_test.exs"), "# modified test\n", "utf8");
+    const patch1 = path.join(guildRoot, "artifacts/attempt-1.patch");
+    const cp1 = await createCheckpointCommit(repoDir, 1, patch1, opts);
+    assert.equal(rawGit(repoDir, ["show", "-s", "--format=%s", cp1.sha]), "wip(guild): attempt 1");
+    assert.match(fs.readFileSync(patch1, "utf8"), /\+# Attempt 1/);
+
+    // Attempt 2: add new source & new test
+    fs.writeFileSync(path.join(repoDir, "api/arbiter.ex"), "defmodule Arbiter do\nend\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "api/test/new_test.exs"), "# new test\n", "utf8");
+    const patch2 = path.join(guildRoot, "artifacts/attempt-2.patch");
+    const cp2 = await createCheckpointCommit(repoDir, 2, patch2, opts);
+
+    // Pre-existing modified test list across baseSha..cp2 excludes brand new test
+    const modTests = await listModifiedPreexistingTests(
+      repoDir,
+      baseSha,
+      cp2.sha,
+      ["api/test/**", "*_test.exs"],
+      opts
+    );
+    assert.deepEqual(modTests, ["api/test/arbiter_test.exs"]);
+
+    // Before squash, detectUnpersistedSquash returns null
+    assert.equal(await detectUnpersistedSquash(repoDir, baseSha, cp2.sha, opts), null);
+
+    // Squash via commit-tree
+    const { squashedSha } = await createSquashedCommit(
+      repoDir,
+      baseSha,
+      cp2.sha,
+      "feat(issue-7): implement arbiter",
+      opts
+    );
+    assert.equal(await getHeadSha(repoDir, opts), squashedSha);
+    assert.equal(rawGit(repoDir, ["show", "-s", "--format=%P", squashedSha]), baseSha);
+    assert.equal(
+      rawGit(repoDir, ["rev-parse", `${squashedSha}^{tree}`]),
+      rawGit(repoDir, ["rev-parse", `${cp2.sha}^{tree}`])
+    );
+
+    // detectUnpersistedSquash finds squashedSha
+    assert.equal(await detectUnpersistedSquash(repoDir, baseSha, cp2.sha, opts), squashedSha);
+
+    // First push succeeds
+    const push1 = await pushBranch(repoDir, "feature/issue-7-squash", squashedSha, opts);
+    assert.deepEqual(push1, { pushed: true, remoteSha: squashedSha });
+
+    // Second push with same expected SHA skips idempotently
+    const push2 = await pushBranch(repoDir, "feature/issue-7-squash", squashedSha, opts);
+    assert.deepEqual(push2, { pushed: false, remoteSha: squashedSha });
+
+    // Diverged expected SHA throws REMOTE_DIVERGED without force-pushing
+    await assert.rejects(
+      () => pushBranch(repoDir, "feature/issue-7-squash", "0".repeat(40), opts),
+      { code: "REMOTE_DIVERGED" }
+    );
+  });
+
+  it("archiveAndRollback preserves pre-existing .env and tracked .env.example while removing newly introduced .env", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+
+    // Pre-existing ignored .env and .gitignore change for .env.local
+    fs.writeFileSync(path.join(repoDir, ".env"), "KEEP_ME=1\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, ".gitignore"), ".env*\n!.env.example\n*.log\n", "utf8");
+    rawGit(repoDir, ["add", ".gitignore"]);
+    rawGit(repoDir, ["commit", "-m", "chore: ignore .env*"]);
+
+    const preIgnored = await snapshotIgnoredFiles(repoDir, opts);
+    assert.equal(preIgnored.has(".env"), true);
+
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", "feature/rollback-test", opts);
+
+    // Attempt 1 checkpoint
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Checkpoint 1\n", "utf8");
+    const cp1 = await createCheckpointCommit(
+      repoDir,
+      1,
+      path.join(guildRoot, "artifacts/attempt-1.patch"),
+      opts
+    );
+    assert.notEqual(cp1.sha, baseSha);
+
+    // Attempt 2 leaves tracked diff, untracked file, and newly created ignored .env.local
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Broken Attempt 2\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "scratch-new.txt"), "untracked work\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, ".env.local"), "LEAKED=secret\n", "utf8");
+
+    const archiveDir = path.join(guildRoot, "artifacts/aborted-implementing-2");
+    const archived = await archiveAndRollback(repoDir, cp1.sha, archiveDir, preIgnored, opts);
+
+    assert.equal(fs.existsSync(archived.trackedPatchPath), true);
+    assert.match(fs.readFileSync(archived.trackedPatchPath, "utf8"), /\+# Broken Attempt 2/);
+    assert.equal(archived.copiedFiles.includes("scratch-new.txt"), true);
+    assert.equal(archived.copiedFiles.includes(".env.local"), true);
+    assert.equal(
+      fs.readFileSync(path.join(archiveDir, "files/scratch-new.txt"), "utf8"),
+      "untracked work\n"
+    );
+    assert.equal(
+      fs.readFileSync(path.join(archiveDir, "files/.env.local"), "utf8"),
+      "LEAKED=secret\n"
+    );
+
+    // Repo restored to cp1.sha, untracked & newly ignored removed, pre-existing .env & .env.example preserved
+    assert.equal(await getHeadSha(repoDir, opts), cp1.sha);
+    assert.equal(fs.readFileSync(path.join(repoDir, "README.md"), "utf8"), "# Checkpoint 1\n");
+    assert.equal(fs.existsSync(path.join(repoDir, "scratch-new.txt")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, ".env.local")), false);
+    assert.equal(fs.readFileSync(path.join(repoDir, ".env"), "utf8"), "KEEP_ME=1\n");
+    assert.equal(fs.existsSync(path.join(repoDir, ".env.example")), true);
+  });
+
+  it("diffFilesNoIndex normalizes LF, handles exit 0 and exit 1, and rejects invalid paths", async () => {
+    const dir = makeTempDir("guild-noindex-");
+    const guildRoot = path.join(dir, "guild");
+    const baseline = path.join(dir, "spec.baseline.md");
+    const edited = path.join(dir, "spec.md");
+
+    // CRLF vs LF identical content -> exit 0 -> empty diff
+    fs.writeFileSync(baseline, "# Spec\r\nLine 1\r\n", "utf8");
+    fs.writeFileSync(edited, "# Spec\nLine 1\n", "utf8");
+    const noDiff = await diffFilesNoIndex(baseline, edited, { guildRoot });
+    assert.equal(noDiff, "");
+
+    // Modified content -> exit 1 -> non-empty unified diff
+    fs.writeFileSync(edited, "# Spec\nLine 1\nLine 2\n", "utf8");
+    const withDiff = await diffFilesNoIndex(baseline, edited, { guildRoot });
+    assert.match(withDiff, /\+Line 2/);
+    assert.match(withDiff, /spec\.baseline\.md/);
+    assert.match(withDiff, /spec\.md/);
+
+    // Missing file -> error
+    await assert.rejects(
+      () => diffFilesNoIndex(path.join(dir, "missing.md"), edited, { guildRoot })
+    );
+  });
+});
