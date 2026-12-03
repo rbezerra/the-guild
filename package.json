@@ -1,6 +1,7 @@
 {
   "name": "the-guild",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "description": "Agent-agnostic software factory CLI separating deterministic host SCM/QA control from stateless coding-agent CLIs.",
   "type": "module",
