@@ -28,12 +28,12 @@
     "maxArtificerAttempts": 5
   },
   "timeoutsSec": {
-    "sage": 300,
-    "goldfish": 240,
-    "artificer": 600,
-    "paladin": 240,
+    "sage": 600,
+    "goldfish": 480,
+    "artificer": 900,
+    "paladin": 480,
     "gauntlet": 300,
-    "bard": 240
+    "bard": 480
   },
   "gauntlet": {
     "preflightCmd": ["docker", "compose", "exec", "-T", "db", "pg_isready", "-U", "postgres"],
