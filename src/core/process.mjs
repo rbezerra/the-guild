@@ -1,0 +1,572 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { collectSecretValues, createRedactingLineTransform } from "./redactor.mjs";
+
+const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
+
+const ALLOWED_OS_VARS = [
+  "PATH",
+  "SYSTEMROOT",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "HOME",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "APPDATA",
+  "COMSPEC",
+  "PATHEXT",
+];
+
+const ALLOWED_PROXY_VARS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+];
+
+function lookupEnv(env, name) {
+  if (!env || typeof env !== "object") {
+    return undefined;
+  }
+  if (Object.prototype.hasOwnProperty.call(env, name)) {
+    return env[name];
+  }
+  if (process.platform === "win32") {
+    const upper = name.toUpperCase();
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === upper) {
+        return env[key];
+      }
+    }
+  }
+  return undefined;
+}
+
+function isFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveWindowsBinary(command, env) {
+  if (/\.(cmd|bat)$/i.test(command)) {
+    throw new Error(
+      `Refusing to execute Windows batch shim "${command}" with shell: false; invoke the underlying executable directly.`
+    );
+  }
+
+  const pathextRaw = lookupEnv(env, "PATHEXT") ?? process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD";
+  const exts = pathextRaw
+    .split(";")
+    .map((e) => e.trim())
+    .filter(Boolean);
+
+  const hasSeparator = command.includes("/") || command.includes("\\");
+  if (hasSeparator) {
+    if (path.extname(command)) {
+      return command;
+    }
+    for (const ext of exts) {
+      const candidate = `${command}${ext}`;
+      if (isFile(candidate)) {
+        if (/\.(cmd|bat)$/i.test(candidate)) {
+          throw new Error(
+            `Refusing to execute Windows batch shim "${candidate}" with shell: false; invoke the underlying executable directly.`
+          );
+        }
+        return candidate;
+      }
+    }
+    return command;
+  }
+
+  const pathVar = env ? lookupEnv(env, "PATH") : process.env.PATH;
+  if (!pathVar) {
+    return command;
+  }
+
+  const hasExplicitExt = Boolean(path.extname(command));
+  for (const dir of pathVar.split(path.delimiter)) {
+    if (!dir) {
+      continue;
+    }
+    if (hasExplicitExt) {
+      const candidate = path.join(dir, command);
+      if (isFile(candidate)) {
+        if (/\.(cmd|bat)$/i.test(candidate)) {
+          throw new Error(
+            `Refusing to execute Windows batch shim "${candidate}" with shell: false; invoke the underlying executable directly.`
+          );
+        }
+        return candidate;
+      }
+      continue;
+    }
+
+    for (const ext of exts) {
+      const candidate = path.join(dir, `${command}${ext}`);
+      if (isFile(candidate)) {
+        if (/\.(cmd|bat)$/i.test(candidate)) {
+          throw new Error(
+            `Refusing to execute Windows batch shim "${candidate}" with shell: false; invoke the underlying executable directly.`
+          );
+        }
+        return candidate;
+      }
+    }
+  }
+
+  return command;
+}
+
+function resolveCommand(command, env) {
+  if (typeof command !== "string" || command.trim().length === 0) {
+    throw new Error("spawnProcess requires a non-empty command string.");
+  }
+  if (process.platform === "win32") {
+    return resolveWindowsBinary(command, env);
+  }
+  return command;
+}
+
+/**
+ * Ensures gitignored runtime isolation directories and empty gitconfig file exist under `<guildRoot>/.runtime/`.
+ */
+export function ensureRuntimeDirs(guildRoot) {
+  if (!guildRoot || typeof guildRoot !== "string") {
+    throw new TypeError("guildRoot must be a non-empty path string.");
+  }
+  const runtimeRoot = path.join(guildRoot, ".runtime");
+  const emptyGhConfig = path.join(runtimeRoot, "empty-gh-config");
+  const emptyGitConfigDir = path.join(runtimeRoot, "empty-gitconfig-dir");
+  const emptyHooksDir = path.join(runtimeRoot, "empty-hooks");
+  const emptyGitConfigFile = path.join(runtimeRoot, "empty-gitconfig");
+
+  fs.mkdirSync(emptyGhConfig, { recursive: true });
+  fs.mkdirSync(emptyGitConfigDir, { recursive: true });
+  fs.mkdirSync(emptyHooksDir, { recursive: true });
+
+  let needsCreateOrTruncate = true;
+  try {
+    const stat = fs.statSync(emptyGitConfigFile);
+    if (stat.isFile() && stat.size === 0) {
+      needsCreateOrTruncate = false;
+    }
+  } catch {
+    needsCreateOrTruncate = true;
+  }
+  if (needsCreateOrTruncate) {
+    fs.writeFileSync(emptyGitConfigFile, "", "utf8");
+  }
+
+  return {
+    emptyGhConfig,
+    emptyGitConfigDir,
+    emptyGitConfigFile,
+    emptyHooksDir,
+  };
+}
+
+/**
+ * Builds an allowlisted agent subprocess environment with host SCM/SSH neutralizers
+ * compatible with Git >= 2.24 and Git >= 2.32, and collects secret values for redaction.
+ */
+export function buildAgentEnv({
+  baseEnv = process.env,
+  requiredEnvVars = {},
+  runtimeDirs,
+  secretEnvNames = [],
+}) {
+  if (!runtimeDirs || typeof runtimeDirs !== "object") {
+    throw new TypeError("runtimeDirs is required.");
+  }
+
+  const env = {};
+
+  for (const name of [...ALLOWED_OS_VARS, ...ALLOWED_PROXY_VARS]) {
+    const val = lookupEnv(baseEnv, name);
+    if (val !== undefined) {
+      env[name] = String(val);
+    }
+  }
+
+  const passthrough = Array.isArray(requiredEnvVars?.passthrough)
+    ? requiredEnvVars.passthrough
+    : [];
+  const adapterSecrets = Array.isArray(requiredEnvVars?.secret) ? requiredEnvVars.secret : [];
+
+  for (const name of [...passthrough, ...adapterSecrets]) {
+    if (typeof name !== "string" || name.length === 0) {
+      continue;
+    }
+    const val = lookupEnv(baseEnv, name);
+    if (val !== undefined) {
+      env[name] = String(val);
+    }
+  }
+
+  const failingSshCommand = process.platform === "win32" ? "cmd /c exit 1" : "false";
+
+  // Inject SCM/SSH neutralizers after passthrough/secret so they cannot be overridden.
+  env.GH_CONFIG_DIR = runtimeDirs.emptyGhConfig;
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.XDG_CONFIG_HOME = runtimeDirs.emptyGitConfigDir;
+  env.GIT_CONFIG_GLOBAL = runtimeDirs.emptyGitConfigFile;
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_ASKPASS = "";
+  env.SSH_AUTH_SOCK = "";
+  env.GIT_SSH_COMMAND = failingSshCommand;
+  env.GIT_CONFIG_COUNT = "2";
+  env.GIT_CONFIG_KEY_0 = "credential.helper";
+  env.GIT_CONFIG_VALUE_0 = "";
+  env.GIT_CONFIG_KEY_1 = "core.sshCommand";
+  env.GIT_CONFIG_VALUE_1 = failingSshCommand;
+
+  const secretValues = collectSecretValues(baseEnv, [...adapterSecrets, ...(secretEnvNames ?? [])]);
+
+  return { env, secretValues };
+}
+
+/**
+ * Terminates a process and its descendants.
+ * Treats already-exited PIDs as non-fatal on both Windows and POSIX.
+ */
+export async function killProcessTree(pid) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return;
+  }
+
+  if (process.platform === "win32") {
+    await new Promise((resolve, reject) => {
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        shell: false,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const chunks = [];
+      killer.stdout?.on("data", (d) => chunks.push(d));
+      killer.stderr?.on("data", (d) => chunks.push(d));
+
+      killer.on("error", (err) => {
+        if (err.code === "ESRCH" || err.code === "ENOENT") {
+          resolve();
+          return;
+        }
+        reject(err);
+      });
+
+      killer.on("close", (code) => {
+        if (code === 0 || code === 128) {
+          resolve();
+          return;
+        }
+        const output = Buffer.concat(chunks).toString("utf8").trim();
+        if (/not found|não foi encontrado|no running instance/i.test(output)) {
+          resolve();
+          return;
+        }
+        reject(new Error(`taskkill /PID ${pid} failed (exit ${code}): ${output}`));
+      });
+    });
+    return;
+  }
+
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch (err) {
+    if (err?.code === "ESRCH") {
+      return;
+    }
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch (innerErr) {
+      if (innerErr?.code !== "ESRCH") {
+        throw innerErr;
+      }
+    }
+  }
+}
+
+function openLogStream(filePath) {
+  if (!filePath) {
+    return null;
+  }
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  return fs.createWriteStream(filePath, { flags: "w", encoding: "utf8" });
+}
+
+function closeWriteStream(stream) {
+  if (!stream) {
+    return Promise.resolve();
+  }
+  if (stream.writableFinished || stream.closed) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const done = () => resolve();
+    stream.once("finish", done);
+    stream.once("close", done);
+    stream.once("error", done);
+    stream.end();
+  });
+}
+
+/**
+ * Spawns a child process with `shell: false`, optional stdin, timeout tree-kill,
+ * 4 MB in-memory capture cap per stream, and redacted line streaming to log files / verbose callback.
+ */
+export async function spawnProcess({
+  command,
+  args = [],
+  cwd = process.cwd(),
+  env = process.env,
+  stdinText = null,
+  timeoutMs,
+  stdoutFile = null,
+  stderrFile = null,
+  secretValues = [],
+  onVerboseLine = null,
+}) {
+  const resolvedCommand = resolveCommand(command, env);
+  const startMs = Date.now();
+
+  const stdoutLog = openLogStream(stdoutFile);
+  const stderrLog = openLogStream(stderrFile);
+
+  const stdoutTransform =
+    stdoutLog || typeof onVerboseLine === "function"
+      ? createRedactingLineTransform(secretValues, (line) => {
+          stdoutLog?.write(`${line}\n`);
+          if (typeof onVerboseLine === "function") {
+            onVerboseLine(line, "stdout");
+          }
+        })
+      : null;
+
+  const stderrTransform =
+    stderrLog || typeof onVerboseLine === "function"
+      ? createRedactingLineTransform(secretValues, (line) => {
+          stderrLog?.write(`${line}\n`);
+          if (typeof onVerboseLine === "function") {
+            onVerboseLine(line, "stderr");
+          }
+        })
+      : null;
+
+  const hasStdin = stdinText !== null && stdinText !== undefined;
+
+  let child;
+  try {
+    child = spawn(resolvedCommand, args, {
+      cwd,
+      env,
+      shell: false,
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    await Promise.all([closeWriteStream(stdoutLog), closeWriteStream(stderrLog)]);
+    throw err;
+  }
+
+  return await new Promise((resolve, reject) => {
+    const stdoutChunks = [];
+    let stdoutBytes = 0;
+    const stderrChunks = [];
+    let stderrBytes = 0;
+    let timedOut = false;
+    let settled = false;
+    let timer = null;
+
+    if (typeof timeoutMs === "number" && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        if (child.pid) {
+          killProcessTree(child.pid).catch(() => {});
+        }
+      }, timeoutMs);
+    }
+
+    function appendBounded(chunks, currentBytes, data) {
+      if (currentBytes >= MAX_CAPTURE_BYTES || !data || data.length === 0) {
+        return currentBytes;
+      }
+      const remaining = MAX_CAPTURE_BYTES - currentBytes;
+      if (data.length <= remaining) {
+        chunks.push(data);
+        return currentBytes + data.length;
+      }
+      chunks.push(data.subarray(0, remaining));
+      return MAX_CAPTURE_BYTES;
+    }
+
+    if (hasStdin && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(String(stdinText));
+    }
+
+    child.stdout?.on("data", (chunk) => {
+      stdoutBytes = appendBounded(stdoutChunks, stdoutBytes, chunk);
+      stdoutTransform?.push(chunk);
+    });
+
+    child.stderr?.on("data", (chunk) => {
+      stderrBytes = appendBounded(stderrChunks, stderrBytes, chunk);
+      stderrTransform?.push(chunk);
+    });
+
+    child.on("error", async (err) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+      }
+      stdoutTransform?.flush();
+      stderrTransform?.flush();
+      await Promise.all([closeWriteStream(stdoutLog), closeWriteStream(stderrLog)]);
+      reject(err);
+    });
+
+    child.on("close", async (code) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+      }
+      stdoutTransform?.flush();
+      stderrTransform?.flush();
+      await Promise.all([closeWriteStream(stdoutLog), closeWriteStream(stderrLog)]);
+
+      resolve({
+        exitCode: typeof code === "number" ? code : null,
+        durationMs: Date.now() - startMs,
+        timedOut,
+        stdoutText: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderrText: Buffer.concat(stderrChunks).toString("utf8"),
+      });
+    });
+  });
+}
+
+function sanitizeLogSegment(segment) {
+  return String(segment).replace(/[^A-Za-z0-9._-]+/g, "-");
+}
+
+/**
+ * Creates a control-plane `exec` callback passed to adapters so adapters never spawn
+ * unredacted subprocesses or write unredacted log files directly.
+ */
+export function createAdapterExec({
+  cwd,
+  env,
+  secretValues = [],
+  logDir = null,
+  logPrefix = "cmd",
+  onVerboseLine = null,
+}) {
+  let callCount = 0;
+
+  return async function exec({ command, args = [], stdinText = null, timeoutMs, logName = null }) {
+    callCount += 1;
+    let stdoutFile = null;
+    let stderrFile = null;
+
+    if (logDir) {
+      const prefix = sanitizeLogSegment(logPrefix || "cmd");
+      const suffix = logName ? sanitizeLogSegment(logName) : String(callCount);
+      const base = `${prefix}-${suffix}`;
+      stdoutFile = path.join(logDir, `${base}.stdout.log`);
+      stderrFile = path.join(logDir, `${base}.stderr.log`);
+    }
+
+    return await spawnProcess({
+      command,
+      args,
+      cwd,
+      env,
+      stdinText,
+      timeoutMs,
+      stdoutFile,
+      stderrFile,
+      secretValues,
+      onVerboseLine,
+    });
+  };
+}
+
+/**
+ * Best-effort cleanup of Docker containers labeled `guild.quest=<questId>`.
+ */
+export async function cleanupDockerContainers(questId, { exec = null } = {}) {
+  if (!questId || typeof questId !== "string") {
+    return { removed: [] };
+  }
+
+  const runner =
+    typeof exec === "function"
+      ? exec
+      : (opts) =>
+          spawnProcess({
+            ...opts,
+            cwd: process.cwd(),
+            env: process.env,
+          });
+
+  let psResult;
+  try {
+    psResult = await runner({
+      command: "docker",
+      args: ["ps", "-q", "--filter", `label=guild.quest=${questId}`],
+      timeoutMs: 10000,
+    });
+  } catch {
+    return { removed: [] };
+  }
+
+  if (!psResult || psResult.exitCode !== 0) {
+    return { removed: [] };
+  }
+
+  const ids = psResult.stdoutText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  if (ids.length === 0) {
+    return { removed: [] };
+  }
+
+  try {
+    const rmResult = await runner({
+      command: "docker",
+      args: ["rm", "-f", ...ids],
+      timeoutMs: 15000,
+    });
+    if (!rmResult || rmResult.exitCode !== 0) {
+      const partial = (rmResult?.stdoutText ?? "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      return { removed: partial };
+    }
+    const confirmed = rmResult.stdoutText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return { removed: confirmed.length > 0 ? confirmed : ids };
+  } catch {
+    return { removed: [] };
+  }
+}

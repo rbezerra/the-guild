@@ -1,0 +1,648 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import {
+  EVENT_TYPES,
+  acquireCheckoutLease,
+  acquireProcessLock,
+  appendEvent,
+  computeSha256,
+  computeStringSha256,
+  createInitialState,
+  findQuestDir,
+  generateQuestId,
+  getQuestPaths,
+  initQuestStore,
+  listQuests,
+  readCheckoutLease,
+  readEvents,
+  readState,
+  releaseCheckoutLease,
+  repairChronicle,
+  writeArtifact,
+  writeState,
+} from "../src/core/store.mjs";
+
+const tempDirs = [];
+
+function makeTempDir(prefix = "guild-store-test-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function sampleState(guildRoot, overrides = {}) {
+  const now = overrides.now ?? new Date("2026-12-02T15:00:12.000Z");
+  const repoSlug = overrides.repoSlug ?? "ticket-rush";
+  const issueNumber = overrides.issueNumber ?? 4;
+  const questId = overrides.questId ?? generateQuestId(repoSlug, issueNumber, now);
+  return createInitialState({
+    questId,
+    repoSlug,
+    adapter: "agy",
+    model: "gemini-2.5-pro",
+    effort: "high",
+    paladinEnabled: false,
+    lenses: ["zoom-out", "design", "readiness"],
+    baseBranch: "main",
+    branchName: `feature/issue-${issueNumber}-arbiter`,
+    issueSnapshot: {
+      number: issueNumber,
+      title: "Implement Strategy A OTP EventArbiter",
+      body: "Issue body line 1\nIssue body line 2",
+      labels: ["boss"],
+      state: "OPEN",
+      url: `https://github.com/acme/${repoSlug}/issues/${issueNumber}`,
+    },
+    now,
+    ...overrides,
+  });
+}
+
+describe("EVENT_TYPES", () => {
+  it("exports the exact 17 event type strings", () => {
+    assert.deepEqual(EVENT_TYPES, [
+      "quest_started",
+      "substep_completed",
+      "goldfish_completed",
+      "spec_ready",
+      "spec_revised",
+      "spec_approved",
+      "attempt_started",
+      "attempt_checkpointed",
+      "gauntlet_passed",
+      "gauntlet_failed",
+      "paladin_reviewed",
+      "pr_squashed",
+      "pr_pushed",
+      "pr_opened",
+      "quest_paused",
+      "quest_blocked",
+      "quest_terminal",
+    ]);
+    assert.equal(EVENT_TYPES.length, 17);
+  });
+});
+
+describe("quest ID, paths, state initialization, lookup, and listing", () => {
+  it("generates unique same-minute quest IDs matching the required format", () => {
+    const fixedNow = new Date("2026-12-02T15:00:12.000Z");
+    const ids = new Set();
+    for (let i = 0; i < 20; i += 1) {
+      const id = generateQuestId("ticket-rush", 4, fixedNow);
+      assert.match(id, /^ticket-rush-issue-4-20261202-150012-[0-9a-f]{4}$/);
+      ids.add(id);
+    }
+    assert.equal(ids.size, 20);
+  });
+
+  it("initializes quest store with full v1 schema, directories, findQuestDir, and listQuests", () => {
+    const guildRoot = makeTempDir();
+    const initial = sampleState(guildRoot);
+    const paths = getQuestPaths(guildRoot, "ticket-rush", 4, initial.questId);
+
+    const initialized = initQuestStore(guildRoot, initial);
+    assert.equal(initialized.questDir, paths.questDir);
+    assert.equal(initialized.statePath, paths.statePath);
+    assert.equal(initialized.eventsPath, paths.eventsPath);
+
+    assert.equal(fs.existsSync(paths.artifactsDir), true);
+    assert.equal(fs.existsSync(paths.logsDir), true);
+    assert.equal(fs.existsSync(paths.draftsDir), true);
+    assert.equal(fs.existsSync(paths.statePath), true);
+    assert.equal(fs.existsSync(paths.eventsPath), true);
+    assert.equal(fs.readFileSync(paths.eventsPath, "utf8"), "");
+
+    assert.equal(initial.schemaVersion, 1);
+    assert.deepEqual(initial.retryCounts, {
+      spec: 0,
+      gauntlet: 0,
+      paladin: 0,
+      artificerAttempts: 0,
+    });
+    assert.deepEqual(initial.grantedRetries, {
+      spec: 0,
+      gauntlet: 0,
+      paladin: 0,
+      artificerAttempts: 0,
+    });
+    assert.deepEqual(initial.substeps, {});
+    assert.deepEqual(initial.checkpoint1, {
+      specSha256: null,
+      manualDiffPath: null,
+      approvedAt: null,
+    });
+    assert.deepEqual(initial.publishing, {
+      squashedSha: null,
+      pushedSha: null,
+      prNumber: null,
+      prUrl: null,
+    });
+    assert.deepEqual(initial.escalation, {
+      reason: null,
+      failedState: null,
+      summary: null,
+      archiveDir: null,
+      occurredAt: null,
+    });
+    assert.deepEqual(initial.pr, {
+      number: null,
+      url: null,
+      state: null,
+    });
+    assert.equal(initial.issueBodySha256, computeStringSha256(initial.issueSnapshot.body));
+
+    assert.throws(() => initQuestStore(guildRoot, initial), /already exists/);
+
+    const found = findQuestDir(guildRoot, initial.questId);
+    assert.deepEqual(found, {
+      questDir: paths.questDir,
+      repoSlug: "ticket-rush",
+      statePath: paths.statePath,
+      eventsPath: paths.eventsPath,
+    });
+
+    assert.throws(() => findQuestDir(guildRoot, "missing-quest-id"), /Quest not found/);
+
+    // Second quest for sorting check
+    const second = sampleState(guildRoot, {
+      repoSlug: "other-repo",
+      issueNumber: 7,
+      now: new Date("2026-12-02T16:00:00.000Z"),
+    });
+    initQuestStore(guildRoot, second);
+
+    const listed = listQuests(guildRoot);
+    assert.equal(listed.length, 2);
+    assert.equal(listed[0].questId, second.questId);
+    assert.equal(listed[0].repoSlug, "other-repo");
+    assert.equal(listed[0].state, "INIT");
+    assert.equal(listed[1].questId, initial.questId);
+  });
+
+  it("throws an ambiguity error if duplicate questId directories exist", () => {
+    const guildRoot = makeTempDir();
+    const s1 = sampleState(guildRoot, { repoSlug: "repo-a", questId: "shared-issue-1-20261202-000000-abcd" });
+    const s2 = sampleState(guildRoot, { repoSlug: "repo-b", questId: "shared-issue-1-20261202-000000-abcd" });
+    initQuestStore(guildRoot, s1);
+    initQuestStore(guildRoot, s2);
+
+    assert.throws(() => findQuestDir(guildRoot, "shared-issue-1-20261202-000000-abcd"), /Ambiguous questId/);
+  });
+});
+
+describe("writeState NTFS atomic rename retries", () => {
+  it("retries EPERM/EBUSY up to 5 times at [25, 50, 100, 200, 400] ms and succeeds on the 6th attempt", () => {
+    const guildRoot = makeTempDir();
+    const initial = sampleState(guildRoot);
+    const { questDir } = initQuestStore(guildRoot, initial);
+
+    const updated = { ...initial, state: "ANALYZING", updatedAt: "2026-12-02T15:05:00.000Z" };
+    const sleepDelays = [];
+    const errorCodes = ["EPERM", "EBUSY", "EPERM", "EBUSY", "EPERM"];
+    let attempts = 0;
+
+    writeState(questDir, updated, {
+      renameSync(src, dest) {
+        attempts += 1;
+        if (attempts <= 5) {
+          const err = new Error(`Simulated ${errorCodes[attempts - 1]}`);
+          err.code = errorCodes[attempts - 1];
+          throw err;
+        }
+        fs.renameSync(src, dest);
+      },
+      sleepSync(ms) {
+        sleepDelays.push(ms);
+      },
+    });
+
+    assert.equal(attempts, 6);
+    assert.deepEqual(sleepDelays, [25, 50, 100, 200, 400]);
+    assert.deepEqual(readState(questDir), updated);
+
+    // Ensure no leftover temp files remain
+    const files = fs.readdirSync(questDir);
+    assert.equal(files.some((f) => f.includes(".tmp.")), false);
+  });
+
+  it("rethrows after 5 failed retries and cleans up temp file", () => {
+    const guildRoot = makeTempDir();
+    const initial = sampleState(guildRoot);
+    const { questDir } = initQuestStore(guildRoot, initial);
+
+    const sleepDelays = [];
+    let attempts = 0;
+
+    assert.throws(
+      () =>
+        writeState(questDir, initial, {
+          renameSync() {
+            attempts += 1;
+            const err = new Error("Persistent EBUSY");
+            err.code = "EBUSY";
+            throw err;
+          },
+          sleepSync(ms) {
+            sleepDelays.push(ms);
+          },
+        }),
+      /Persistent EBUSY/
+    );
+
+    assert.equal(attempts, 6);
+    assert.deepEqual(sleepDelays, [25, 50, 100, 200, 400]);
+    const files = fs.readdirSync(questDir);
+    assert.equal(files.some((f) => f.includes(".tmp.")), false);
+  });
+
+  it("does not retry non-EPERM/EBUSY errors", () => {
+    const guildRoot = makeTempDir();
+    const initial = sampleState(guildRoot);
+    const { questDir } = initQuestStore(guildRoot, initial);
+
+    let attempts = 0;
+    const sleepDelays = [];
+    assert.throws(
+      () =>
+        writeState(questDir, initial, {
+          renameSync() {
+            attempts += 1;
+            const err = new Error("Access denied");
+            err.code = "EACCES";
+            throw err;
+          },
+          sleepSync(ms) {
+            sleepDelays.push(ms);
+          },
+        }),
+      /Access denied/
+    );
+
+    assert.equal(attempts, 1);
+    assert.deepEqual(sleepDelays, []);
+  });
+});
+
+describe("chronicle repair, appendEvent redaction, and readEvents", () => {
+  it("creates events.jsonl if missing and truncates incomplete trailing lines on crash recovery", () => {
+    const questDir = makeTempDir();
+
+    const created = repairChronicle(questDir);
+    assert.deepEqual(created, { nextSeq: 1, truncatedLines: 0 });
+    assert.equal(fs.existsSync(path.join(questDir, "events.jsonl")), true);
+
+    const e1 = appendEvent(questDir, {
+      questId: "q-1",
+      eventType: "quest_started",
+      fromState: null,
+      toState: "INIT",
+      actor: "guild",
+      summary: "Started quest",
+    });
+    const e2 = appendEvent(questDir, {
+      questId: "q-1",
+      eventType: "goldfish_completed",
+      fromState: "ANALYZING",
+      toState: "ANALYZING",
+      actor: "goldfish",
+      summary: "Lens zoom-out complete",
+    });
+    assert.equal(e1.seq, 1);
+    assert.equal(e2.seq, 2);
+
+    // Simulate crash leaving a partial JSONL line at EOF
+    const eventsPath = path.join(questDir, "events.jsonl");
+    fs.appendFileSync(eventsPath, '{"schemaVersion":1,"seq":3,"eventType":"spec_rea', "utf8");
+
+    const repaired = repairChronicle(questDir);
+    assert.deepEqual(repaired, { nextSeq: 3, truncatedLines: 1 });
+
+    const events = readEvents(questDir);
+    assert.equal(events.length, 2);
+    assert.equal(events[0].seq, 1);
+    assert.equal(events[1].seq, 2);
+
+    const e3 = appendEvent(questDir, {
+      questId: "q-1",
+      eventType: "spec_ready",
+      fromState: "ANALYZING",
+      toState: "AWAITING_SPEC_APPROVAL",
+      actor: "sage",
+      summary: "Spec ready",
+    });
+    assert.equal(e3.seq, 3);
+  });
+
+  it("handles a single truncated line leaving an empty chronicle", () => {
+    const questDir = makeTempDir();
+    fs.writeFileSync(path.join(questDir, "events.jsonl"), '{"schemaVersion":1,"seq":1', "utf8");
+
+    const repaired = repairChronicle(questDir);
+    assert.deepEqual(repaired, { nextSeq: 1, truncatedLines: 1 });
+    assert.deepEqual(readEvents(questDir), []);
+  });
+
+  it("redacts secrets in summary and nested strings and rejects unknown eventType", () => {
+    const questDir = makeTempDir();
+    const secretVal = "super-secret-value-1234";
+    const ghToken = "ghp_1234567890abcdef1234567890abcdef";
+
+    assert.throws(
+      () =>
+        appendEvent(questDir, {
+          questId: "q-1",
+          eventType: "not_a_real_event",
+        }),
+      /Invalid eventType/
+    );
+
+    const record = appendEvent(
+      questDir,
+      {
+        questId: "q-1",
+        eventType: "gauntlet_failed",
+        fromState: "GAUNTLET",
+        toState: "IMPLEMENTING",
+        actor: "guild",
+        summary: `Failed with token ${ghToken} and custom ${secretVal}`,
+        details: {
+          note: `nested ${secretVal}`,
+          items: [`Bearer abcdefghijklmnop`],
+        },
+      },
+      [secretVal]
+    );
+
+    assert.equal(record.schemaVersion, 1);
+    assert.equal(record.seq, 1);
+    assert.ok(record.ts);
+    assert.equal(record.summary.includes(ghToken), false);
+    assert.equal(record.summary.includes(secretVal), false);
+    assert.equal(record.details.note.includes(secretVal), false);
+    assert.equal(record.details.items[0].includes("abcdefghijklmnop"), false);
+
+    const persisted = readEvents(questDir);
+    assert.deepEqual(persisted, [record]);
+  });
+});
+
+describe("writeArtifact and SHA-256 helpers", () => {
+  it("LF-normalizes .md and .patch artifacts while preserving non-markdown binary/raw text", () => {
+    const questDir = makeTempDir();
+
+    const mdRes = writeArtifact(questDir, "artifacts/spec.md", "# Title\r\n\r\nBody line\r\n");
+    assert.equal(mdRes.path, "artifacts/spec.md");
+    assert.equal(fs.readFileSync(mdRes.absPath, "utf8"), "# Title\n\nBody line\n");
+    assert.equal(mdRes.sha256, computeSha256(mdRes.absPath));
+    assert.equal(mdRes.sha256, computeStringSha256("# Title\n\nBody line\n"));
+
+    const patchRes = writeArtifact(
+      questDir,
+      "artifacts\\attempt-1.patch",
+      "--- a/foo.txt\r\n+++ b/foo.txt\r\n"
+    );
+    assert.equal(patchRes.path, "artifacts/attempt-1.patch");
+    assert.equal(fs.readFileSync(patchRes.absPath, "utf8"), "--- a/foo.txt\n+++ b/foo.txt\n");
+
+    const logRes = writeArtifact(questDir, "logs/raw.log", "line1\r\nline2\r\n");
+    assert.equal(fs.readFileSync(logRes.absPath, "utf8"), "line1\r\nline2\r\n");
+
+    assert.throws(() => writeArtifact(questDir, "../outside.md", "nope"), /escapes questDir/);
+    assert.throws(() => writeArtifact(questDir, path.resolve(questDir, "abs.md"), "nope"), /relative/);
+  });
+});
+
+describe("acquireProcessLock (.proc.lock)", () => {
+  it("creates .proc.lock, blocks concurrent acquisition while live, and removes on release", async () => {
+    const guildRoot = makeTempDir();
+    const lock1 = await acquireProcessLock(
+      guildRoot,
+      "ticket-rush",
+      "d:/repos/ticket-rush",
+      "quest-1"
+    );
+
+    assert.equal(fs.existsSync(lock1.lockPath), true);
+    const lockJson = JSON.parse(fs.readFileSync(lock1.lockPath, "utf8"));
+    assert.equal(lockJson.pid, process.pid);
+    assert.equal(lockJson.questId, "quest-1");
+    assert.equal(lockJson.repoSlug, "ticket-rush");
+    assert.equal(lockJson.canonicalRepoPath, "d:/repos/ticket-rush");
+    assert.ok(Date.parse(lockJson.startedAtUtc));
+    assert.ok(Date.parse(lockJson.acquiredAt));
+
+    await assert.rejects(
+      () => acquireProcessLock(guildRoot, "ticket-rush", "d:/repos/ticket-rush", "quest-2"),
+      (err) => err.code === "LOCK_HELD"
+    );
+
+    lock1.release();
+    lock1.release(); // idempotent
+    assert.equal(fs.existsSync(lock1.lockPath), false);
+
+    const lock2 = await acquireProcessLock(
+      guildRoot,
+      "ticket-rush",
+      "d:/repos/ticket-rush",
+      "quest-2"
+    );
+    assert.equal(fs.existsSync(lock2.lockPath), true);
+    lock2.release();
+  });
+
+  it("reclaims a dead-PID .proc.lock from a terminated process", async () => {
+    const guildRoot = makeTempDir();
+    const repoStoreDir = path.join(guildRoot, "quests", "ticket-rush");
+    fs.mkdirSync(repoStoreDir, { recursive: true });
+    const lockPath = path.join(repoStoreDir, ".proc.lock");
+
+    // Spawn a short-lived child process and wait for exit so its PID is guaranteed dead
+    const child = spawn(process.execPath, ["-e", "process.exit(0)"]);
+    const deadPid = child.pid;
+    await new Promise((resolve) => child.once("exit", resolve));
+
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: deadPid,
+        startedAtUtc: new Date().toISOString(),
+        questId: "dead-quest",
+        repoSlug: "ticket-rush",
+        canonicalRepoPath: "d:/repos/ticket-rush",
+        acquiredAt: new Date().toISOString(),
+      }),
+      "utf8"
+    );
+
+    const acquired = await acquireProcessLock(
+      guildRoot,
+      "ticket-rush",
+      "d:/repos/ticket-rush",
+      "new-quest"
+    );
+    const data = JSON.parse(fs.readFileSync(acquired.lockPath, "utf8"));
+    assert.equal(data.questId, "new-quest");
+    assert.equal(data.pid, process.pid);
+    acquired.release();
+  });
+
+  it("enforces Windows StartTime <= 2000ms check to reclaim reused PIDs and block live holders", async () => {
+    const guildRoot = makeTempDir();
+    const repoStoreDir = path.join(guildRoot, "quests", "ticket-rush");
+    fs.mkdirSync(repoStoreDir, { recursive: true });
+    const lockPath = path.join(repoStoreDir, ".proc.lock");
+
+    // Spawn a real live child process
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"]);
+    const childPid = child.pid;
+    try {
+      // 1) Stale startedAtUtc (> 2000ms away) on a live PID simulates Windows PID reuse -> reclaimed
+      const staleStart = new Date(Date.now() - 60_000).toISOString();
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: childPid,
+          startedAtUtc: staleStart,
+          questId: "reused-pid-quest",
+          repoSlug: "ticket-rush",
+          canonicalRepoPath: "d:/repos/ticket-rush",
+          acquiredAt: new Date().toISOString(),
+        }),
+        "utf8"
+      );
+
+      if (process.platform === "win32") {
+        const reclaimed = await acquireProcessLock(
+          guildRoot,
+          "ticket-rush",
+          "d:/repos/ticket-rush",
+          "quest-after-pid-reuse"
+        );
+        const current = JSON.parse(fs.readFileSync(reclaimed.lockPath, "utf8"));
+        assert.equal(current.questId, "quest-after-pid-reuse");
+        reclaimed.release();
+      } else {
+        // Still exercise the win32 tolerance branch deterministically on non-Windows hosts
+        const reclaimed = await acquireProcessLock(
+          guildRoot,
+          "ticket-rush",
+          "d:/repos/ticket-rush",
+          "quest-after-pid-reuse",
+          {
+            platform: "win32",
+            getWindowsProcessStartTimeUtc: async () => new Date().toISOString(),
+          }
+        );
+        reclaimed.release();
+      }
+
+      // 2) Matching startedAtUtc on a live child PID -> blocks acquisition until child exits
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: childPid,
+          startedAtUtc: new Date().toISOString(),
+          questId: "live-child-quest",
+          repoSlug: "ticket-rush",
+          canonicalRepoPath: "d:/repos/ticket-rush",
+          acquiredAt: new Date().toISOString(),
+        }),
+        "utf8"
+      );
+
+      await assert.rejects(
+        () => acquireProcessLock(guildRoot, "ticket-rush", "d:/repos/ticket-rush", "contender"),
+        (err) => err.code === "LOCK_HELD"
+      );
+
+      child.kill();
+      await new Promise((resolve) => child.once("exit", resolve));
+
+      const afterKill = await acquireProcessLock(
+        guildRoot,
+        "ticket-rush",
+        "d:/repos/ticket-rush",
+        "contender"
+      );
+      afterKill.release();
+    } finally {
+      if (!child.killed) {
+        child.kill();
+      }
+    }
+  });
+});
+
+describe("checkout lease (active-checkout.json)", () => {
+  it("acquires, reads, prevents cross-quest collision, guards ownership on release, and releases across terminal/pause states", () => {
+    const guildRoot = makeTempDir();
+    assert.equal(readCheckoutLease(guildRoot, "ticket-rush"), null);
+
+    const leaseA = acquireCheckoutLease(guildRoot, "ticket-rush", {
+      questId: "quest-a",
+      branchName: "feature/issue-4-a",
+      acquiredAt: "2026-12-02T15:10:00.000Z",
+    });
+    assert.deepEqual(leaseA, {
+      questId: "quest-a",
+      repoSlug: "ticket-rush",
+      branchName: "feature/issue-4-a",
+      acquiredAt: "2026-12-02T15:10:00.000Z",
+    });
+    assert.deepEqual(readCheckoutLease(guildRoot, "ticket-rush"), leaseA);
+
+    // Same questId re-acquire is idempotent
+    const reacquired = acquireCheckoutLease(guildRoot, "ticket-rush", {
+      questId: "quest-a",
+      branchName: "feature/issue-4-a",
+    });
+    assert.equal(reacquired.questId, "quest-a");
+
+    // Different questId cannot steal lease
+    assert.throws(
+      () =>
+        acquireCheckoutLease(guildRoot, "ticket-rush", {
+          questId: "quest-b",
+          branchName: "feature/issue-5-b",
+        }),
+      (err) => err.code === "CHECKOUT_LEASE_HELD"
+    );
+
+    // Different questId cannot release quest-a's lease
+    const deniedRelease = releaseCheckoutLease(guildRoot, "ticket-rush", "quest-b");
+    assert.equal(deniedRelease.released, false);
+    assert.equal(readCheckoutLease(guildRoot, "ticket-rush")?.questId, "quest-a");
+
+    // Owner releases quest-a's lease
+    assert.equal(releaseCheckoutLease(guildRoot, "ticket-rush", "quest-a").released, true);
+    assert.equal(readCheckoutLease(guildRoot, "ticket-rush"), null);
+
+    // Verify release works cleanly across AWAITING_PR_APPROVAL, ABORTED, COMPLETED, FAILED lifecycles
+    for (const releaseState of ["AWAITING_PR_APPROVAL", "ABORTED", "COMPLETED", "FAILED"]) {
+      const qId = `quest-${releaseState.toLowerCase()}`;
+      acquireCheckoutLease(guildRoot, "ticket-rush", {
+        questId: qId,
+        branchName: `feature/${qId}`,
+      });
+      assert.equal(readCheckoutLease(guildRoot, "ticket-rush")?.questId, qId);
+
+      const res = releaseCheckoutLease(guildRoot, "ticket-rush", qId);
+      assert.equal(res.released, true);
+      assert.equal(readCheckoutLease(guildRoot, "ticket-rush"), null);
+    }
+
+    // Releasing when no lease exists is a safe no-op
+    assert.equal(releaseCheckoutLease(guildRoot, "ticket-rush", "quest-none").released, false);
+  });
+});

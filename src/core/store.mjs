@@ -1,0 +1,889 @@
+import crypto from "node:crypto";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+import { redact } from "./redactor.mjs";
+
+const execFileAsync = promisify(execFile);
+
+export const EVENT_TYPES = Object.freeze([
+  "quest_started",
+  "substep_completed",
+  "goldfish_completed",
+  "spec_ready",
+  "spec_revised",
+  "spec_approved",
+  "attempt_started",
+  "attempt_checkpointed",
+  "gauntlet_passed",
+  "gauntlet_failed",
+  "paladin_reviewed",
+  "pr_squashed",
+  "pr_pushed",
+  "pr_opened",
+  "quest_paused",
+  "quest_blocked",
+  "quest_terminal",
+]);
+
+const EVENT_TYPE_SET = new Set(EVENT_TYPES);
+const NTFS_RETRY_CODES = new Set(["EPERM", "EBUSY"]);
+const NTFS_RETRY_DELAYS_MS = [25, 50, 100, 200, 400];
+const LOCK_START_TIME_TOLERANCE_MS = 2000;
+
+let cachedSelfStartedAtUtc = null;
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function sleepAsync(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function toIsoString(now = new Date()) {
+  const date = now instanceof Date ? now : new Date(now);
+  if (Number.isNaN(date.getTime())) {
+    throw new Error(`Invalid date value: ${String(now)}`);
+  }
+  return date.toISOString();
+}
+
+function atomicWriteFileSync(targetPath, content, options = {}) {
+  const renameFn = options.renameSync ?? fs.renameSync;
+  const sleepFn = options.sleepSync ?? sleepSync;
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`
+  );
+
+  try {
+    fs.writeFileSync(tmpPath, content, typeof content === "string" ? "utf8" : undefined);
+
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        renameFn(tmpPath, targetPath);
+        return;
+      } catch (err) {
+        if (!NTFS_RETRY_CODES.has(err?.code) || attempt >= NTFS_RETRY_DELAYS_MS.length) {
+          throw err;
+        }
+        sleepFn(NTFS_RETRY_DELAYS_MS[attempt]);
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // Best-effort cleanup of temp file
+    }
+  }
+}
+
+function redactValue(value, secretValues) {
+  if (typeof value === "string") {
+    return redact(value, secretValues);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValue(item, secretValues));
+  }
+  if (value !== null && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = redactValue(v, secretValues);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Compute SHA-256 hex digest of a string or Buffer.
+ * @param {string | Buffer} str
+ * @returns {string}
+ */
+export function computeStringSha256(str) {
+  const hash = crypto.createHash("sha256");
+  if (Buffer.isBuffer(str)) {
+    hash.update(str);
+  } else {
+    hash.update(String(str), "utf8");
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * Compute SHA-256 hex digest of a file on disk.
+ * @param {string} filePath
+ * @returns {string}
+ */
+export function computeSha256(filePath) {
+  const buf = fs.readFileSync(filePath);
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+/**
+ * Generate a unique quest ID: <repoSlug>-issue-<N>-<YYYYMMDD-HHMMSS>-<4hex>.
+ * @param {string} repoSlug
+ * @param {number | string} issueNumber
+ * @param {Date | string | number} [now]
+ * @returns {string}
+ */
+export function generateQuestId(repoSlug, issueNumber, now = new Date()) {
+  if (typeof repoSlug !== "string" || repoSlug.trim().length === 0) {
+    throw new Error("repoSlug must be a non-empty string");
+  }
+  const num = Number(issueNumber);
+  if (!Number.isInteger(num) || num <= 0) {
+    throw new Error(`issueNumber must be a positive integer, got: ${String(issueNumber)}`);
+  }
+  const d = now instanceof Date ? now : new Date(now);
+  if (Number.isNaN(d.getTime())) {
+    throw new Error(`Invalid date passed to generateQuestId: ${String(now)}`);
+  }
+
+  const yyyy = String(d.getUTCFullYear()).padStart(4, "0");
+  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const min = String(d.getUTCMinutes()).padStart(2, "0");
+  const ss = String(d.getUTCSeconds()).padStart(2, "0");
+  const hex = crypto.randomBytes(2).toString("hex");
+
+  return `${repoSlug}-issue-${num}-${yyyy}${mm}${dd}-${hh}${min}${ss}-${hex}`;
+}
+
+/**
+ * Resolve all canonical paths for a quest within the Guild store.
+ * @param {string} guildRoot
+ * @param {string} repoSlug
+ * @param {number | string} issueNumber
+ * @param {string} questId
+ */
+export function getQuestPaths(guildRoot, repoSlug, issueNumber, questId) {
+  if (!guildRoot || !repoSlug || !issueNumber || !questId) {
+    throw new Error("guildRoot, repoSlug, issueNumber, and questId are required");
+  }
+  const repoStoreDir = path.join(guildRoot, "quests", repoSlug);
+  const questDir = path.join(repoStoreDir, `issue-${issueNumber}`, questId);
+  return {
+    repoStoreDir,
+    questDir,
+    artifactsDir: path.join(questDir, "artifacts"),
+    logsDir: path.join(questDir, "logs"),
+    draftsDir: path.join(questDir, "drafts"),
+    statePath: path.join(questDir, "state.json"),
+    eventsPath: path.join(questDir, "events.jsonl"),
+  };
+}
+
+/**
+ * Create the initial v1 state.json object for a new quest.
+ */
+export function createInitialState({
+  questId,
+  repoSlug,
+  adapter = null,
+  model = null,
+  effort = null,
+  paladinEnabled = false,
+  lenses = [],
+  baseBranch,
+  branchName,
+  issueSnapshot,
+  issueBodySha256,
+  now = new Date(),
+}) {
+  if (!questId || !repoSlug || !baseBranch || !branchName || !issueSnapshot) {
+    throw new Error(
+      "createInitialState requires questId, repoSlug, baseBranch, branchName, and issueSnapshot"
+    );
+  }
+  const isoNow = toIsoString(now);
+  const normalizedBody = issueSnapshot.body ?? "";
+
+  return {
+    schemaVersion: 1,
+    questId,
+    repoSlug,
+    state: "INIT",
+    interruptedState: null,
+    adapter: adapter ?? null,
+    model: model ?? null,
+    effort: effort ?? null,
+    paladinEnabled: Boolean(paladinEnabled),
+    lenses: Array.isArray(lenses) ? [...lenses] : [],
+    baseBranch,
+    branchName,
+    issueSnapshot: {
+      number: issueSnapshot.number,
+      title: issueSnapshot.title ?? "",
+      body: normalizedBody,
+      labels: Array.isArray(issueSnapshot.labels) ? [...issueSnapshot.labels] : [],
+      state: issueSnapshot.state ?? "OPEN",
+      url: issueSnapshot.url ?? "",
+    },
+    issueBodySha256: issueBodySha256 ?? computeStringSha256(normalizedBody),
+    baseSha: null,
+    lastCheckpointSha: null,
+    specRevision: 1,
+    substeps: {},
+    checkpoint1: {
+      specSha256: null,
+      manualDiffPath: null,
+      approvedAt: null,
+    },
+    retryCounts: {
+      spec: 0,
+      gauntlet: 0,
+      paladin: 0,
+      artificerAttempts: 0,
+    },
+    grantedRetries: {
+      spec: 0,
+      gauntlet: 0,
+      paladin: 0,
+      artificerAttempts: 0,
+    },
+    publishing: {
+      squashedSha: null,
+      pushedSha: null,
+      prNumber: null,
+      prUrl: null,
+    },
+    escalation: {
+      reason: null,
+      failedState: null,
+      summary: null,
+      archiveDir: null,
+      occurredAt: null,
+    },
+    pr: {
+      number: null,
+      url: null,
+      state: null,
+    },
+    createdAt: isoNow,
+    updatedAt: isoNow,
+  };
+}
+
+/**
+ * Initialize quest directories, state.json, and empty events.jsonl.
+ * @param {string} guildRoot
+ * @param {object} initialState
+ */
+export function initQuestStore(guildRoot, initialState) {
+  if (!initialState?.questId || !initialState?.repoSlug || !initialState?.issueSnapshot?.number) {
+    throw new Error("initialState must include questId, repoSlug, and issueSnapshot.number");
+  }
+  const paths = getQuestPaths(
+    guildRoot,
+    initialState.repoSlug,
+    initialState.issueSnapshot.number,
+    initialState.questId
+  );
+
+  if (fs.existsSync(paths.statePath)) {
+    throw new Error(`Quest store already exists at ${paths.questDir}`);
+  }
+
+  fs.mkdirSync(paths.questDir, { recursive: true });
+  fs.mkdirSync(paths.artifactsDir, { recursive: true });
+  fs.mkdirSync(paths.logsDir, { recursive: true });
+  fs.mkdirSync(paths.draftsDir, { recursive: true });
+
+  writeState(paths.questDir, initialState);
+  repairChronicle(paths.questDir);
+
+  return {
+    questDir: paths.questDir,
+    statePath: paths.statePath,
+    eventsPath: paths.eventsPath,
+    state: initialState,
+  };
+}
+
+/**
+ * Scan the-guild/quests/ for a matching questId directory.
+ * @param {string} guildRoot
+ * @param {string} questId
+ */
+export function findQuestDir(guildRoot, questId) {
+  if (typeof questId !== "string" || questId.trim().length === 0) {
+    throw new Error("questId must be a non-empty string");
+  }
+  const questsRoot = path.join(guildRoot, "quests");
+  if (!fs.existsSync(questsRoot)) {
+    throw new Error(`Quest not found: ${questId}`);
+  }
+
+  const matches = [];
+  for (const repoEntry of fs.readdirSync(questsRoot, { withFileTypes: true })) {
+    if (!repoEntry.isDirectory()) continue;
+    const repoDir = path.join(questsRoot, repoEntry.name);
+
+    for (const issueEntry of fs.readdirSync(repoDir, { withFileTypes: true })) {
+      if (!issueEntry.isDirectory()) continue;
+      const issueDir = path.join(repoDir, issueEntry.name);
+
+      for (const questEntry of fs.readdirSync(issueDir, { withFileTypes: true })) {
+        if (!questEntry.isDirectory() || questEntry.name !== questId) continue;
+        const questDir = path.join(issueDir, questEntry.name);
+        matches.push({
+          questDir,
+          repoSlug: repoEntry.name,
+          statePath: path.join(questDir, "state.json"),
+          eventsPath: path.join(questDir, "events.jsonl"),
+        });
+      }
+    }
+  }
+
+  if (matches.length === 0) {
+    throw new Error(`Quest not found: ${questId}`);
+  }
+  if (matches.length > 1) {
+    throw new Error(
+      `Ambiguous questId "${questId}": found ${matches.length} matching directories (${matches.map((m) => m.questDir).join(", ")})`
+    );
+  }
+  return matches[0];
+}
+
+/**
+ * List all quests stored under the-guild/quests/.
+ * @param {string} guildRoot
+ * @returns {Array<{ questId: string, repoSlug: string, state: string, updatedAt: string, questDir: string }>}
+ */
+export function listQuests(guildRoot) {
+  const questsRoot = path.join(guildRoot, "quests");
+  if (!fs.existsSync(questsRoot)) {
+    return [];
+  }
+
+  const results = [];
+  for (const repoEntry of fs.readdirSync(questsRoot, { withFileTypes: true })) {
+    if (!repoEntry.isDirectory()) continue;
+    const repoDir = path.join(questsRoot, repoEntry.name);
+
+    for (const issueEntry of fs.readdirSync(repoDir, { withFileTypes: true })) {
+      if (!issueEntry.isDirectory()) continue;
+      const issueDir = path.join(repoDir, issueEntry.name);
+
+      for (const questEntry of fs.readdirSync(issueDir, { withFileTypes: true })) {
+        if (!questEntry.isDirectory()) continue;
+        const questDir = path.join(issueDir, questEntry.name);
+        const statePath = path.join(questDir, "state.json");
+        if (!fs.existsSync(statePath)) continue;
+
+        let parsed;
+        try {
+          parsed = readState(questDir);
+        } catch {
+          continue;
+        }
+        results.push({
+          questId: parsed.questId ?? questEntry.name,
+          repoSlug: parsed.repoSlug ?? repoEntry.name,
+          state: parsed.state,
+          updatedAt: parsed.updatedAt ?? fs.statSync(statePath).mtime.toISOString(),
+          questDir,
+        });
+      }
+    }
+  }
+
+  results.sort((a, b) => {
+    const tA = Date.parse(a.updatedAt) || 0;
+    const tB = Date.parse(b.updatedAt) || 0;
+    if (tB !== tA) return tB - tA;
+    return String(a.questId).localeCompare(String(b.questId));
+  });
+
+  return results;
+}
+
+/**
+ * Read and parse state.json from a quest directory.
+ * @param {string} questDir
+ */
+export function readState(questDir) {
+  const statePath = path.join(questDir, "state.json");
+  const raw = fs.readFileSync(statePath, "utf8");
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid state.json in ${questDir}: expected JSON object`);
+  }
+  return parsed;
+}
+
+/**
+ * Atomically write state.json with NTFS EPERM/EBUSY rename retries.
+ * @param {string} questDir
+ * @param {object} state
+ * @param {object} [options]
+ */
+export function writeState(questDir, state, options = {}) {
+  if (!state || typeof state !== "object" || Array.isArray(state)) {
+    throw new Error("state must be a non-null object");
+  }
+  const statePath = path.join(questDir, "state.json");
+  const payload = JSON.stringify(state, null, 2) + "\n";
+  atomicWriteFileSync(statePath, payload, options);
+}
+
+/**
+ * Create events.jsonl if missing, truncate any incomplete trailing lines after a crash,
+ * and return { nextSeq, truncatedLines }.
+ * @param {string} questDir
+ * @returns {{ nextSeq: number, truncatedLines: number }}
+ */
+export function repairChronicle(questDir) {
+  const eventsPath = path.join(questDir, "events.jsonl");
+  if (!fs.existsSync(eventsPath)) {
+    fs.mkdirSync(questDir, { recursive: true });
+    fs.writeFileSync(eventsPath, "", "utf8");
+    return { nextSeq: 1, truncatedLines: 0 };
+  }
+
+  const raw = fs.readFileSync(eventsPath, "utf8");
+  if (raw.length === 0) {
+    return { nextSeq: 1, truncatedLines: 0 };
+  }
+
+  const endedWithNewline = raw.endsWith("\n");
+  const lines = raw.split(/\r?\n/);
+  if (endedWithNewline && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+
+  // Drop any incomplete/unparseable trailing lines left by a mid-write crash.
+  let validEnd = lines.length;
+  let truncatedLines = 0;
+  while (validEnd > 0) {
+    const candidate = lines[validEnd - 1];
+    if (candidate.trim() === "") {
+      validEnd -= 1;
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        break;
+      }
+      validEnd -= 1;
+      truncatedLines += 1;
+    } catch {
+      validEnd -= 1;
+      truncatedLines += 1;
+    }
+  }
+
+  const keptLines = [];
+  let maxSeq = 0;
+  for (let i = 0; i < validEnd; i += 1) {
+    const line = lines[i];
+    if (line.trim() === "") continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch (err) {
+      throw new Error(`Corrupt JSONL line ${i + 1} in ${eventsPath}: ${err.message}`);
+    }
+    if (typeof parsed.seq === "number" && Number.isInteger(parsed.seq) && parsed.seq > maxSeq) {
+      maxSeq = parsed.seq;
+    }
+    keptLines.push(JSON.stringify(parsed));
+  }
+
+  if (truncatedLines > 0 || (keptLines.length > 0 && !endedWithNewline)) {
+    const rewritten = keptLines.length > 0 ? keptLines.join("\n") + "\n" : "";
+    atomicWriteFileSync(eventsPath, rewritten);
+  }
+
+  const nextSeq = Math.max(maxSeq, keptLines.length) + 1;
+  return { nextSeq, truncatedLines };
+}
+
+/**
+ * Redact strings and append a versioned chronicle event to events.jsonl.
+ * @param {string} questDir
+ * @param {object} event
+ * @param {string[]} [secretValues]
+ */
+export function appendEvent(questDir, event, secretValues = []) {
+  if (!event || typeof event !== "object" || Array.isArray(event)) {
+    throw new Error("event must be a non-null object");
+  }
+  if (!EVENT_TYPE_SET.has(event.eventType)) {
+    throw new Error(`Invalid eventType "${String(event.eventType)}"`);
+  }
+
+  const { nextSeq } = repairChronicle(questDir);
+  const redactedEvent = redactValue(event, secretValues);
+  const record = {
+    ...redactedEvent,
+    schemaVersion: 1,
+    seq: nextSeq,
+    ts: event.ts ?? new Date().toISOString(),
+  };
+
+  const eventsPath = path.join(questDir, "events.jsonl");
+  fs.appendFileSync(eventsPath, JSON.stringify(record) + "\n", "utf8");
+  return record;
+}
+
+/**
+ * Read all chronicle events from events.jsonl.
+ * @param {string} questDir
+ */
+export function readEvents(questDir) {
+  const eventsPath = path.join(questDir, "events.jsonl");
+  if (!fs.existsSync(eventsPath)) {
+    return [];
+  }
+  const raw = fs.readFileSync(eventsPath, "utf8");
+  if (raw.trim().length === 0) {
+    return [];
+  }
+  const events = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.trim().length === 0) continue;
+    events.push(JSON.parse(line));
+  }
+  return events;
+}
+
+/**
+ * Write a quest-store artifact relative to questDir, LF-normalizing .md and .patch files.
+ * @param {string} questDir
+ * @param {string} relPath
+ * @param {string | Buffer} content
+ * @returns {{ path: string, absPath: string, sha256: string }}
+ */
+export function writeArtifact(questDir, relPath, content) {
+  if (typeof relPath !== "string" || relPath.trim().length === 0) {
+    throw new Error("relPath must be a non-empty relative path");
+  }
+  if (path.isAbsolute(relPath)) {
+    throw new Error(`relPath must be relative to questDir, got: ${relPath}`);
+  }
+
+  const rootAbs = path.resolve(questDir);
+  const absPath = path.resolve(rootAbs, relPath);
+  const relFromRoot = path.relative(rootAbs, absPath);
+  if (
+    relFromRoot === "" ||
+    relFromRoot.startsWith("..") ||
+    path.isAbsolute(relFromRoot)
+  ) {
+    throw new Error(`Artifact path escapes questDir: ${relPath}`);
+  }
+
+  const normalizedRelPath = relFromRoot.replace(/\\/g, "/");
+  let output = content;
+  if (typeof content === "string" && /\.(md|patch)$/i.test(normalizedRelPath)) {
+    output = content.replace(/\r\n/g, "\n");
+  }
+
+  atomicWriteFileSync(absPath, output);
+  const sha256 = computeStringSha256(output);
+
+  return {
+    path: normalizedRelPath,
+    absPath,
+    sha256,
+  };
+}
+
+async function getWindowsProcessStartTimeUtc(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-Command",
+        `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).StartTime.ToUniversalTime().ToString('o')`,
+      ],
+      { timeout: 10000, windowsHide: true }
+    );
+    const trimmed = stdout.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function getCurrentProcessStartedAtUtc() {
+  if (cachedSelfStartedAtUtc) {
+    return cachedSelfStartedAtUtc;
+  }
+  if (process.platform === "win32") {
+    const exact = await getWindowsProcessStartTimeUtc(process.pid);
+    if (exact) {
+      cachedSelfStartedAtUtc = exact;
+      return exact;
+    }
+  }
+  const approx = new Date(Date.now() - process.uptime() * 1000).toISOString();
+  cachedSelfStartedAtUtc = approx;
+  return approx;
+}
+
+async function isProcessLockAlive(lockData, options = {}) {
+  const pid = lockData?.pid;
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") {
+    const getStartTime = options.getWindowsProcessStartTimeUtc ?? getWindowsProcessStartTimeUtc;
+    const liveStartUtc = await getStartTime(pid);
+    if (!liveStartUtc) {
+      return false;
+    }
+    const liveMs = Date.parse(liveStartUtc);
+    const lockMs = Date.parse(lockData?.startedAtUtc);
+    if (!Number.isFinite(liveMs) || !Number.isFinite(lockMs)) {
+      return false;
+    }
+    return Math.abs(liveMs - lockMs) <= LOCK_START_TIME_TOLERANCE_MS;
+  }
+
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err?.code === "ESRCH") {
+      return false;
+    }
+    if (err?.code === "EPERM") {
+      return true;
+    }
+    return false;
+  }
+}
+
+/**
+ * Acquire the short-lived per-repo process lock (.proc.lock), reclaiming stale dead-PID locks.
+ * @param {string} guildRoot
+ * @param {string} repoSlug
+ * @param {string} canonicalRepoPath
+ * @param {string} questId
+ * @param {object} [options]
+ * @returns {Promise<{ release: () => void, lockPath: string }>}
+ */
+export async function acquireProcessLock(
+  guildRoot,
+  repoSlug,
+  canonicalRepoPath,
+  questId,
+  options = {}
+) {
+  if (!guildRoot || !repoSlug || !questId) {
+    throw new Error("guildRoot, repoSlug, and questId are required for acquireProcessLock");
+  }
+
+  const repoStoreDir = path.join(guildRoot, "quests", repoSlug);
+  const lockPath = path.join(repoStoreDir, ".proc.lock");
+  fs.mkdirSync(repoStoreDir, { recursive: true });
+
+  const startedAtUtc = await getCurrentProcessStartedAtUtc();
+  const payload = {
+    pid: process.pid,
+    startedAtUtc,
+    questId,
+    repoSlug,
+    canonicalRepoPath,
+    acquiredAt: new Date().toISOString(),
+  };
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(fd, JSON.stringify(payload, null, 2) + "\n", "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        try {
+          const current = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+          if (current?.pid === process.pid && current?.questId === questId) {
+            fs.unlinkSync(lockPath);
+          }
+        } catch (err) {
+          if (err?.code !== "ENOENT") {
+            throw err;
+          }
+        }
+      };
+
+      return { release, lockPath };
+    } catch (err) {
+      if (err?.code !== "EEXIST") {
+        throw err;
+      }
+
+      let existingRaw;
+      try {
+        existingRaw = fs.readFileSync(lockPath, "utf8");
+      } catch (readErr) {
+        if (readErr?.code === "ENOENT") {
+          continue;
+        }
+        throw readErr;
+      }
+
+      let existing = null;
+      try {
+        existing = JSON.parse(existingRaw);
+      } catch {
+        // Brief pause in case a concurrent creator just opened the lock file before writing.
+        await sleepAsync(50);
+        try {
+          existing = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+        } catch {
+          existing = null;
+        }
+      }
+
+      if (existing && (await isProcessLockAlive(existing, options))) {
+        const lockErr = new Error(
+          `Process lock already held at ${lockPath} by PID ${existing.pid} (quest ${existing.questId})`
+        );
+        lockErr.code = "LOCK_HELD";
+        lockErr.holder = existing;
+        throw lockErr;
+      }
+
+      // Stale or corrupt lock: reclaim and retry exclusive open.
+      try {
+        fs.unlinkSync(lockPath);
+      } catch (unlinkErr) {
+        if (unlinkErr?.code !== "ENOENT") {
+          throw unlinkErr;
+        }
+      }
+    }
+  }
+
+  const exhaustedErr = new Error(`Failed to acquire process lock after contention at ${lockPath}`);
+  exhaustedErr.code = "LOCK_CONTENTION";
+  throw exhaustedErr;
+}
+
+function getCheckoutLeasePath(guildRoot, repoSlug) {
+  return path.join(guildRoot, "quests", repoSlug, "active-checkout.json");
+}
+
+/**
+ * Read the persistent checkout lease for a repository, or null if none is held.
+ * @param {string} guildRoot
+ * @param {string} repoSlug
+ */
+export function readCheckoutLease(guildRoot, repoSlug) {
+  const leasePath = getCheckoutLeasePath(guildRoot, repoSlug);
+  if (!fs.existsSync(leasePath)) {
+    return null;
+  }
+  const raw = fs.readFileSync(leasePath, "utf8");
+  return JSON.parse(raw);
+}
+
+/**
+ * Acquire the persistent checkout lease (active-checkout.json) for a repository.
+ * Idempotent if the same questId already holds the lease; throws if another quest holds it.
+ * @param {string} guildRoot
+ * @param {string} repoSlug
+ * @param {{ questId: string, repoSlug?: string, branchName: string, acquiredAt?: string }} lease
+ */
+export function acquireCheckoutLease(guildRoot, repoSlug, lease) {
+  if (!guildRoot || !repoSlug || !lease?.questId || !lease?.branchName) {
+    throw new Error("acquireCheckoutLease requires guildRoot, repoSlug, lease.questId, and lease.branchName");
+  }
+
+  const leasePath = getCheckoutLeasePath(guildRoot, repoSlug);
+  fs.mkdirSync(path.dirname(leasePath), { recursive: true });
+
+  const record = {
+    questId: lease.questId,
+    repoSlug: lease.repoSlug ?? repoSlug,
+    branchName: lease.branchName,
+    acquiredAt: lease.acquiredAt ?? new Date().toISOString(),
+  };
+
+  try {
+    const fd = fs.openSync(leasePath, "wx");
+    try {
+      fs.writeFileSync(fd, JSON.stringify(record, null, 2) + "\n", "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    return record;
+  } catch (err) {
+    if (err?.code !== "EEXIST") {
+      throw err;
+    }
+    const existing = readCheckoutLease(guildRoot, repoSlug);
+    if (existing && existing.questId === lease.questId) {
+      return existing;
+    }
+    const leaseErr = new Error(
+      `Checkout lease for "${repoSlug}" is held by quest "${existing?.questId}" (branch "${existing?.branchName}")`
+    );
+    leaseErr.code = "CHECKOUT_LEASE_HELD";
+    leaseErr.holder = existing;
+    throw leaseErr;
+  }
+}
+
+/**
+ * Release the persistent checkout lease only if owned by questId.
+ * @param {string} guildRoot
+ * @param {string} repoSlug
+ * @param {string} questId
+ */
+export function releaseCheckoutLease(guildRoot, repoSlug, questId) {
+  if (!guildRoot || !repoSlug || !questId) {
+    throw new Error("releaseCheckoutLease requires guildRoot, repoSlug, and questId");
+  }
+  const leasePath = getCheckoutLeasePath(guildRoot, repoSlug);
+  if (!fs.existsSync(leasePath)) {
+    return { released: false, reason: "missing" };
+  }
+
+  const existing = readCheckoutLease(guildRoot, repoSlug);
+  if (existing && existing.questId !== questId) {
+    return {
+      released: false,
+      reason: "owned_by_other",
+      ownerQuestId: existing.questId,
+    };
+  }
+
+  try {
+    fs.unlinkSync(leasePath);
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  return { released: true };
+}
