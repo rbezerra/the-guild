@@ -2,6 +2,8 @@
 
 **The Guild** (`guild`) is a standalone Node.js CLI (zero third-party runtime npm dependencies) that converts a GitHub Issue into a tested Pull Request and an offline technical writing chronicle while keeping Git operations, verification gates (**Gauntlet**), quest-store persistence, and secret redaction inside a deterministic host control plane.
 
+![The Guild RPG Workflow](docs/assets/the-guild-workflow.gif)
+
 ## Prerequisites (Windows & POSIX)
 
 * **Node.js** `>= 22.0.0`
