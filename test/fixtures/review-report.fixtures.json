@@ -1,0 +1,111 @@
+{
+  "valid": [
+    {
+      "name": "approve-no-findings",
+      "payload": {
+        "verdict": "APPROVE",
+        "summary": "Implementation matches approved spec and passes all Gauntlet checks.",
+        "findings": []
+      }
+    },
+    {
+      "name": "request-changes-with-line",
+      "payload": {
+        "verdict": "REQUEST_CHANGES",
+        "summary": "Missing TTL check on hold/4 expiry path.",
+        "findings": [
+          {
+            "severity": "blocker",
+            "file": "api/lib/ticket_rush/reservations/otp.ex",
+            "line": 42,
+            "issue": "Does not reclaim expired seat before inserting reservation.",
+            "fix": "Compare DateTime.compare(held_until, now) before rejecting held seats."
+          },
+          {
+            "severity": "nit",
+            "file": "api/test/ticket_rush/reservations/otp_test.exs",
+            "issue": "Duplicate fixture helper can be shared.",
+            "fix": "Use TicketRush.Fixtures.event_fixture/1."
+          }
+        ]
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "non-object",
+      "payload": "APPROVE"
+    },
+    {
+      "name": "bad-verdict",
+      "payload": {
+        "verdict": "REJECT",
+        "summary": "Bad.",
+        "findings": []
+      }
+    },
+    {
+      "name": "missing-summary",
+      "payload": {
+        "verdict": "APPROVE",
+        "findings": []
+      }
+    },
+    {
+      "name": "empty-summary",
+      "payload": {
+        "verdict": "APPROVE",
+        "summary": "   ",
+        "findings": []
+      }
+    },
+    {
+      "name": "findings-not-array",
+      "payload": {
+        "verdict": "APPROVE",
+        "summary": "Ok",
+        "findings": {}
+      }
+    },
+    {
+      "name": "bad-finding-severity",
+      "payload": {
+        "verdict": "REQUEST_CHANGES",
+        "summary": "Issue",
+        "findings": [
+          {
+            "severity": "critical",
+            "file": "a.ex",
+            "issue": "x",
+            "fix": "y"
+          }
+        ]
+      }
+    },
+    {
+      "name": "non-integer-line",
+      "payload": {
+        "verdict": "REQUEST_CHANGES",
+        "summary": "Issue",
+        "findings": [
+          {
+            "severity": "major",
+            "file": "a.ex",
+            "line": 0,
+            "issue": "x",
+            "fix": "y"
+          }
+        ]
+      }
+    },
+    {
+      "name": "extra-top-level-property",
+      "payload": {
+        "verdict": "APPROVE",
+        "summary": "Ok",
+        "findings": [],
+        "extra": true
+      }
+    }
+  ]
+}

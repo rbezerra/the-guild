@@ -1,0 +1,6 @@
+quests/
+guild.local.json
+.runtime/
+*.log
+.env
+node_modules/
