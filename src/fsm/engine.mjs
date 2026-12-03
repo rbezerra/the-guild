@@ -1909,7 +1909,8 @@ export async function resumeQuest({
       } catch (err) {
         if (err?.code === "DIRTY_WORKING_TREE") {
           const archiveDir = path.join(questDir, "artifacts", `aborted-${resumeTarget}-crash-${Date.now()}`);
-          await archiveAndRollback(repoPath, state.lastCheckpointSha, archiveDir, new Set(), gitOpts);
+          const preIgnored = await snapshotIgnoredFiles(repoPath, gitOpts);
+          await archiveAndRollback(repoPath, state.lastCheckpointSha, archiveDir, preIgnored, gitOpts);
         } else {
           throw err;
         }
@@ -2031,7 +2032,8 @@ export async function abortQuest({
         : (state.lastCheckpointSha || state.baseSha);
       if (targetSha) {
         const archiveDir = path.join(questDir, "artifacts", `aborted-${prevState}-${Date.now()}`);
-        await archiveAndRollback(repoPath, targetSha, archiveDir, new Set(), gitOpts);
+        const preIgnored = await snapshotIgnoredFiles(repoPath, gitOpts);
+        await archiveAndRollback(repoPath, targetSha, archiveDir, preIgnored, gitOpts);
         gitShaAfter = targetSha;
       }
       if (toBase && state.baseBranch) {

@@ -11,7 +11,7 @@ import {
   ensureRuntimeDirs,
   spawnProcess,
 } from "../core/process.mjs";
-import { collectSecretValues } from "../core/redactor.mjs";
+import { collectSecretValues, redact } from "../core/redactor.mjs";
 import { validateLocalConfig } from "../core/validators.mjs";
 
 function parseMinGitVersion(stdoutText) {
@@ -224,7 +224,10 @@ export async function runDoctorCommand({
             details:
               dockerRes.exitCode === 0
                 ? `Docker server ${dockerRes.stdoutText.trim() || "ready"}`
-                : (dockerRes.stderrText || dockerRes.stdoutText || `exit ${dockerRes.exitCode}`).trim(),
+                : redact(
+                    (dockerRes.stderrText || dockerRes.stdoutText || `exit ${dockerRes.exitCode}`).trim(),
+                    secretValues
+                  ),
           });
         } catch (err) {
           checks.push({
@@ -272,7 +275,10 @@ export async function runDoctorCommand({
     checks.push({
       name: `adapter (${adapterName})`,
       ok: Boolean(probeRes.ok),
-      details: `${probeRes.version || "unknown"}${probeRes.details ? ` — ${probeRes.details}` : ""}`,
+      details: redact(
+        `${probeRes.version || "unknown"}${probeRes.details ? ` — ${probeRes.details}` : ""}`,
+        [...new Set([...secretValues, ...envSecrets])]
+      ),
     });
   } catch (err) {
     checks.push({

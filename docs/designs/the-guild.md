@@ -456,7 +456,7 @@ First target repository rules and roadmap (paths relative to `the-guild/docs/des
 
 ## Detailed Implementation Plan
 
-All Guild source files live in a new standalone Git repository at `d:/RBezerra/Documentos/Codes/the-guild`. Target repository `../ticket-rush` receives zero Guild runtime files, custom Git refs, or committed Guild state; only merging its Phase 3 PR into `origin/main`, syncing local `main`, and opening a thin GitHub Issue are required prerequisites for MVP validation.
+All Guild source files live in a new standalone Git repository at `<path-to>/the-guild`. Target repository `../ticket-rush` receives zero Guild runtime files, custom Git refs, or committed Guild state; only merging its Phase 3 PR into `origin/main`, syncing local `main`, and opening a thin GitHub Issue are required prerequisites for MVP validation.
 
 ### Phasing & Incremental Checkpoints
 
@@ -601,7 +601,7 @@ Implementation is partitioned into five incremental phases so the repository rem
 ### Verification Plan
 
 * **Syntax & Static Checks:** Iterate over `bin/guild.mjs`, `src/**/*.mjs`, and `test/**/*.test.mjs` running `node --check <file>` explicitly (zero syntax errors; zero third-party runtime dependencies in `package.json`).
-* **Unit & Integration Tests:** Run `npm test` (`node --test`) inside `d:/RBezerra/Documentos/Codes/the-guild` — all `8` test suites (`validators`, `redactor`, `store`, `config-context`, `git`, `gauntlet`, `agy-adapter`, `fsm`) must pass with `0 failures`, covering all specified FSM transitions (including `FAILED` error setup/cleanup), crash/sub-step recovery, checkpoint/patch/`commit-tree`/rollback, `PR_PUBLISHING` idempotency, redaction edge cases, validator parity against `schemas/review-report.schema.json`, and `agy.exe` envelope fixtures.
+* **Unit & Integration Tests:** Run `npm test` (`node --test`) inside `<path-to>/the-guild` — all `8` test suites (`validators`, `redactor`, `store`, `config-context`, `git`, `gauntlet`, `agy-adapter`, `fsm`) must pass with `0 failures`, covering all specified FSM transitions (including `FAILED` error setup/cleanup), crash/sub-step recovery, checkpoint/patch/`commit-tree`/rollback, `PR_PUBLISHING` idempotency, redaction edge cases, validator parity against `schemas/review-report.schema.json`, and `agy.exe` envelope fixtures.
 * **Host Environment Preflight:** Start `ticket-rush` Postgres (`docker compose up -d db` in `../ticket-rush`) and run `node bin/guild.mjs doctor --repo ../ticket-rush` on Windows — must pass `node >= 22`, `git >= 2.24`, clean synced `ticket-rush` `main` checkout, `gh auth status`, healthy `db` (`pg_isready`), and `agy.exe` v1.5.22 probe.
 * **End-to-End MVP Validation (First Boss — `ticket-rush` Phase 4):**
   1. Run `node bin/guild.mjs quest start --repo ../ticket-rush --issue <N> --branch feature/phase-4-strategy-a`. Verify Sage and sequential Goldfish lenses run with sub-step checkpoints, detect Phase 4's stale pre-Phase-3 plan snippets (current `TicketRush.Reservations.Strategy` uses `hold/4`, `confirm/2`, `release/2`, enum status atoms, and integer `user_id` rather than older `hold/3` and string IDs), surface Task 6's `🛑` write-through checkpoint, place Task 6's manual documentation steps for `docs/notes/phase4.md` (Step 1's `SQL.Sandbox` explanation and Step 6's interactive `make iex` observations) into `## Post-PR DM Checklist`, and pause at `AWAITING_SPEC_APPROVAL` with `ticket-rush` working tree and `HEAD` untouched.

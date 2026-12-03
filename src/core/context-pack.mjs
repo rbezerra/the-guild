@@ -289,7 +289,14 @@ function formatContextFileEntry(repoPath, relFile, warnings) {
 
   let stat;
   try {
-    stat = fs.statSync(absTarget);
+    const realRepo = fs.realpathSync(absRepo);
+    const realTarget = fs.realpathSync(absTarget);
+    const realRel = path.relative(realRepo, realTarget);
+    if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+      warnings.push(`Skipped symlinked context file outside repository root: ${normalizedRel}`);
+      return null;
+    }
+    stat = fs.statSync(realTarget);
   } catch {
     warnings.push(`Missing optional context file: ${normalizedRel}`);
     return null;

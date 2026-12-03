@@ -725,14 +725,17 @@ export async function archiveAndRollback(
     const destPath = path.join(filesRoot, entry.path);
     if (fs.existsSync(srcPath)) {
       const stat = fs.lstatSync(srcPath);
-      if (stat.isDirectory()) {
+      if (stat.isSymbolicLink()) {
+        // Never dereference symlinks into external archives.
+      } else if (stat.isDirectory()) {
         fs.mkdirSync(destPath, { recursive: true });
-        fs.cpSync(srcPath, destPath, { recursive: true });
+        fs.cpSync(srcPath, destPath, { recursive: true, verbatimSymlinks: true });
+        copiedFiles.push(entry.path);
       } else {
         fs.mkdirSync(path.dirname(destPath), { recursive: true });
         fs.copyFileSync(srcPath, destPath);
+        copiedFiles.push(entry.path);
       }
-      copiedFiles.push(entry.path);
     }
 
     if (isNewIgnored) {
