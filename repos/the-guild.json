@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "name": "the-guild",
+  "baseBranch": "main",
+  "branchTemplate": "feature/issue-{issue_number}-{slug}",
+  "commitStyle": "conventional",
+  "defaultLenses": ["zoom-out", "design", "readiness"],
+  "paladinEnabled": false,
+  "contextFiles": [
+    "README.md",
+    "docs/designs/the-guild.md",
+    "package.json"
+  ],
+  "protectedPaths": [
+    ".github/workflows/**",
+    "docker-compose*.yml",
+    "**/Dockerfile*",
+    "Makefile",
+    "scripts/**"
+  ],
+  "testFilePatterns": [
+    "test/**",
+    "*.test.mjs"
+  ],
+  "retryLimits": {
+    "spec": 5,
+    "gauntlet": 3,
+    "paladin": 2,
+    "maxArtificerAttempts": 5
+  },
+  "timeoutsSec": {
+    "sage": 600,
+    "goldfish": 480,
+    "artificer": 900,
+    "paladin": 480,
+    "gauntlet": 600,
+    "bard": 480
+  },
+  "gauntlet": {
+    "commands": [
+      {
+        "name": "test",
+        "cmd": ["node", "--test"],
+        "required": true,
+        "continueOnFail": false
+      }
+    ]
+  }
+}
