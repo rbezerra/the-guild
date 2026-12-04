@@ -1090,6 +1090,124 @@ describe("FSM and CLI integration tests (scenarios a-l)", () => {
     assert.ok(fs.existsSync(path.join(qAborted.questDir, "drafts", "article-pt-BR.md")));
   });
 
+  it("strips agy-style conversational preambles across Sage, Goldfish, and Bard artifacts on disk", async () => {
+    const { guildRoot, repoSlug } = setupTestEnv();
+    const gh = makeFakeGithub();
+    const sleepFn = async () => {};
+
+    setMockScenario([
+      {
+        resultText: [
+          "I will start by reading README.md and app.mjs to draft the specification.",
+          "Let me organize the proposed plan below.",
+          "",
+          "# Draft Spec — Issue #42",
+          "",
+          "Initial draft plan for updating app.mjs to return 2 with complete test coverage.",
+        ].join("\n"),
+      },
+      {
+        resultText: [
+          "I will read spec.draft.md and audit it against the codebase.",
+          "Here are the review findings:",
+          "",
+          "# Goldfish Review (combined)",
+          "",
+          "- [BLOCKER] Verify error handling for invalid inputs in app.mjs.",
+          "- [MAJOR] Clarify return value contract and add regression coverage.",
+          "- [MAJOR] Document edge cases in the specification.",
+          "",
+        ].join("\n"),
+      },
+      {
+        resultText: [
+          "I have reviewed the draft and Goldfish summary and will now synthesize the final spec.",
+          "",
+          "# Battle Plan — Issue #42",
+          "",
+          "## Overview",
+          "Update `app.mjs` so `value()` returns `2`, and update `test/app.test.mjs` with regression coverage.",
+          "",
+          "## Post-PR DM Checklist",
+          "- 🛑 Verify runtime docs manually after merge.",
+          "",
+        ].join("\n"),
+      },
+    ]);
+
+    const q = await startQuest({
+      guildRoot,
+      repoArg: repoSlug,
+      issueNumber: 42,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(q.ok, true);
+    assert.equal(q.state.state, "AWAITING_SPEC_APPROVAL");
+
+    const draftText = fs.readFileSync(
+      path.join(q.questDir, "artifacts", "spec.draft.md"),
+      "utf8"
+    );
+    assert.ok(draftText.startsWith("# Draft Spec — Issue #42"));
+    assert.equal(draftText.includes("I will start by reading"), false);
+
+    const goldfishText = fs.readFileSync(
+      path.join(q.questDir, "artifacts", "goldfish-combined.md"),
+      "utf8"
+    );
+    assert.ok(goldfishText.startsWith("# Goldfish Review (combined)"));
+    assert.equal(goldfishText.includes("I will read spec.draft.md"), false);
+
+    const summaryText = fs.readFileSync(
+      path.join(q.questDir, "artifacts", "goldfish-summary.md"),
+      "utf8"
+    );
+    assert.ok(summaryText.startsWith("# Goldfish Review Summary"));
+    assert.equal(summaryText.includes("I will read spec.draft.md"), false);
+    assert.ok(summaryText.includes("| combined | 1 | 2 | 0 |"));
+    assert.ok(summaryText.includes("| **Total** | **1** | **2** | **0** |"));
+
+    const specText = fs.readFileSync(path.join(q.questDir, "spec.md"), "utf8");
+    assert.ok(specText.startsWith("# Battle Plan — Issue #42"));
+    assert.equal(specText.includes("I have reviewed the draft"), false);
+
+    const aborted = await abortQuest({ guildRoot, questId: q.questId });
+    assert.equal(aborted.state.state, "ABORTED");
+
+    setMockScenario([
+      {
+        resultText: [
+          "Vou começar lendo events.jsonl e os artefatos da quest para redigir o artigo.",
+          "Segue o artigo completo em Markdown:",
+          "",
+          "```markdown",
+          "# Crônica Técnica da Quest #42",
+          "",
+          "Análise detalhada das decisões de arquitetura e da validação determinística no The Guild.",
+          "```",
+        ].join("\n"),
+      },
+    ]);
+
+    const bardRes = await runBardCommand({
+      guildRoot,
+      positionals: ["bard", q.questId],
+      values: { lang: "pt-BR" },
+      stdout: { write: () => {} },
+      stderr: { write: () => {} },
+      sleepFn,
+    });
+    assert.equal(bardRes.exitCode, 0);
+
+    const articlePath = path.join(q.questDir, "drafts", "article-pt-BR.md");
+    assert.ok(fs.existsSync(articlePath));
+    const articleText = fs.readFileSync(articlePath, "utf8");
+    assert.ok(articleText.startsWith("# Crônica Técnica da Quest #42"));
+    assert.equal(articleText.includes("Vou começar lendo"), false);
+    assert.equal(articleText.includes("```markdown"), false);
+  });
+
   it("CLI parseArgs, doctor, quest status/TTY guard, exit codes, and re-entrant signal handler", async () => {
     const { guildRoot, repoSlug } = setupTestEnv();
     const gh = makeFakeGithub();

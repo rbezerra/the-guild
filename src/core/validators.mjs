@@ -467,19 +467,241 @@ export function validateReviewReport(obj) {
   };
 }
 
+const H1_HEADING_RE = /^#[ \t]+\S+/;
+const BLANK_LINE_RE = /^[ \t]*$/;
+const COMMENT_LINE_RE = /^[ \t]*#/;
+const INDENTED_CONTINUATION_RE = /^[ \t]+\S/;
+const FLOW_CLOSER_RE = /^[\]}],?[ \t]*(?:#.*)?$/;
+
+const YAML_OPEN_RE = /^---[ \t]*$/;
+const YAML_CLOSE_RE = /^(?:---|\.\.\.)[ \t]*$/;
+const YAML_KEY_VALUE_RE =
+  /^(?:[A-Za-z0-9_.-]+|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')[ \t]*:(?:[ \t]|$)/;
+const YAML_SEQ_ITEM_RE = /^-[ \t]+\S/;
+
+const TOML_OPEN_RE = /^\+\+\+[ \t]*$/;
+const TOML_CLOSE_RE = /^\+\+\+[ \t]*$/;
+const TOML_KEY_VALUE_RE =
+  /^(?:[A-Za-z0-9_-]+|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')(?:[ \t]*\.[ \t]*(?:[A-Za-z0-9_-]+|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'))*[ \t]*=/;
+const TOML_TABLE_HEADER_RE = /^(?:\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\])[ \t]*(?:#.*)?$/;
+const TOML_MULTILINE_TERM_RE = /^(?:"""|''')[ \t]*(?:#.*)?$/;
+
+function matchFenceOpen(line) {
+  const m = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+  if (!m) {
+    return null;
+  }
+  const marker = m[1];
+  const info = m[2];
+  // CommonMark: backtick fence info strings cannot contain backticks.
+  if (marker[0] === "`" && info.includes("`")) {
+    return null;
+  }
+  return {
+    char: marker[0],
+    length: marker.length,
+    info: info.trim(),
+  };
+}
+
+function isFenceClose(line, fenceChar, fenceLen) {
+  const m = line.match(/^\s{0,3}(`{3,}|~{3,})[ \t]*$/);
+  return Boolean(m && m[1][0] === fenceChar && m[1].length >= fenceLen);
+}
+
+function updateHtmlCommentState(line, inComment) {
+  let state = inComment;
+  let pos = 0;
+  while (pos < line.length) {
+    if (state) {
+      const closeIdx = line.indexOf("-->", pos);
+      if (closeIdx === -1) {
+        return true;
+      }
+      state = false;
+      pos = closeIdx + 3;
+    } else {
+      const openIdx = line.indexOf("<!--", pos);
+      if (openIdx === -1) {
+        return false;
+      }
+      state = true;
+      pos = openIdx + 4;
+    }
+  }
+  return state;
+}
+
+function matchFrontmatterAt(lines, startIdx) {
+  const openLine = lines[startIdx];
+  let kind = null;
+  if (YAML_OPEN_RE.test(openLine)) {
+    kind = "yaml";
+  } else if (TOML_OPEN_RE.test(openLine)) {
+    kind = "toml";
+  } else {
+    return null;
+  }
+
+  let hasKeyOrTable = false;
+
+  for (let j = startIdx + 1; j < lines.length; j += 1) {
+    const line = lines[j];
+    if (kind === "yaml" ? YAML_CLOSE_RE.test(line) : TOML_CLOSE_RE.test(line)) {
+      return hasKeyOrTable ? { start: startIdx, end: j } : null;
+    }
+
+    if (matchFenceOpen(line)) {
+      return null;
+    }
+
+    if (BLANK_LINE_RE.test(line) || COMMENT_LINE_RE.test(line)) {
+      continue;
+    }
+
+    if (kind === "yaml") {
+      if (YAML_KEY_VALUE_RE.test(line)) {
+        hasKeyOrTable = true;
+        continue;
+      }
+      if (hasKeyOrTable && YAML_SEQ_ITEM_RE.test(line)) {
+        continue;
+      }
+    } else {
+      if (TOML_KEY_VALUE_RE.test(line) || TOML_TABLE_HEADER_RE.test(line)) {
+        hasKeyOrTable = true;
+        continue;
+      }
+      if (hasKeyOrTable && TOML_MULTILINE_TERM_RE.test(line)) {
+        continue;
+      }
+    }
+
+    if (hasKeyOrTable && (INDENTED_CONTINUATION_RE.test(line) || FLOW_CLOSER_RE.test(line))) {
+      continue;
+    }
+
+    return null;
+  }
+
+  return null;
+}
+
+function isOnlyHtmlCommentsAndBlanks(lines, endExclusive) {
+  let inComment = false;
+  let firstCommentIdx = -1;
+
+  for (let k = 0; k < endExclusive; k += 1) {
+    const line = lines[k];
+    let pos = 0;
+    while (pos < line.length) {
+      if (inComment) {
+        const closeIdx = line.indexOf("-->", pos);
+        if (closeIdx === -1) {
+          break;
+        }
+        inComment = false;
+        pos = closeIdx + 3;
+      } else {
+        while (pos < line.length && (line[pos] === " " || line[pos] === "\t")) {
+          pos += 1;
+        }
+        if (pos >= line.length) {
+          break;
+        }
+        if (line.startsWith("<!--", pos)) {
+          if (firstCommentIdx === -1) {
+            firstCommentIdx = k;
+          }
+          inComment = true;
+          pos += 4;
+        } else {
+          return { ok: false, firstContentIndex: -1 };
+        }
+      }
+    }
+  }
+
+  if (inComment) {
+    return { ok: false, firstContentIndex: -1 };
+  }
+
+  return {
+    ok: true,
+    firstContentIndex: firstCommentIdx === -1 ? endExclusive : firstCommentIdx,
+  };
+}
+
+function hasUnfencedH1(lines, startIdx) {
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let inHtmlComment = false;
+
+  for (let k = startIdx; k < lines.length; k += 1) {
+    const line = lines[k];
+    if (inFence) {
+      if (isFenceClose(line, fenceChar, fenceLen)) {
+        inFence = false;
+      }
+      continue;
+    }
+    if (inHtmlComment) {
+      inHtmlComment = updateHtmlCommentState(line, true);
+      continue;
+    }
+
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      inFence = true;
+      fenceChar = fence.char;
+      fenceLen = fence.length;
+      continue;
+    }
+
+    if (H1_HEADING_RE.test(line)) {
+      return true;
+    }
+
+    inHtmlComment = updateHtmlCommentState(line, false);
+  }
+
+  return false;
+}
+
 function stripOuterMarkdownFence(normalized) {
   const trimmed = normalized.trim();
   const lines = trimmed.split("\n");
   if (lines.length < 2) {
     return normalized;
   }
-  const openMatch = lines[0].match(/^(`{3,})(?:markdown|md)[ \t]*$/i);
-  if (!openMatch) {
+
+  let openIdx = -1;
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    const line = lines[i];
+    if (matchFrontmatterAt(lines, i) || H1_HEADING_RE.test(line)) {
+      openIdx = -1;
+      break;
+    }
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      if (fence.char === "`" && /^(?:markdown|md)$/i.test(fence.info)) {
+        openIdx = i;
+        fenceLen = fence.length;
+      } else {
+        openIdx = -1;
+      }
+      break;
+    }
+  }
+
+  if (openIdx === -1) {
     return normalized;
   }
-  const fenceLen = openMatch[1].length;
-  const closeRegex = new RegExp(`^\`{${fenceLen},}[ \\t]*$`);
-  if (!closeRegex.test(lines[lines.length - 1])) {
+
+  if (!isFenceClose(lines[lines.length - 1], "`", fenceLen)) {
     return normalized;
   }
 
@@ -488,31 +710,21 @@ function stripOuterMarkdownFence(normalized) {
   let innerChar = "";
   let innerLen = 0;
 
-  for (let i = 1; i < lines.length - 1; i += 1) {
+  for (let i = openIdx + 1; i < lines.length - 1; i += 1) {
     const line = lines[i];
     if (!inInnerFence) {
-      const innerOpen = line.match(/^\s{0,3}(`{3,}|~{3,})([^\n]*)$/);
-      if (innerOpen) {
-        const marker = innerOpen[1];
-        const info = innerOpen[2].trim();
-        if (info.length > 0 || marker[0] !== "`" || marker.length < fenceLen) {
-          inInnerFence = true;
-          innerChar = marker[0];
-          innerLen = marker.length;
-          continue;
+      const inner = matchFenceOpen(line);
+      if (inner) {
+        if (inner.info.length === 0 && inner.char === "`" && inner.length >= fenceLen) {
+          // Bare backtick fence >= outer fenceLen closes the outer fence early.
+          return normalized;
         }
-        // Bare backtick fence >= outer fenceLen closes the outer fence early.
-        return normalized;
+        inInnerFence = true;
+        innerChar = inner.char;
+        innerLen = inner.length;
       }
-    } else {
-      const innerCloseMatch = line.match(/^\s{0,3}(`{3,}|~{3,})[ \t]*$/);
-      if (
-        innerCloseMatch &&
-        innerCloseMatch[1][0] === innerChar &&
-        innerCloseMatch[1].length >= innerLen
-      ) {
-        inInnerFence = false;
-      }
+    } else if (isFenceClose(line, innerChar, innerLen)) {
+      inInnerFence = false;
     }
   }
 
@@ -520,7 +732,116 @@ function stripOuterMarkdownFence(normalized) {
     return normalized;
   }
 
-  return lines.slice(1, -1).join("\n");
+  return lines.slice(openIdx + 1, -1).join("\n");
+}
+
+function stripLeadingPreamble(markdown) {
+  const lines = markdown.split("\n");
+  const firstNonBlank = lines.findIndex((line) => !BLANK_LINE_RE.test(line));
+  if (firstNonBlank === -1) {
+    return markdown;
+  }
+
+  if (matchFrontmatterAt(lines, firstNonBlank)) {
+    return lines.slice(firstNonBlank).join("\n");
+  }
+
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let inHtmlComment = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (inFence) {
+      if (isFenceClose(line, fenceChar, fenceLen)) {
+        inFence = false;
+      }
+      continue;
+    }
+    if (inHtmlComment) {
+      inHtmlComment = updateHtmlCommentState(line, true);
+      continue;
+    }
+
+    const fm = matchFrontmatterAt(lines, i);
+    if (fm) {
+      if (hasUnfencedH1(lines, fm.end + 1)) {
+        return lines.slice(i).join("\n");
+      }
+      i = fm.end;
+      continue;
+    }
+
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      inFence = true;
+      fenceChar = fence.char;
+      fenceLen = fence.length;
+      continue;
+    }
+
+    if (H1_HEADING_RE.test(line)) {
+      if (i === 0) {
+        return markdown;
+      }
+      const prefix = isOnlyHtmlCommentsAndBlanks(lines, i);
+      if (prefix.ok) {
+        return lines.slice(prefix.firstContentIndex).join("\n");
+      }
+      return lines.slice(i).join("\n");
+    }
+
+    inHtmlComment = updateHtmlCommentState(line, false);
+  }
+
+  return markdown;
+}
+
+function hasValidH1Heading(markdown) {
+  const lines = markdown.split("\n");
+  let inHtmlComment = false;
+
+  for (let k = 0; k < lines.length; k += 1) {
+    const line = lines[k];
+    if (inHtmlComment) {
+      inHtmlComment = updateHtmlCommentState(line, true);
+      continue;
+    }
+
+    const fm = matchFrontmatterAt(lines, k);
+    if (fm) {
+      k = fm.end;
+      continue;
+    }
+
+    if (H1_HEADING_RE.test(line)) {
+      return true;
+    }
+
+    inHtmlComment = updateHtmlCommentState(line, false);
+  }
+
+  return false;
+}
+
+/**
+ * Normalize line endings, strip a leading UTF-8 BOM, unwrap a single outer
+ * markdown/md code fence (with optional leading conversational preamble),
+ * and strip conversational preamble before the first top-level H1 heading
+ * while preserving legitimate YAML/TOML frontmatter and leading HTML comments.
+ */
+export function sanitizeMarkdownArtifact(text) {
+  if (typeof text !== "string") {
+    return "";
+  }
+
+  const normalized = text
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/^\uFEFF/, "");
+  const unfenced = stripOuterMarkdownFence(normalized);
+  return stripLeadingPreamble(unfenced);
 }
 
 /**
@@ -531,8 +852,7 @@ export function validateMarkdownArtifact(text) {
     return { ok: false, errors: ["Markdown artifact must be a string."] };
   }
 
-  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  const markdown = stripOuterMarkdownFence(normalized);
+  const markdown = sanitizeMarkdownArtifact(text);
   const errors = [];
 
   const nonWhitespaceCount = markdown.replace(/\s+/g, "").length;
@@ -540,7 +860,7 @@ export function validateMarkdownArtifact(text) {
     errors.push("Markdown artifact must contain at least 40 non-whitespace characters.");
   }
 
-  if (!/^#\s+\S+/m.test(markdown)) {
+  if (!hasValidH1Heading(markdown)) {
     errors.push("Markdown artifact must contain at least one top-level '# ' heading.");
   }
 
@@ -569,25 +889,15 @@ export function findUnresolvedCheckpoints(specMarkdown) {
 
   for (const line of lines) {
     if (!inFence) {
-      const openFence = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
-      if (openFence) {
-        const marker = openFence[1];
-        const info = openFence[2];
-        // CommonMark: backtick fence info strings cannot contain backticks.
-        if (!(marker[0] === "`" && info.includes("`"))) {
-          inFence = true;
-          fenceChar = marker[0];
-          fenceLen = marker.length;
-          continue;
-        }
+      const fence = matchFenceOpen(line);
+      if (fence) {
+        inFence = true;
+        fenceChar = fence.char;
+        fenceLen = fence.length;
+        continue;
       }
     } else {
-      const closeFence = line.match(/^\s{0,3}(`{3,}|~{3,})[ \t]*$/);
-      if (
-        closeFence &&
-        closeFence[1][0] === fenceChar &&
-        closeFence[1].length >= fenceLen
-      ) {
+      if (isFenceClose(line, fenceChar, fenceLen)) {
         inFence = false;
       }
       continue;
