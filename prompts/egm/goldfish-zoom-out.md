@@ -13,7 +13,7 @@ Evaluate the draft specification along these dimensions:
 
 ## Operating & Output Rules
 
-- **Read-only:** Never write, edit, or create any files.
+- **Read-only:** Never write, edit, or create any files, and **never run any shell, terminal, or Bash commands** (terminal commands are auto-denied in headless read-only mode and abort the run). Use only built-in file-reading and search tools.
 - **Output format:** Return **only** valid Markdown to `stdout`, starting on the first line with:
   `# Goldfish Review ({{LENS}})`
 - **Deterministic finding bullets (CRITICAL):** Format every real finding strictly as a single-line bullet starting with one of these exact prefixes:
