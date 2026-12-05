@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   canonicalizePath,
@@ -12,12 +13,16 @@ import {
   slugifyTitle,
 } from "../src/config/manifest.mjs";
 import {
+  DEFAULT_EXCLUDED_TREE_DIRS,
   MAX_CONTEXT_PACK_BYTES,
   MAX_INLINE_CONTEXT_FILE_BYTES,
   MAX_TREE_ENTRIES,
   ensureFreshContextPack,
   extractMarkdownToc,
 } from "../src/core/context-pack.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -402,6 +407,313 @@ describe("core/context-pack", () => {
       assert.notEqual(resB.sha256, resA.sha256);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("DEFAULT_EXCLUDED_TREE_DIRS excludes cross-stack build/cache dirs while preserving bin, src, non-dir files, and explicit contextFiles", async () => {
+    assert.equal(Object.isFrozen(DEFAULT_EXCLUDED_TREE_DIRS), true);
+    for (const dir of [
+      ".git",
+      "node_modules",
+      "_build",
+      "deps",
+      "quests",
+      ".runtime",
+      "dist",
+      "build",
+      "target",
+      ".venv",
+      "venv",
+      "__pycache__",
+      "vendor",
+    ]) {
+      assert.ok(
+        DEFAULT_EXCLUDED_TREE_DIRS.includes(dir),
+        `Expected DEFAULT_EXCLUDED_TREE_DIRS to include '${dir}'`
+      );
+    }
+    assert.equal(DEFAULT_EXCLUDED_TREE_DIRS.includes("bin"), false);
+    assert.equal(DEFAULT_EXCLUDED_TREE_DIRS.includes("src"), false);
+
+    const tmpRoot = makeTempDir("guild-excl-default-");
+    try {
+      const repoPath = path.join(tmpRoot, "repo");
+      const questDir = path.join(tmpRoot, "quest");
+      fs.mkdirSync(repoPath, { recursive: true });
+      fs.mkdirSync(questDir, { recursive: true });
+
+      const sampleFiles = [
+        ["dist", "bundle.js"],
+        ["dist", "report.md"],
+        ["build", "output.o"],
+        ["target", "release", "app"],
+        [".venv", "bin", "activate"],
+        ["__pycache__", "mod.pyc"],
+        ["vendor", "pkg", "lib.go"],
+        ["bin", "cli.mjs"],
+        ["src", "index.mjs"],
+        ["src", "vendor"],
+      ];
+      for (const parts of sampleFiles) {
+        const fullPath = path.join(repoPath, ...parts);
+        fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+        fs.writeFileSync(
+          fullPath,
+          parts[parts.length - 1] === "report.md" ? "# Build Report\n" : "sample\n",
+          "utf8"
+        );
+      }
+
+      initGitRepo(repoPath, ["feat: cross-stack layout"]);
+
+      const manifest = makeValidManifest({ contextFiles: ["dist/report.md"] });
+      const issueSnapshot = {
+        number: 11,
+        title: "Cross-stack exclusions",
+        state: "OPEN",
+        labels: ["enhancement"],
+        body: "Verify default tree exclusions across stacks.",
+      };
+
+      const res = await ensureFreshContextPack(questDir, repoPath, manifest, issueSnapshot);
+      const content = fs.readFileSync(res.absPath, "utf8");
+      const treeStart = content.indexOf("## 3. Repository File Tree");
+      const filesStart = content.indexOf("## 4. Context Files");
+      assert.ok(treeStart >= 0, "Expected Repository File Tree section");
+      assert.ok(filesStart > treeStart, "Expected Context Files section after tree");
+
+      const treeSection = content.slice(treeStart, filesStart);
+      for (const excluded of [
+        "dist/bundle.js",
+        "dist/report.md",
+        "build/output.o",
+        "target/release/app",
+        ".venv/bin/activate",
+        "__pycache__/mod.pyc",
+        "vendor/pkg/lib.go",
+      ]) {
+        assert.ok(!treeSection.includes(excluded), `Expected '${excluded}' to be excluded from tree`);
+      }
+
+      assert.ok(treeSection.includes("bin/cli.mjs"));
+      assert.ok(treeSection.includes("src/index.mjs"));
+      assert.ok(treeSection.includes("src/vendor"));
+
+      // Explicit manifest.contextFiles still resolves even under an excluded tree dir
+      const filesSection = content.slice(filesStart);
+      assert.ok(filesSection.includes("### dist/report.md"));
+      assert.ok(filesSection.includes("# Build Report"));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("ensureFreshContextPack applies additive manifest.contextExcludeDirs, normalizes relative paths, invalidates cache, and ignores invalid raw entries", async () => {
+    const tmpRoot = makeTempDir("guild-excl-custom-");
+    try {
+      const repoPath = path.join(tmpRoot, "repo");
+      const questDir = path.join(tmpRoot, "quest");
+      fs.mkdirSync(repoPath, { recursive: true });
+      fs.mkdirSync(questDir, { recursive: true });
+
+      const sampleFiles = [
+        ["src", "app.mjs"],
+        ["generated", "schema.js"],
+        ["cache..v2", "entry.json"],
+        ["web", "app.js"],
+        ["web", "static-out", "bundle.js"],
+        ["other", "static-out", "keep.js"],
+        ["etc", "keep.txt"],
+        ["tmp", "keep.txt"],
+        ["dist", "ignored.js"],
+      ];
+      for (const parts of sampleFiles) {
+        const fullPath = path.join(repoPath, ...parts);
+        fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+        fs.writeFileSync(fullPath, "content\n", "utf8");
+      }
+
+      initGitRepo(repoPath, ["feat: custom exclusions"]);
+
+      const issueSnapshot = {
+        number: 11,
+        title: "Manifest contextExcludeDirs",
+        state: "OPEN",
+        labels: [],
+        body: "Test additive manifest exclusions.",
+      };
+
+      // Baseline without contextExcludeDirs
+      const baseline = await ensureFreshContextPack(
+        questDir,
+        repoPath,
+        makeValidManifest({ contextFiles: [] }),
+        issueSnapshot
+      );
+      assert.equal(baseline.updated, true);
+      const baselineContent = fs.readFileSync(baseline.absPath, "utf8");
+      assert.ok(baselineContent.includes("generated/schema.js"));
+      assert.ok(baselineContent.includes("cache..v2/entry.json"));
+      assert.ok(baselineContent.includes("web/static-out/bundle.js"));
+      assert.ok(baselineContent.includes("other/static-out/keep.js"));
+      assert.ok(baselineContent.includes("etc/keep.txt"));
+      assert.ok(!baselineContent.includes("dist/ignored.js"));
+
+      // Additive exclusions with basename, double-dot dir name, and nested relative path
+      const withCustom = await ensureFreshContextPack(
+        questDir,
+        repoPath,
+        makeValidManifest({
+          contextFiles: [],
+          contextExcludeDirs: ["generated", "cache..v2", "././web/static-out/"],
+        }),
+        issueSnapshot
+      );
+      assert.equal(withCustom.updated, true);
+      assert.notEqual(withCustom.sha256, baseline.sha256);
+      const customContent = fs.readFileSync(withCustom.absPath, "utf8");
+      assert.ok(!customContent.includes("generated/schema.js"));
+      assert.ok(!customContent.includes("cache..v2/entry.json"));
+      assert.ok(!customContent.includes("web/static-out/bundle.js"));
+      assert.ok(!customContent.includes("dist/ignored.js"));
+      assert.ok(customContent.includes("src/app.mjs"));
+      assert.ok(customContent.includes("web/app.js"));
+      assert.ok(customContent.includes("other/static-out/keep.js"));
+      assert.ok(customContent.includes("etc/keep.txt"));
+
+      // Equivalent relative path formatting variants normalize identically
+      for (const variant of ["web//static-out", "web\\static-out/"]) {
+        const resVariant = await ensureFreshContextPack(
+          questDir,
+          repoPath,
+          makeValidManifest({
+            contextFiles: [],
+            contextExcludeDirs: ["generated", "cache..v2", variant],
+          }),
+          issueSnapshot
+        );
+        assert.equal(resVariant.updated, false);
+        assert.equal(resVariant.sha256, withCustom.sha256);
+      }
+
+      // Direct invocation without validateManifest safely ignores invalid raw entries
+      const withInvalid = await ensureFreshContextPack(
+        questDir,
+        repoPath,
+        makeValidManifest({
+          contextFiles: [],
+          contextExcludeDirs: ["/etc", "\\etc", "C:/tmp", "../outside", ".", "./", "///", "", 123],
+        }),
+        issueSnapshot
+      );
+      assert.equal(withInvalid.updated, true);
+      const invalidContent = fs.readFileSync(withInvalid.absPath, "utf8");
+      assert.ok(invalidContent.includes("etc/keep.txt"), "'/etc' must not exclude repo 'etc/'");
+      assert.ok(invalidContent.includes("tmp/keep.txt"), "'C:/tmp' must not exclude repo 'tmp/'");
+      assert.ok(invalidContent.includes("src/app.mjs"));
+      assert.ok(!invalidContent.includes("dist/ignored.js"));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("prompts language-neutrality", () => {
+  const PROMPT_CONTRACTS = [
+    {
+      relPath: "prompts/roles/artificer.md",
+      placeholders: [
+        "{{REPO_SLUG}}",
+        "{{BRANCH_NAME}}",
+        "{{ATTEMPT}}",
+        "{{SPEC_MD}}",
+        "{{FEEDBACK}}",
+        "{{CONTEXT_PACK}}",
+      ],
+      markers: ["## Post-PR DM Checklist"],
+    },
+    {
+      relPath: "prompts/egm/sage-draft.md",
+      placeholders: [
+        "{{REPO_SLUG}}",
+        "{{ISSUE_NUMBER}}",
+        "{{ISSUE_TITLE}}",
+        "{{CONTEXT_PACK}}",
+      ],
+      markers: ["## Post-PR DM Checklist", "\u{1F6D1}"],
+    },
+    {
+      relPath: "prompts/egm/sage-synthesize.md",
+      placeholders: ["{{CONTEXT_PACK}}", "{{SPEC_DRAFT}}", "{{GOLDFISH_SUMMARY}}"],
+      markers: ["[BLOCKER]", "[MAJOR]", "[NIT]", "## Post-PR DM Checklist", "\u{1F6D1}"],
+    },
+    {
+      relPath: "prompts/egm/goldfish-readiness.md",
+      placeholders: ["{{LENS}}", "{{CONTEXT_PACK}}", "{{SPEC_DRAFT}}"],
+      markers: ["# Goldfish Review ({{LENS}})", "- [BLOCKER]", "- [MAJOR]", "- [NIT]"],
+    },
+    {
+      relPath: "prompts/egm/goldfish-combined.md",
+      placeholders: ["{{LENS}}", "{{CONTEXT_PACK}}", "{{SPEC_DRAFT}}"],
+      markers: [
+        "# Goldfish Review ({{LENS}})",
+        "- [BLOCKER]",
+        "- [MAJOR]",
+        "- [NIT]",
+        "## Post-PR DM Checklist",
+      ],
+    },
+    {
+      relPath: "prompts/egm/goldfish-zoom-out.md",
+      placeholders: ["{{LENS}}", "{{CONTEXT_PACK}}", "{{SPEC_DRAFT}}"],
+      markers: [
+        "# Goldfish Review ({{LENS}})",
+        "- [BLOCKER]",
+        "- [MAJOR]",
+        "- [NIT]",
+        "## Post-PR DM Checklist",
+      ],
+    },
+  ];
+
+  const FORBIDDEN_PATTERNS = [
+    /mix test/i,
+    /mix compile/i,
+    /\becto\b/i,
+    /make iex/i,
+    /sql\.sandbox/i,
+    /docs\/notes\/\*/i,
+    /\{:ok,/i,
+    /\{:error,/i,
+    /\barit(?:y|ies)\b/i,
+    /\batoms\b/i,
+  ];
+
+  it("prompt templates avoid Elixir/ticket-rush terminology and preserve placeholders and mechanical markers", () => {
+    for (const contract of PROMPT_CONTRACTS) {
+      const content = fs.readFileSync(path.join(ROOT, contract.relPath), "utf8");
+
+      for (const pattern of FORBIDDEN_PATTERNS) {
+        assert.equal(
+          pattern.test(content),
+          false,
+          `Unexpected match ${pattern} in ${contract.relPath}`
+        );
+      }
+
+      for (const placeholder of contract.placeholders) {
+        assert.ok(
+          content.includes(placeholder),
+          `Expected placeholder ${placeholder} in ${contract.relPath}`
+        );
+      }
+
+      for (const marker of contract.markers) {
+        assert.ok(
+          content.includes(marker),
+          `Expected mechanical marker ${JSON.stringify(marker)} in ${contract.relPath}`
+        );
+      }
     }
   });
 });

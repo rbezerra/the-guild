@@ -10,13 +10,32 @@ export const MAX_INLINE_CONTEXT_FILE_BYTES = 16384; // 16 KB
 export const MAX_TREE_ENTRIES = 200;
 export const NON_MARKDOWN_PREVIEW_LINES = 64;
 
-const EXCLUDED_TREE_DIRS = new Set([
+export const DEFAULT_EXCLUDED_TREE_DIRS = Object.freeze([
+  // VCS & Guild runtime
   ".git",
-  "_build",
-  "deps",
-  "node_modules",
   "quests",
   ".runtime",
+  // JavaScript / TypeScript / Node
+  "node_modules",
+  "dist",
+  ".next",
+  ".nuxt",
+  "coverage",
+  // General / JVM / Rust / Go / PHP
+  "build",
+  "target",
+  "vendor",
+  ".gradle",
+  // Python
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  // Elixir (preserved for backward compatibility)
+  "_build",
+  "deps",
 ]);
 
 const MARKDOWN_EXT_RE = /\.(md|markdown|mdx)$/i;
@@ -221,7 +240,54 @@ async function collectGitLogSection(repoPath, secretValues, warnings) {
   }
 }
 
-function collectBoundedFileTree(repoPath, warnings) {
+function normalizeExcludeDirEntry(raw) {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  // Reject absolute paths (POSIX/UNC) and Windows drive prefixes instead of stripping leading slashes
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[a-zA-Z]:/.test(trimmed)) {
+    return null;
+  }
+  const rawSegments = trimmed.replace(/\\/g, "/").split("/");
+  // Reject '..' path traversal segments per segment (so names like 'cache..v2' remain valid)
+  if (rawSegments.some((seg) => seg === "..")) {
+    return null;
+  }
+  // Strip leading './', internal '/./', repeated '/', and trailing '/' via segment filtering
+  const segments = rawSegments.filter((seg) => seg.length > 0 && seg !== ".");
+  if (segments.length === 0) {
+    return null;
+  }
+  return segments.join("/");
+}
+
+function buildExcludedDirMatcher(extraDirs = []) {
+  const excludedNames = new Set(DEFAULT_EXCLUDED_TREE_DIRS);
+  const excludedRelPaths = new Set();
+
+  if (Array.isArray(extraDirs)) {
+    for (const raw of extraDirs) {
+      const normalized = normalizeExcludeDirEntry(raw);
+      if (!normalized) {
+        continue;
+      }
+      if (normalized.includes("/")) {
+        excludedRelPaths.add(normalized);
+      } else {
+        excludedNames.add(normalized);
+      }
+    }
+  }
+
+  return (dirName, relPath) => excludedNames.has(dirName) || excludedRelPaths.has(relPath);
+}
+
+function collectBoundedFileTree(repoPath, warnings, extraExcludeDirs = []) {
+  const isExcludedDir = buildExcludedDirMatcher(extraExcludeDirs);
   const entries = [];
   let truncated = false;
 
@@ -247,11 +313,11 @@ function collectBoundedFileTree(repoPath, warnings) {
         return;
       }
 
-      if (entry.isDirectory() && EXCLUDED_TREE_DIRS.has(entry.name)) {
+      const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (entry.isDirectory() && isExcludedDir(entry.name, relPath)) {
         continue;
       }
 
-      const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
       const absPath = path.join(absDir, entry.name);
 
       if (entry.isDirectory()) {
@@ -404,7 +470,7 @@ export async function ensureFreshContextPack(
 
   // Priority 3: Bounded repo file tree (max 200 entries)
   if (!budgetState.truncated) {
-    const treeSection = collectBoundedFileTree(repoPath, warnings);
+    const treeSection = collectBoundedFileTree(repoPath, warnings, manifest?.contextExcludeDirs);
     budgetState = appendWithinBudget(output, treeSection, MAX_CONTEXT_PACK_BYTES);
     output = budgetState.text;
   }
