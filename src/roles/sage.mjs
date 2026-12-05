@@ -147,6 +147,7 @@ export async function runSagePhase({
   secretValues = [],
   persistState,
   recordEvent,
+  onPersonaComplete = null,
 }) {
   if (mode !== "initial" && mode !== "revise" && mode !== "re_audit") {
     throw new Error(`Invalid Sage mode "${String(mode)}". Expected "initial", "revise", or "re_audit".`);
@@ -318,7 +319,12 @@ export async function runSagePhase({
 
       if (isSubstepCompleted(questDir, existingRecord)) {
         const existingMd = fs.readFileSync(path.join(questDir, relPath), "utf8").replace(/\r\n/g, "\n");
-        lensOutputs.push({ lens, markdown: existingMd });
+        lensOutputs.push({
+          lens,
+          markdown: existingMd,
+          counts: countSeverities(existingMd),
+          durationMs: undefined,
+        });
         continue;
       }
 
@@ -364,10 +370,39 @@ export async function runSagePhase({
       if (!stepRes.ok) {
         return { ok: false, ...stepRes };
       }
-      lensOutputs.push({ lens, markdown: stepRes.markdown });
+      lensOutputs.push({
+        lens,
+        markdown: stepRes.markdown,
+        counts: countSeverities(stepRes.markdown),
+        durationMs: stepRes.durationMs,
+      });
     }
 
     return { ok: true, lensOutputs };
+  }
+
+  async function notifyGoldfishComplete(lensOutputs) {
+    if (typeof onPersonaComplete !== "function") {
+      return;
+    }
+    const lensResults = lensOutputs.map((entry) => ({
+      lens: entry.lens,
+      counts: entry.counts ?? countSeverities(entry.markdown),
+    }));
+    let totalDurationMs = 0;
+    let hasMeasuredDuration = false;
+    for (const entry of lensOutputs) {
+      if (Number.isFinite(entry.durationMs) && entry.durationMs > 0) {
+        totalDurationMs += entry.durationMs;
+        hasMeasuredDuration = true;
+      }
+    }
+    await onPersonaComplete({
+      role: "goldfish",
+      specRevision: Number(rev),
+      lensResults,
+      durationMs: hasMeasuredDuration ? totalDurationMs : undefined,
+    });
   }
 
   async function ensureSummary(lensOutputs) {
@@ -414,7 +449,7 @@ export async function runSagePhase({
       fs.existsSync(baselineAbsPath)
     ) {
       const existingSpec = fs.readFileSync(specAbsPath, "utf8").replace(/\r\n/g, "\n");
-      return { ok: true, specMarkdown: existingSpec };
+      return { ok: true, specMarkdown: existingSpec, durationMs: undefined };
     }
 
     const stepId = rev === "1" ? "sage-synthesize" : `sage-synthesize-rev${rev}`;
@@ -460,10 +495,11 @@ export async function runSagePhase({
     if (!stepRes.ok) {
       return { ok: false, ...stepRes };
     }
-    return { ok: true, specMarkdown: stepRes.markdown };
+    return { ok: true, specMarkdown: stepRes.markdown, durationMs: stepRes.durationMs };
   }
 
   let finalSpecMarkdown;
+  let sageDurationMs;
 
   if (mode === "initial") {
     const draftRelPath = "artifacts/spec.draft.md";
@@ -532,6 +568,7 @@ export async function runSagePhase({
     }
 
     const summaryMarkdown = await ensureSummary(lensesRes.lensOutputs);
+    await notifyGoldfishComplete(lensesRes.lensOutputs);
     const synthRes = await ensureSynthesize(draftMarkdown, summaryMarkdown);
     if (!synthRes.ok) {
       return {
@@ -543,6 +580,7 @@ export async function runSagePhase({
       };
     }
     finalSpecMarkdown = synthRes.specMarkdown;
+    sageDurationMs = synthRes.durationMs;
   } else {
     // mode === "revise" or mode === "re_audit"
     const baselinePath = path.join(questDir, "spec.baseline.md");
@@ -565,6 +603,7 @@ export async function runSagePhase({
         fs.existsSync(baselinePath)
       ) {
         finalSpecMarkdown = fs.readFileSync(specPath, "utf8").replace(/\r\n/g, "\n");
+        sageDurationMs = undefined;
       } else {
         const reviseRes = await runMarkdownStep({
           stepId: `sage-revise-rev${rev}`,
@@ -612,6 +651,7 @@ export async function runSagePhase({
           };
         }
         finalSpecMarkdown = reviseRes.markdown;
+        sageDurationMs = reviseRes.durationMs;
       }
     } else {
       // mode === "re_audit"
@@ -679,6 +719,7 @@ export async function runSagePhase({
       }
 
       const summaryMarkdown = await ensureSummary(lensesRes.lensOutputs);
+      await notifyGoldfishComplete(lensesRes.lensOutputs);
       const synthRes = await ensureSynthesize(updatedDraftMarkdown, summaryMarkdown);
       if (!synthRes.ok) {
         return {
@@ -690,6 +731,7 @@ export async function runSagePhase({
         };
       }
       finalSpecMarkdown = synthRes.specMarkdown;
+      sageDurationMs = synthRes.durationMs;
     }
   }
 
@@ -699,5 +741,7 @@ export async function runSagePhase({
     specPath: path.join(questDir, "spec.md"),
     baselinePath: path.join(questDir, "spec.baseline.md"),
     unresolvedCheckpoints: findUnresolvedCheckpoints(finalSpecMarkdown),
+    specMarkdown: finalSpecMarkdown,
+    durationMs: sageDurationMs,
   };
 }

@@ -11,6 +11,7 @@ import {
   DEFAULT_RETRY_LIMITS,
   DEFAULT_TEST_FILE_PATTERNS,
   DEFAULT_TIMEOUTS_SEC,
+  extractFirstH1Heading,
   findUnresolvedCheckpoints,
   sanitizeMarkdownArtifact,
   validateLocalConfig,
@@ -83,6 +84,7 @@ test("validateManifest injects built-in defaults and normalizes commands", () =>
   assert.deepEqual(res.value.protectedPaths, DEFAULT_PROTECTED_PATHS);
   assert.deepEqual(res.value.defaultLenses, DEFAULT_LENSES);
   assert.equal(res.value.paladinEnabled, false);
+  assert.equal(res.value.issueComments, true);
   assert.deepEqual(res.value.testFilePatterns, DEFAULT_TEST_FILE_PATTERNS);
   assert.deepEqual(res.value.retryLimits, DEFAULT_RETRY_LIMITS);
   assert.deepEqual(res.value.timeoutsSec, DEFAULT_TIMEOUTS_SEC);
@@ -103,6 +105,7 @@ test("validateManifest accepts optional fields, partial maps, and preflightCmd",
     minimalManifest({
       defaultLenses: ["combined"],
       paladinEnabled: true,
+      issueComments: false,
       contextFiles: ["AGENTS.md"],
       retryLimits: { gauntlet: 4 },
       timeoutsSec: { artificer: 900 },
@@ -122,6 +125,7 @@ test("validateManifest accepts optional fields, partial maps, and preflightCmd",
   assert.equal(res.ok, true);
   assert.deepEqual(res.value.defaultLenses, ["combined"]);
   assert.equal(res.value.paladinEnabled, true);
+  assert.equal(res.value.issueComments, false);
   assert.deepEqual(res.value.retryLimits, {
     spec: 5,
     gauntlet: 4,
@@ -154,6 +158,7 @@ test("validateManifest rejects invalid fields with SCHEMA_VIOLATION", () => {
     commitStyle: "squash",
     defaultLenses: ["unknown"],
     paladinEnabled: "yes",
+    issueComments: "no",
     retryLimits: { gauntlet: -1 },
     timeoutsSec: { sage: 0 },
     gauntlet: {
@@ -171,6 +176,7 @@ test("validateManifest rejects invalid fields with SCHEMA_VIOLATION", () => {
   assert.ok(paths.has("$.commitStyle"));
   assert.ok(paths.has("$.defaultLenses[0]"));
   assert.ok(paths.has("$.paladinEnabled"));
+  assert.ok(paths.has("$.issueComments"));
   assert.ok(paths.has("$.retryLimits.gauntlet"));
   assert.ok(paths.has("$.timeoutsSec.sage"));
   assert.ok(paths.has("$.gauntlet.preflightCmd"));
@@ -828,6 +834,54 @@ test("findUnresolvedCheckpoints ignores fenced code blocks and Post-PR / DM Chec
     "- 🛑 Confirm migration index name",
     "- 🛑 Check final rollout flag",
   ]);
+});
+
+test("extractFirstH1Heading ignores YAML/TOML frontmatter, HTML comments, and fenced code blocks, and strips ATX closers", () => {
+  const md = [
+    "\uFEFF---",
+    "# comment inside YAML frontmatter",
+    "title: YAML doc",
+    "---",
+    "<!--",
+    "# heading inside HTML comment",
+    "-->",
+    "```bash",
+    "# comment inside backtick fence",
+    "```",
+    "~~~python",
+    "# comment inside tilde fence",
+    "~~~",
+    "",
+    "# Battle Plan — Issue #12 ###  ",
+    "",
+    "# Second H1 Ignored",
+  ].join("\r\n");
+
+  assert.equal(extractFirstH1Heading(md), "Battle Plan — Issue #12");
+
+  const tomlMd = [
+    "+++",
+    "# comment inside TOML frontmatter",
+    'title = "TOML doc"',
+    "+++",
+    "# Real TOML Heading",
+  ].join("\n");
+  assert.equal(extractFirstH1Heading(tomlMd), "Real TOML Heading");
+
+  const noH1 = [
+    "---",
+    "# YAML comment",
+    "title: None",
+    "---",
+    "## Only H2 Heading",
+    "```sh",
+    "# fenced hash",
+    "```",
+  ].join("\n");
+  assert.equal(extractFirstH1Heading(noH1), "");
+  assert.equal(extractFirstH1Heading(null), "");
+  assert.equal(extractFirstH1Heading(undefined), "");
+  assert.equal(extractFirstH1Heading(123), "");
 });
 
 test("canonicalizePath, slugifyTitle, and resolveBranchName normalize accurately", () => {

@@ -2,6 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { getAdapter } from "../adapters/index.mjs";
 import { resolveBranchName, resolveConfig, canonicalizePath } from "../config/manifest.mjs";
+import {
+  formatArtificerComment,
+  formatGauntletComment,
+  formatGoldfishComment,
+  formatPaladinComment,
+  formatSageComment,
+  postPersonaComment,
+} from "../core/comments.mjs";
 import { ensureFreshContextPack } from "../core/context-pack.mjs";
 import { runGauntlet } from "../core/gauntlet.mjs";
 import {
@@ -43,7 +51,7 @@ import {
   writeArtifact,
   writeState,
 } from "../core/store.mjs";
-import { findUnresolvedCheckpoints } from "../core/validators.mjs";
+import { extractFirstH1Heading, findUnresolvedCheckpoints } from "../core/validators.mjs";
 import { runArtificerAttempt } from "../roles/artificer.mjs";
 import { runPaladinReview } from "../roles/paladin.mjs";
 import { runSagePhase } from "../roles/sage.mjs";
@@ -377,6 +385,7 @@ async function runExecutionLoop({
   gitOpts,
   ghOpts,
   gh,
+  commentsEnabled = true,
   initialFeedback = "",
   verbose = false,
   onVerboseLine = null,
@@ -437,6 +446,34 @@ async function runExecutionLoop({
         }
         state.state = "GAUNTLET";
         persistState(state);
+
+        const commentKey = `artificer-attempt-${artRes.attempt}`;
+        const body = formatArtificerComment({
+          questId: state.questId,
+          commentKey,
+          attempt: artRes.attempt,
+          branchName: state.branchName,
+          checkpointSha: artRes.checkpointSha,
+          filesChanged: artRes.filesChanged ?? [],
+          modifiedPreexistingTests: artRes.modifiedPreexistingTests ?? [],
+          summaryText: artRes.summaryText ?? "",
+          durationMs: artRes.durationMs,
+        });
+        await postPersonaComment({
+          questDir,
+          state,
+          repoPath,
+          gh,
+          ghOpts,
+          commentKey,
+          role: "artificer",
+          body,
+          secretValues,
+          persistState,
+          enabled: commentsEnabled,
+          onWarning: verboseCb,
+        });
+
         feedback = "";
         continue;
       }
@@ -582,6 +619,28 @@ async function runExecutionLoop({
           gitShaAfter: state.lastCheckpointSha,
           summary: reason,
         });
+        const preflightKey = `gauntlet-attempt-${attempt}-preflight`;
+        await postPersonaComment({
+          questDir,
+          state,
+          repoPath,
+          gh,
+          ghOpts,
+          commentKey: preflightKey,
+          role: "gauntlet",
+          body: formatGauntletComment({
+            questId: state.questId,
+            commentKey: preflightKey,
+            attempt,
+            report,
+            outcome: "blocked_preflight",
+            durationMs,
+          }),
+          secretValues,
+          persistState,
+          enabled: commentsEnabled,
+          onWarning: verboseCb,
+        });
         return { ok: false, questId: state.questId, questDir, state, pauseOrBlock: "BLOCKED_DM", reason };
       }
 
@@ -603,6 +662,28 @@ async function runExecutionLoop({
           gitShaAfter: state.lastCheckpointSha,
           summary: `Gauntlet passed on attempt ${attempt}`,
           artifactRefs,
+        });
+        const passKey = `gauntlet-attempt-${attempt}`;
+        await postPersonaComment({
+          questDir,
+          state,
+          repoPath,
+          gh,
+          ghOpts,
+          commentKey: passKey,
+          role: "gauntlet",
+          body: formatGauntletComment({
+            questId: state.questId,
+            commentKey: passKey,
+            attempt,
+            report,
+            outcome: "pass",
+            durationMs,
+          }),
+          secretValues,
+          persistState,
+          enabled: commentsEnabled,
+          onWarning: verboseCb,
         });
         continue;
       }
@@ -629,6 +710,28 @@ async function runExecutionLoop({
           gitShaAfter: state.lastCheckpointSha,
           summary: report.excerpt || `Gauntlet failed on attempt ${attempt}; retrying`,
           artifactRefs,
+        });
+        const retryKey = `gauntlet-attempt-${attempt}`;
+        await postPersonaComment({
+          questDir,
+          state,
+          repoPath,
+          gh,
+          ghOpts,
+          commentKey: retryKey,
+          role: "gauntlet",
+          body: formatGauntletComment({
+            questId: state.questId,
+            commentKey: retryKey,
+            attempt,
+            report,
+            outcome: "retry",
+            durationMs,
+          }),
+          secretValues,
+          persistState,
+          enabled: commentsEnabled,
+          onWarning: verboseCb,
         });
         feedback = report.excerpt || "Gauntlet verification failed.";
         continue;
@@ -672,6 +775,28 @@ async function runExecutionLoop({
         gitShaBefore: state.lastCheckpointSha,
         gitShaAfter: state.lastCheckpointSha,
         summary: reason,
+      });
+      const limitKey = `gauntlet-attempt-${attempt}`;
+      await postPersonaComment({
+        questDir,
+        state,
+        repoPath,
+        gh,
+        ghOpts,
+        commentKey: limitKey,
+        role: "gauntlet",
+        body: formatGauntletComment({
+          questId: state.questId,
+          commentKey: limitKey,
+          attempt,
+          report,
+          outcome: "blocked_limit",
+          durationMs,
+        }),
+        secretValues,
+        persistState,
+        enabled: commentsEnabled,
+        onWarning: verboseCb,
       });
       return { ok: false, questId: state.questId, questDir, state, pauseOrBlock: "BLOCKED_DM", reason };
     }
@@ -733,6 +858,28 @@ async function runExecutionLoop({
       if (palRes.report.verdict === "APPROVE") {
         state.state = "PR_PUBLISHING";
         persistState(state);
+        const palApproveKey = `paladin-attempt-${attempt}`;
+        await postPersonaComment({
+          questDir,
+          state,
+          repoPath,
+          gh,
+          ghOpts,
+          commentKey: palApproveKey,
+          role: "paladin",
+          body: formatPaladinComment({
+            questId: state.questId,
+            commentKey: palApproveKey,
+            attempt,
+            report: palRes.report,
+            outcome: "approve",
+            durationMs: palRes.durationMs,
+          }),
+          secretValues,
+          persistState,
+          enabled: commentsEnabled,
+          onWarning: verboseCb,
+        });
         continue;
       }
 
@@ -744,6 +891,28 @@ async function runExecutionLoop({
       if (canRetry) {
         state.state = "IMPLEMENTING";
         persistState(state);
+        const palRetryKey = `paladin-attempt-${attempt}`;
+        await postPersonaComment({
+          questDir,
+          state,
+          repoPath,
+          gh,
+          ghOpts,
+          commentKey: palRetryKey,
+          role: "paladin",
+          body: formatPaladinComment({
+            questId: state.questId,
+            commentKey: palRetryKey,
+            attempt,
+            report: palRes.report,
+            outcome: "request_changes_retry",
+            durationMs: palRes.durationMs,
+          }),
+          secretValues,
+          persistState,
+          enabled: commentsEnabled,
+          onWarning: verboseCb,
+        });
         feedback = formatPaladinFeedback(palRes.report);
         continue;
       }
@@ -771,6 +940,28 @@ async function runExecutionLoop({
         gitShaBefore: state.lastCheckpointSha,
         gitShaAfter: state.lastCheckpointSha,
         summary: reason,
+      });
+      const palBlockedKey = `paladin-attempt-${attempt}`;
+      await postPersonaComment({
+        questDir,
+        state,
+        repoPath,
+        gh,
+        ghOpts,
+        commentKey: palBlockedKey,
+        role: "paladin",
+        body: formatPaladinComment({
+          questId: state.questId,
+          commentKey: palBlockedKey,
+          attempt,
+          report: palRes.report,
+          outcome: "request_changes_blocked",
+          durationMs: palRes.durationMs,
+        }),
+        secretValues,
+        persistState,
+        enabled: commentsEnabled,
+        onWarning: verboseCb,
       });
       return { ok: false, questId: state.questId, questDir, state, pauseOrBlock: "BLOCKED_DM", reason };
     }
@@ -1006,10 +1197,14 @@ async function runAnalyzingAndHandleOutcome({
   persistState,
   recordEvent,
   gitOpts,
+  gh,
+  ghOpts = {},
+  commentsEnabled = true,
   sleepFn,
   verbose,
   onVerboseLine,
 }) {
+  const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
   const invokeAdapter = createRateLimitedRunner({
     guildRoot,
     questDir,
@@ -1025,6 +1220,34 @@ async function runAnalyzingAndHandleOutcome({
     onVerboseLine,
   });
 
+  const onPersonaComplete = async (payload) => {
+    if (payload?.role !== "goldfish") {
+      return;
+    }
+    const specRev = payload.specRevision ?? state.specRevision;
+    const commentKey = `goldfish-rev${specRev}`;
+    await postPersonaComment({
+      questDir,
+      state,
+      repoPath,
+      gh,
+      ghOpts,
+      commentKey,
+      role: "goldfish",
+      body: formatGoldfishComment({
+        questId: state.questId,
+        commentKey,
+        specRevision: specRev,
+        lensResults: payload.lensResults ?? [],
+        durationMs: payload.durationMs,
+      }),
+      secretValues,
+      persistState,
+      enabled: commentsEnabled,
+      onWarning: verboseCb,
+    });
+  };
+
   const headSha = await getHeadSha(repoPath, gitOpts);
   const sageRes = await runSagePhase({
     guildRoot,
@@ -1038,12 +1261,39 @@ async function runAnalyzingAndHandleOutcome({
     secretValues,
     persistState,
     recordEvent,
+    onPersonaComplete,
   });
 
   if (sageRes.ok) {
     state.state = "AWAITING_SPEC_APPROVAL";
     state.interruptedState = null;
     persistState(state);
+
+    const sageCommentKey = `sage-rev${state.specRevision}`;
+    await postPersonaComment({
+      questDir,
+      state,
+      repoPath,
+      gh,
+      ghOpts,
+      commentKey: sageCommentKey,
+      role: "sage",
+      body: formatSageComment({
+        questId: state.questId,
+        commentKey: sageCommentKey,
+        specRevision: state.specRevision,
+        mode,
+        specTitle: extractFirstH1Heading(sageRes.specMarkdown),
+        unresolvedCheckpoints: sageRes.unresolvedCheckpoints ?? [],
+        lenses: mode === "revise" ? [] : (state.lenses ?? []),
+        durationMs: sageRes.durationMs,
+      }),
+      secretValues,
+      persistState,
+      enabled: commentsEnabled,
+      onWarning: verboseCb,
+    });
+
     return {
       ok: true,
       questId: state.questId,
@@ -1099,6 +1349,7 @@ export async function startQuest({
   lenses,
   branch,
   withPaladin,
+  comments,
   adapter,
   model,
   effort,
@@ -1121,6 +1372,7 @@ export async function startQuest({
     effort,
     branch,
     ...(withPaladin !== undefined ? { withPaladin } : {}),
+    ...(comments !== undefined ? { issueComments: comments } : {}),
     ...(lenses !== undefined ? { lenses } : {}),
   };
 
@@ -1233,6 +1485,7 @@ export async function startQuest({
         summary: `Started quest ${questId} for issue #${num}`,
       });
 
+      const commentsEnabled = !offline && effective.issueComments !== false;
       return await runAnalyzingAndHandleOutcome({
         guildRoot,
         questDir,
@@ -1246,6 +1499,9 @@ export async function startQuest({
         persistState,
         recordEvent,
         gitOpts,
+        gh,
+        ghOpts,
+        commentsEnabled,
         sleepFn,
         verbose,
         onVerboseLine,
@@ -1287,11 +1543,15 @@ export async function reviseSpec({
   questId,
   reAudit = false,
   verbose = false,
+  offline = false,
+  comments,
   configArg,
   repoArg,
   repoPath: repoPathOverride,
   sleepFn,
   onVerboseLine = null,
+  github,
+  ghExec,
   signalContext = null,
 }) {
   const { questDir, repoSlug } = findQuestDir(guildRoot, questId);
@@ -1305,6 +1565,7 @@ export async function reviseSpec({
       model: state.model,
       effort: state.effort,
       withPaladin: state.paladinEnabled,
+      ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
     },
   });
@@ -1338,6 +1599,13 @@ export async function reviseSpec({
       secretValues,
       onVerboseLine: verboseCb,
     };
+    const gh = getGithubApi({ github });
+    const ghOpts = {
+      cwd: repoPath,
+      secretValues,
+      ...(ghExec ? { exec: ghExec } : {}),
+    };
+    const commentsEnabled = !offline && effective.issueComments !== false;
 
     const diffText = await diffFilesNoIndex(baselinePath, specPath, gitOpts);
     if (diffText.trim().length === 0) {
@@ -1388,6 +1656,9 @@ export async function reviseSpec({
       persistState,
       recordEvent,
       gitOpts,
+      gh,
+      ghOpts,
+      commentsEnabled,
       sleepFn,
       verbose,
       onVerboseLine,
@@ -1416,6 +1687,7 @@ export async function approveSpec({
   guildRoot,
   questId,
   withPaladin,
+  comments,
   allowOpenCheckpoints = false,
   force = false,
   verbose = false,
@@ -1444,6 +1716,7 @@ export async function approveSpec({
       model: state.model,
       effort: state.effort,
       withPaladin: state.paladinEnabled,
+      ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
     },
   });
@@ -1585,6 +1858,7 @@ export async function approveSpec({
       onVerboseLine,
     });
 
+    const commentsEnabled = !offline && effective.issueComments !== false;
     return await runExecutionLoop({
       guildRoot,
       questDir,
@@ -1600,6 +1874,7 @@ export async function approveSpec({
       gitOpts,
       ghOpts,
       gh,
+      commentsEnabled,
       verbose,
       onVerboseLine,
     });
@@ -1618,6 +1893,7 @@ export async function resumeQuest({
   model,
   effort,
   grantRetries,
+  comments,
   verbose = false,
   offline = false,
   configArg,
@@ -1641,6 +1917,7 @@ export async function resumeQuest({
       model: model !== undefined ? model : state.model,
       effort: effort !== undefined ? effort : state.effort,
       withPaladin: state.paladinEnabled,
+      ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
     },
   });
@@ -1667,6 +1944,7 @@ export async function resumeQuest({
       secretValues,
       ...(ghExec ? { exec: ghExec } : {}),
     };
+    const commentsEnabled = !offline && effective.issueComments !== false;
     const { persistState, recordEvent } = makePersister(questDir, secretValues, signalContext);
 
     if (adapter !== undefined) state.adapter = effective.adapter;
@@ -1824,6 +2102,9 @@ export async function resumeQuest({
         persistState,
         recordEvent,
         gitOpts,
+        gh,
+        ghOpts,
+        commentsEnabled,
         sleepFn,
         verbose,
         onVerboseLine,
@@ -1947,6 +2228,7 @@ export async function resumeQuest({
       gitOpts,
       ghOpts,
       gh,
+      commentsEnabled,
       initialFeedback,
       verbose,
       onVerboseLine,

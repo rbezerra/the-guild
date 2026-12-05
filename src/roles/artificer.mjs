@@ -143,8 +143,10 @@ export async function runArtificerAttempt({
     adapterErr = err;
   }
 
+  let summaryText = "";
   if (adapterRes?.resultText !== undefined) {
     const prose = redact(String(adapterRes.resultText || ""), secretValues);
+    summaryText = prose;
     if (prose.trim().length > 0) {
       writeArtifact(questDir, `artifacts/artificer-attempt-${attempt}.md`, prose);
     }
@@ -257,5 +259,7 @@ export async function runArtificerAttempt({
     patchPath: patchAbsPath,
     filesChanged: auditResult.filesChanged,
     modifiedPreexistingTests: auditResult.modifiedPreexistingTests,
+    summaryText,
+    durationMs: adapterRes.durationMs ?? 0,
   };
 }

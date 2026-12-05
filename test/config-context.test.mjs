@@ -180,6 +180,17 @@ describe("config/manifest", () => {
       });
       assert.equal(resolvedByConfig.repoSlug, "my-app");
       assert.equal(resolvedByConfig.manifest.baseBranch, "develop");
+      assert.equal(resolvedByConfig.effective.issueComments, true);
+
+      // CLI issueComments: false overrides manifest issueComments: true
+      const resolvedNoComments = resolveConfig({
+        guildRoot,
+        configArg: altConfigPath,
+        cliOverrides: {
+          issueComments: false,
+        },
+      });
+      assert.equal(resolvedNoComments.effective.issueComments, false);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

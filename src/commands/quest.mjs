@@ -161,6 +161,7 @@ export async function runQuestCommand({
       lenses: values.lenses,
       branch: values.branch,
       withPaladin: values["with-paladin"] ? true : undefined,
+      comments: values["no-comments"] ? false : undefined,
       adapter: values.adapter,
       model: values.model,
       effort: values.effort,
@@ -183,14 +184,16 @@ export async function runQuestCommand({
   if (subcommand === "revise") {
     const questId = positionals[2];
     if (!questId) {
-      stderr.write("Usage: guild quest revise <quest-id> [--re-audit] [--verbose]\n");
+      stderr.write("Usage: guild quest revise <quest-id> [--re-audit] [--no-comments] [--verbose]\n");
       return { exitCode: 1 };
     }
     const res = await reviseSpec({
       guildRoot,
       questId,
       reAudit: Boolean(values["re-audit"]),
+      comments: values["no-comments"] ? false : undefined,
       verbose: Boolean(values.verbose),
+      github,
       signalContext,
     });
     if (res.ok) {
@@ -209,7 +212,7 @@ export async function runQuestCommand({
     const questId = positionals[2];
     if (!questId) {
       stderr.write(
-        "Usage: guild quest approve <quest-id> [--with-paladin] [--allow-open-checkpoints] [--force] [--verbose]\n"
+        "Usage: guild quest approve <quest-id> [--with-paladin] [--no-comments] [--allow-open-checkpoints] [--force] [--verbose]\n"
       );
       return { exitCode: 1 };
     }
@@ -217,6 +220,7 @@ export async function runQuestCommand({
       guildRoot,
       questId,
       withPaladin: values["with-paladin"] ? true : undefined,
+      comments: values["no-comments"] ? false : undefined,
       allowOpenCheckpoints: Boolean(values["allow-open-checkpoints"]),
       force: Boolean(values.force),
       verbose: Boolean(values.verbose),
@@ -238,7 +242,7 @@ export async function runQuestCommand({
     const questId = positionals[2];
     if (!questId) {
       stderr.write(
-        "Usage: guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--verbose]\n"
+        "Usage: guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--no-comments] [--verbose]\n"
       );
       return { exitCode: 1 };
     }
@@ -249,6 +253,7 @@ export async function runQuestCommand({
       model: values.model,
       effort: values.effort,
       grantRetries: values["grant-retries"] !== undefined ? Number(values["grant-retries"]) : undefined,
+      comments: values["no-comments"] ? false : undefined,
       verbose: Boolean(values.verbose),
       github,
       signalContext,

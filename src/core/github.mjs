@@ -332,3 +332,33 @@ export async function viewPullRequestState(repoPath, prNumber, opts = {}) {
     state: String(item.state ?? ""),
   };
 }
+
+/**
+ * Posts a Markdown comment on a GitHub Issue via `gh issue comment <N> --body-file <path>`.
+ */
+export async function commentOnIssue({ repoPath, issueNumber, bodyFile } = {}, opts = {}) {
+  assertRepoPath(repoPath);
+  const num = Number(issueNumber);
+  if (!Number.isInteger(num) || num <= 0) {
+    throw new TypeError(`issueNumber must be a positive integer, got: ${String(issueNumber)}`);
+  }
+  if (typeof bodyFile !== "string" || bodyFile.trim().length === 0) {
+    throw new TypeError("bodyFile must be a non-empty string.");
+  }
+
+  const { result, secretValues } = await runGh(
+    ["issue", "comment", String(num), "--body-file", bodyFile],
+    { cwd: repoPath, opts }
+  );
+
+  if (result.timedOut || result.exitCode !== 0) {
+    throw formatGhError(`issue comment ${num}`, result, secretValues);
+  }
+
+  const rawOut = (result.stdoutText ?? "").trim();
+  const urlMatch = rawOut.match(/https?:\/\/\S+/);
+  return {
+    number: num,
+    url: urlMatch ? urlMatch[0] : "",
+  };
+}
