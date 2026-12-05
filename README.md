@@ -28,7 +28,7 @@
 
 ## Configuration
 
-* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `protectedPaths`, `testFilePatterns`, `retryLimits`, `timeoutsSec`, and `gauntlet` commands without machine-local paths.
+* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits`, `timeoutsSec`, and `gauntlet` commands without machine-local paths.
 * **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, adapter binary overrides, and `secretEnvVars`.
 
 ## CLI Subcommands

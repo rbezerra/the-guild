@@ -89,6 +89,52 @@ function validateStringArray(value, path, errors, { allowEmpty = true, itemCheck
   return [...value];
 }
 
+function validateContextExcludeDirs(value, path, errors) {
+  if (!Array.isArray(value)) {
+    errors.push({ path, message: "must be an array of strings" });
+    return [];
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const entry = value[i];
+    const entryPath = `${path}[${i}]`;
+    if (!isNonEmptyString(entry)) {
+      errors.push({ path: entryPath, message: "must be a non-empty string" });
+      continue;
+    }
+    const trimmed = entry.trim();
+    if (trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+      errors.push({
+        path: entryPath,
+        message: "must be a relative directory name or path without a leading slash",
+      });
+      continue;
+    }
+    if (/^[a-zA-Z]:/.test(trimmed)) {
+      errors.push({
+        path: entryPath,
+        message: "must not include a Windows drive prefix",
+      });
+      continue;
+    }
+    const rawSegments = trimmed.replace(/\\/g, "/").split("/");
+    if (rawSegments.some((seg) => seg === "..")) {
+      errors.push({
+        path: entryPath,
+        message: "must not contain '..' path traversal segments",
+      });
+      continue;
+    }
+    const segments = rawSegments.filter((seg) => seg.length > 0 && seg !== ".");
+    if (segments.length === 0) {
+      errors.push({
+        path: entryPath,
+        message: "must resolve to a non-empty relative directory name or path",
+      });
+    }
+  }
+  return [...value];
+}
+
 function validateIntMap(value, defaults, path, errors, { min = 0 } = {}) {
   if (value === undefined) {
     return { ...defaults };
@@ -177,6 +223,11 @@ export function validateManifest(obj) {
       ? []
       : validateStringArray(obj.contextFiles, "$.contextFiles", errors) ?? [];
 
+  const contextExcludeDirs =
+    obj.contextExcludeDirs === undefined
+      ? []
+      : validateContextExcludeDirs(obj.contextExcludeDirs, "$.contextExcludeDirs", errors);
+
   const protectedPaths =
     obj.protectedPaths === undefined
       ? [...DEFAULT_PROTECTED_PATHS]
@@ -263,6 +314,7 @@ export function validateManifest(obj) {
       paladinEnabled,
       issueComments,
       contextFiles,
+      contextExcludeDirs,
       protectedPaths,
       testFilePatterns,
       retryLimits,

@@ -184,6 +184,81 @@ test("validateManifest rejects invalid fields with SCHEMA_VIOLATION", () => {
   assert.ok(paths.has("$.gauntlet.commands[0].cmd"));
 });
 
+test("validateManifest validates optional contextExcludeDirs with distinct error messages", () => {
+  const defaultRes = validateManifest(minimalManifest());
+  assert.equal(defaultRes.ok, true);
+  assert.deepEqual(defaultRes.value.contextExcludeDirs, []);
+
+  const validDirs = ["generated", "web/dist", "cache..v2", "./web/static-out/"];
+  const validRes = validateManifest(minimalManifest({ contextExcludeDirs: validDirs }));
+  assert.equal(validRes.ok, true);
+  assert.deepEqual(validRes.value.contextExcludeDirs, validDirs);
+
+  const nonArray = validateManifest(minimalManifest({ contextExcludeDirs: "dist" }));
+  assert.equal(nonArray.ok, false);
+  assert.equal(nonArray.code, "SCHEMA_VIOLATION");
+  assert.deepEqual(nonArray.errors, [
+    { path: "$.contextExcludeDirs", message: "must be an array of strings" },
+  ]);
+
+  const badEntries = validateManifest(
+    minimalManifest({
+      contextExcludeDirs: [
+        "",
+        "   ",
+        123,
+        "/etc",
+        "\\etc",
+        "///",
+        "C:/foo",
+        "D:bar",
+        "..",
+        "../outside",
+        "a/../b",
+        ".",
+        "./",
+        "./.",
+      ],
+    })
+  );
+  assert.equal(badEntries.ok, false);
+  assert.equal(badEntries.code, "SCHEMA_VIOLATION");
+  assert.equal(badEntries.errors.length, 14);
+
+  const byPath = new Map(badEntries.errors.map((e) => [e.path, e.message]));
+
+  for (const idx of [0, 1, 2]) {
+    assert.equal(byPath.get(`$.contextExcludeDirs[${idx}]`), "must be a non-empty string");
+  }
+
+  for (const idx of [3, 4, 5]) {
+    const msg = byPath.get(`$.contextExcludeDirs[${idx}]`);
+    assert.ok(msg && msg.includes("leading slash"), `Unexpected message at [${idx}]: ${msg}`);
+    assert.notEqual(msg, "must be a non-empty string");
+  }
+
+  for (const idx of [6, 7]) {
+    const msg = byPath.get(`$.contextExcludeDirs[${idx}]`);
+    assert.ok(msg && msg.includes("Windows drive prefix"), `Unexpected message at [${idx}]: ${msg}`);
+    assert.notEqual(msg, "must be a non-empty string");
+  }
+
+  for (const idx of [8, 9, 10]) {
+    const msg = byPath.get(`$.contextExcludeDirs[${idx}]`);
+    assert.ok(msg && msg.includes("path traversal"), `Unexpected message at [${idx}]: ${msg}`);
+    assert.notEqual(msg, "must be a non-empty string");
+  }
+
+  for (const idx of [11, 12, 13]) {
+    const msg = byPath.get(`$.contextExcludeDirs[${idx}]`);
+    assert.ok(
+      msg && msg.includes("non-empty relative directory"),
+      `Unexpected message at [${idx}]: ${msg}`
+    );
+    assert.notEqual(msg, "must be a non-empty string");
+  }
+});
+
 test("validateLocalConfig handles absent-file defaults vs fromFile schemaVersion check", () => {
   const absent = validateLocalConfig({}, { fromFile: false });
   assert.equal(absent.ok, true);
