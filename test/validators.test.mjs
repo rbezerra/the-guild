@@ -12,6 +12,7 @@ import {
   DEFAULT_TEST_FILE_PATTERNS,
   DEFAULT_TIMEOUTS_SEC,
   findUnresolvedCheckpoints,
+  sanitizeMarkdownArtifact,
   validateLocalConfig,
   validateManifest,
   validateMarkdownArtifact,
@@ -315,6 +316,480 @@ test("validateMarkdownArtifact normalizes LF, strips single outer markdown/md fe
   const noHeading = validateMarkdownArtifact("This text has more than forty non-whitespace characters without a heading.");
   assert.equal(noHeading.ok, false);
   assert.equal(noHeading.errors.length, 1);
+});
+
+test("validateMarkdownArtifact strips unfenced agy-style conversational preambles (English and pt-BR)", () => {
+  const enPreamble = [
+    "I will start by reading the quest artifacts and event log.",
+    "Now that I have all context, here is the requested technical article:",
+    "",
+    "# Technical Chronicle for Issue #10",
+    "",
+    "This article explains how deterministic validation keeps Markdown artifacts clean.",
+  ].join("\n");
+  const resEn = validateMarkdownArtifact(enPreamble);
+  assert.equal(resEn.ok, true);
+  assert.equal(
+    resEn.markdown,
+    "# Technical Chronicle for Issue #10\n\nThis article explains how deterministic validation keeps Markdown artifacts clean."
+  );
+
+  const ptPreamble = [
+    "Vou começar lendo os arquivos do repositório e o histórico da quest.",
+    "Segue o rascunho em Markdown:",
+    "",
+    "# Crônica Técnica da Issue #10",
+    "",
+    "Este artigo detalha a sanitização determinística de artefatos Markdown gerados por agentes.",
+  ].join("\n");
+  const resPt = validateMarkdownArtifact(ptPreamble);
+  assert.equal(resPt.ok, true);
+  assert.equal(
+    resPt.markdown,
+    "# Crônica Técnica da Issue #10\n\nEste artigo detalha a sanitização determinística de artefatos Markdown gerados por agentes."
+  );
+});
+
+test("validateMarkdownArtifact strips preambles with outer markdown/md fences (3-backtick, 4-backtick, indented, CRLF)", () => {
+  const fenced3 = [
+    "I will start by reading the repository files.",
+    "Here is the Markdown artifact:",
+    "",
+    "```markdown",
+    "# Specification Title",
+    "",
+    "Inline ```code``` span on its own line:",
+    "```code```",
+    "",
+    "```js",
+    "export const ok = true;",
+    "```",
+    "",
+    "Body text with more than enough characters to satisfy minimum validation length.",
+    "```",
+  ].join("\r\n");
+  const res3 = validateMarkdownArtifact(fenced3);
+  assert.equal(res3.ok, true);
+  assert.equal(res3.markdown.includes("\r"), false);
+  assert.ok(res3.markdown.startsWith("# Specification Title\n"));
+  assert.ok(res3.markdown.includes("```code```"));
+  assert.ok(res3.markdown.includes("```js\nexport const ok = true;\n```"));
+  assert.equal(res3.markdown.includes("I will start by reading"), false);
+
+  const fencedMd = [
+    "Let me inspect the context pack first.",
+    "```md",
+    "# MD Fenced Title",
+    "",
+    "Detailed body content with plenty of non-whitespace characters for validation.",
+    "```",
+  ].join("\n");
+  const resMd = validateMarkdownArtifact(fencedMd);
+  assert.equal(resMd.ok, true);
+  assert.equal(
+    resMd.markdown,
+    "# MD Fenced Title\n\nDetailed body content with plenty of non-whitespace characters for validation."
+  );
+
+  const fenced4 = [
+    "Reading files before generating output...",
+    "````markdown",
+    "# Four Backtick Outer Fence",
+    "",
+    "```",
+    "bare inner 3-backtick fence",
+    "```",
+    "",
+    "Inline ```code``` sample and plenty of text to pass the minimum length check.",
+    "````",
+  ].join("\n");
+  const res4 = validateMarkdownArtifact(fenced4);
+  assert.equal(res4.ok, true);
+  assert.ok(res4.markdown.startsWith("# Four Backtick Outer Fence\n"));
+  assert.ok(res4.markdown.includes("```\nbare inner 3-backtick fence\n```"));
+  assert.ok(res4.markdown.includes("Inline ```code``` sample"));
+  assert.equal(res4.markdown.includes("Reading files before"), false);
+
+  const indentedFence = [
+    "I reviewed the files and prepared the draft below.",
+    "   ```markdown",
+    "# Indented Fence Title",
+    "",
+    "Substantive Markdown document content exceeding forty non-whitespace characters.",
+    "   ```",
+  ].join("\n");
+  const resIndented = validateMarkdownArtifact(indentedFence);
+  assert.equal(resIndented.ok, true);
+  assert.equal(
+    resIndented.markdown,
+    "# Indented Fence Title\n\nSubstantive Markdown document content exceeding forty non-whitespace characters."
+  );
+});
+
+test("validateMarkdownArtifact strips preambles inside outer fences, both outside and inside, and blank lines after fence opener", () => {
+  const insideOnly = [
+    "```markdown",
+    "Sure! Here is the document you asked for:",
+    "",
+    "# Inside Preamble Title",
+    "",
+    "Complete body text containing well over forty non-whitespace characters.",
+    "```",
+  ].join("\n");
+  const resInside = validateMarkdownArtifact(insideOnly);
+  assert.equal(resInside.ok, true);
+  assert.equal(
+    resInside.markdown,
+    "# Inside Preamble Title\n\nComplete body text containing well over forty non-whitespace characters."
+  );
+
+  const bothSides = [
+    "I will start by reading the spec.",
+    "```md",
+    "Here is the synthesized specification:",
+    "",
+    "# Both Sides Stripped",
+    "",
+    "Full specification details with ample non-whitespace characters for validation.",
+    "```",
+  ].join("\n");
+  const resBoth = validateMarkdownArtifact(bothSides);
+  assert.equal(resBoth.ok, true);
+  assert.equal(
+    resBoth.markdown,
+    "# Both Sides Stripped\n\nFull specification details with ample non-whitespace characters for validation."
+  );
+
+  const blankAfterFence = [
+    "```markdown",
+    "",
+    "   ",
+    "# Blank Line After Fence",
+    "",
+    "All body paragraphs remain completely intact without any truncation whatsoever.",
+    "```",
+  ].join("\n");
+  const resBlank = validateMarkdownArtifact(blankAfterFence);
+  assert.equal(resBlank.ok, true);
+  assert.equal(
+    resBlank.markdown,
+    "# Blank Line After Fence\n\nAll body paragraphs remain completely intact without any truncation whatsoever."
+  );
+});
+
+test("validateMarkdownArtifact preserves legitimate YAML and TOML frontmatter (standalone, fenced, and after preamble)", () => {
+  const richYaml = [
+    "---",
+    "# YAML comment line should be preserved",
+    '"title": "Issue 10 Chronicle"',
+    "'subtitle': 'Deterministic Markdown Sanitization'",
+    "tags:",
+    "- markdown",
+    "- validators",
+    "flow_list: [",
+    '  "alpha",',
+    '  "beta"',
+    "]",
+    "flow_map: {",
+    "  enabled: true",
+    "}",
+    "---",
+    "",
+    "# YAML Frontmatter Document",
+    "",
+    "Detailed document body with plenty of non-whitespace characters to pass validation.",
+  ].join("\n");
+
+  const resYaml = validateMarkdownArtifact(richYaml);
+  assert.equal(resYaml.ok, true);
+  assert.equal(resYaml.markdown, richYaml);
+
+  const yamlDots = [
+    "---",
+    "title: Dot Terminated Frontmatter",
+    "...",
+    "",
+    "# Document With Ellipsis Terminator",
+    "",
+    "Sufficient body content to pass the forty non-whitespace character threshold.",
+  ].join("\n");
+  const resYamlDots = validateMarkdownArtifact(yamlDots);
+  assert.equal(resYamlDots.ok, true);
+  assert.equal(resYamlDots.markdown, yamlDots);
+
+  const fencedYaml = `\`\`\`markdown\n${richYaml}\n\`\`\``;
+  const resFencedYaml = validateMarkdownArtifact(fencedYaml);
+  assert.equal(resFencedYaml.ok, true);
+  assert.equal(resFencedYaml.markdown, richYaml);
+
+  const preambleYaml = `I will read the files first.\nHere is the article:\n\n${richYaml}`;
+  const resPreambleYaml = validateMarkdownArtifact(preambleYaml);
+  assert.equal(resPreambleYaml.ok, true);
+  assert.equal(resPreambleYaml.markdown, richYaml);
+
+  const richToml = [
+    "+++",
+    "# TOML comment line",
+    '"title" = "TOML Chronicle"',
+    'meta.author = "Guild"',
+    "tags = [",
+    '  "toml",',
+    '  "markdown"',
+    "]",
+    "inline = {",
+    '  mode = "strict"',
+    "}",
+    "[[items]]",
+    'name = "first"',
+    'notes = """',
+    "  multi-line note",
+    '"""',
+    "+++",
+    "",
+    "# TOML Frontmatter Document",
+    "",
+    "Substantive Markdown content exceeding forty non-whitespace characters cleanly.",
+  ].join("\n");
+
+  const resToml = validateMarkdownArtifact(richToml);
+  assert.equal(resToml.ok, true);
+  assert.equal(resToml.markdown, richToml);
+
+  const preambleToml = `I will start by reading the quest logs.\n\n${richToml}`;
+  const resPreambleToml = validateMarkdownArtifact(preambleToml);
+  assert.equal(resPreambleToml.ok, true);
+  assert.equal(resPreambleToml.markdown, richToml);
+});
+
+test("validateMarkdownArtifact preserves leading HTML comments and strips preambles before commented H1s", () => {
+  const singleComment = [
+    "<!-- generated-by: guild -->",
+    "# Single Comment Document",
+    "",
+    "Substantive document content with plenty of non-whitespace characters.",
+  ].join("\n");
+  const resSingle = validateMarkdownArtifact(singleComment);
+  assert.equal(resSingle.ok, true);
+  assert.equal(resSingle.markdown, singleComment);
+
+  const multiComment = [
+    "<!--",
+    "# Note inside comment",
+    "-->",
+    "# Real Title After Multi-Line Comment",
+    "",
+    "Substantive document content with plenty of non-whitespace characters.",
+  ].join("\n");
+  const resMulti = validateMarkdownArtifact(multiComment);
+  assert.equal(resMulti.ok, true);
+  assert.equal(resMulti.markdown, multiComment);
+
+  const blankBeforeComment = `\n\n${multiComment}`;
+  const resBlankComment = validateMarkdownArtifact(blankBeforeComment);
+  assert.equal(resBlankComment.ok, true);
+  assert.equal(resBlankComment.markdown, multiComment);
+
+  const preambleMultiComment = [
+    "I will inspect the files before writing.",
+    "<!--",
+    "# Note inside comment should not be treated as H1",
+    "-->",
+    "# Real Title After Preamble And Comment",
+    "",
+    "Substantive document content with plenty of non-whitespace characters.",
+  ].join("\n");
+  const resPreambleComment = validateMarkdownArtifact(preambleMultiComment);
+  assert.equal(resPreambleComment.ok, true);
+  assert.equal(
+    resPreambleComment.markdown,
+    "# Real Title After Preamble And Comment\n\nSubstantive document content with plenty of non-whitespace characters."
+  );
+});
+
+test("validateMarkdownArtifact handles fenced # comments, trailing markdown examples, thematic breaks, BOM, and leading blanks", () => {
+  const bashPreamble = [
+    "I checked the following command first:",
+    "```bash",
+    "# comment inside bash fence",
+    "echo hello",
+    "```",
+    "",
+    "# Real Title After Bash Block",
+    "",
+    "Substantive document content with plenty of non-whitespace characters.",
+  ].join("\n");
+  const resBash = validateMarkdownArtifact(bashPreamble);
+  assert.equal(resBash.ok, true);
+  assert.equal(
+    resBash.markdown,
+    "# Real Title After Bash Block\n\nSubstantive document content with plenty of non-whitespace characters."
+  );
+
+  const pyPreamble = [
+    "Inspecting helper snippet:",
+    "~~~python",
+    "# comment inside python tilde fence",
+    "print('hi')",
+    "~~~",
+    "# Real Title After Python Block",
+    "",
+    "Substantive document content with plenty of non-whitespace characters.",
+  ].join("\n");
+  const resPy = validateMarkdownArtifact(pyPreamble);
+  assert.equal(resPy.ok, true);
+  assert.equal(
+    resPy.markdown,
+    "# Real Title After Python Block\n\nSubstantive document content with plenty of non-whitespace characters."
+  );
+
+  const trailingExample = [
+    "I will read the docs first.",
+    "",
+    "# Main Document Title",
+    "",
+    "Here is an example Markdown snippet at the end of the document:",
+    "",
+    "```markdown",
+    "# Example Snippet",
+    "```",
+  ].join("\n");
+  const resTrailing = validateMarkdownArtifact(trailingExample);
+  assert.equal(resTrailing.ok, true);
+  assert.equal(
+    resTrailing.markdown,
+    [
+      "# Main Document Title",
+      "",
+      "Here is an example Markdown snippet at the end of the document:",
+      "",
+      "```markdown",
+      "# Example Snippet",
+      "```",
+    ].join("\n")
+  );
+
+  const thematicBreak = [
+    "Let me inspect the repository first.",
+    "---",
+    "# Title After Thematic Break",
+    "",
+    "Substantive document content with plenty of non-whitespace characters.",
+  ].join("\n");
+  const resBreak = validateMarkdownArtifact(thematicBreak);
+  assert.equal(resBreak.ok, true);
+  assert.equal(
+    resBreak.markdown,
+    "# Title After Thematic Break\n\nSubstantive document content with plenty of non-whitespace characters."
+  );
+
+  const bomTitle =
+    "\uFEFF# BOM Title\n\nBody text with plenty of non-whitespace characters to pass validation.";
+  const resBomTitle = validateMarkdownArtifact(bomTitle);
+  assert.equal(resBomTitle.ok, true);
+  assert.equal(
+    resBomTitle.markdown,
+    "# BOM Title\n\nBody text with plenty of non-whitespace characters to pass validation."
+  );
+
+  const bomYaml =
+    "\uFEFF---\ntitle: BOM YAML\n---\n# BOM YAML Title\n\nBody text with plenty of non-whitespace characters.";
+  const resBomYaml = validateMarkdownArtifact(bomYaml);
+  assert.equal(resBomYaml.ok, true);
+  assert.equal(
+    resBomYaml.markdown,
+    "---\ntitle: BOM YAML\n---\n# BOM YAML Title\n\nBody text with plenty of non-whitespace characters."
+  );
+
+  const leadingBlanks =
+    "\n\n   \n# Leading Blanks Title\n\nBody text with plenty of non-whitespace characters to pass validation.";
+  const resBlanks = validateMarkdownArtifact(leadingBlanks);
+  assert.equal(resBlanks.ok, true);
+  assert.equal(
+    resBlanks.markdown,
+    "# Leading Blanks Title\n\nBody text with plenty of non-whitespace characters to pass validation."
+  );
+
+  const blanksBeforeFm =
+    "\n\n---\ntitle: Blanks Before FM\n---\n# Blanks FM Title\n\nBody text with plenty of non-whitespace characters.";
+  const resBlanksFm = validateMarkdownArtifact(blanksBeforeFm);
+  assert.equal(resBlanksFm.ok, true);
+  assert.equal(
+    resBlanksFm.markdown,
+    "---\ntitle: Blanks Before FM\n---\n# Blanks FM Title\n\nBody text with plenty of non-whitespace characters."
+  );
+});
+
+test("validateMarkdownArtifact and sanitizeMarkdownArtifact reject headingless, bare-#, comment-only-H1, short post-strip stubs, and non-string inputs", () => {
+  const preambleNoHeading = [
+    "I will start by reading all files in the repository.",
+    "",
+    "This document body contains more than forty non-whitespace characters without any H1 heading.",
+  ].join("\n");
+  const resNoHeading = validateMarkdownArtifact(preambleNoHeading);
+  assert.equal(resNoHeading.ok, false);
+  assert.ok(resNoHeading.errors.some((e) => e.includes("top-level '# ' heading")));
+
+  const bareHashNewline = [
+    "I will inspect the files first.",
+    "#",
+    "This body text follows a bare hash on the previous line and has plenty of characters.",
+  ].join("\n");
+  const resBareHash = validateMarkdownArtifact(bareHashNewline);
+  assert.equal(resBareHash.ok, false);
+  assert.ok(resBareHash.errors.some((e) => e.includes("top-level '# ' heading")));
+
+  const yamlCommentHeadingless = [
+    "---",
+    "# comment inside YAML frontmatter",
+    "title: No H1 Here",
+    "---",
+    "",
+    "This body has more than forty non-whitespace characters without an H1 heading.",
+  ].join("\n");
+  assert.equal(validateMarkdownArtifact(yamlCommentHeadingless).ok, false);
+  assert.equal(
+    validateMarkdownArtifact(`I read the files first.\n\n${yamlCommentHeadingless}`).ok,
+    false
+  );
+
+  const tomlCommentHeadingless = [
+    "+++",
+    "# comment inside TOML frontmatter",
+    'title = "No H1 Here"',
+    "+++",
+    "",
+    "This body has more than forty non-whitespace characters without an H1 heading.",
+  ].join("\n");
+  assert.equal(validateMarkdownArtifact(tomlCommentHeadingless).ok, false);
+  assert.equal(
+    validateMarkdownArtifact(`I read the files first.\n\n${tomlCommentHeadingless}`).ok,
+    false
+  );
+
+  const htmlCommentHeadingless = [
+    "<!--",
+    "# Note inside HTML comment",
+    "-->",
+    "This body has more than forty non-whitespace characters without an H1 heading.",
+  ].join("\n");
+  assert.equal(validateMarkdownArtifact(htmlCommentHeadingless).ok, false);
+
+  const longPreambleShortStub = [
+    "I will start by reading all repository files, logs, and architecture documentation carefully before writing anything.",
+    "",
+    "# Hi",
+    "short",
+  ].join("\n");
+  const resStub = validateMarkdownArtifact(longPreambleShortStub);
+  assert.equal(resStub.ok, false);
+  assert.ok(resStub.errors.some((e) => e.includes("at least 40 non-whitespace characters")));
+
+  for (const invalid of [null, undefined, 123, {}]) {
+    assert.equal(sanitizeMarkdownArtifact(invalid), "");
+    const resInvalid = validateMarkdownArtifact(invalid);
+    assert.equal(resInvalid.ok, false);
+    assert.deepEqual(resInvalid.errors, ["Markdown artifact must be a string."]);
+  }
 });
 
 test("findUnresolvedCheckpoints ignores fenced code blocks and Post-PR / DM Checklist sections", () => {
