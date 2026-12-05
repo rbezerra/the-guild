@@ -1,0 +1,505 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import {
+  MAX_COMMENT_CHARS,
+  MAX_GAUNTLET_EXCERPT_CHARS,
+  MAX_LISTED_FILES,
+  MAX_LISTED_FINDINGS,
+  MAX_SUMMARY_EXCERPT_CHARS,
+  boundCommentBody,
+  buildCommentMarker,
+  chooseFence,
+  formatArtificerComment,
+  formatGauntletComment,
+  formatGoldfishComment,
+  formatOptionalDuration,
+  formatPaladinComment,
+  formatSageComment,
+  postPersonaComment,
+  sanitizeCommentKey,
+  sliceCharsSafe,
+} from "../src/core/comments.mjs";
+
+const tempDirs = [];
+
+function makeTempDir(prefix = "guild-comments-test-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function hasLoneSurrogate(str) {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) {
+        return true;
+      }
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+describe("core/comments formatters and helpers", () => {
+  it("formats Goldfish Council comment with severity table, totals, optional duration, and marker", () => {
+    const withDur = formatGoldfishComment({
+      questId: "q-12",
+      commentKey: "goldfish-rev1",
+      specRevision: 1,
+      lensResults: [
+        { lens: "zoom-out", counts: { BLOCKER: 1, MAJOR: 2, NIT: 0 } },
+        { lens: "design", counts: { BLOCKER: 0, MAJOR: 1, NIT: 3 } },
+      ],
+      durationMs: 12400,
+    });
+
+    assert.ok(withDur.includes("### ⚖️🐠 Goldfish Council — Fresh-Eyes Audit Complete (Rev 1)"));
+    assert.ok(withDur.includes("| zoom-out | 1 | 2 | 0 |"));
+    assert.ok(withDur.includes("| design | 0 | 1 | 3 |"));
+    assert.ok(withDur.includes("| **Total** | **1** | **3** | **3** |"));
+    assert.ok(withDur.includes("Duration: 12.4s"));
+    assert.ok(withDur.endsWith("<!-- guild-comment: q-12:goldfish-rev1 -->"));
+
+    const withoutDur = formatGoldfishComment({
+      questId: "q-12",
+      commentKey: "goldfish-rev1",
+      specRevision: 1,
+      lensResults: [{ lens: "combined", counts: { BLOCKER: 0, MAJOR: 0, NIT: 1 } }],
+      durationMs: 0,
+    });
+    assert.equal(withoutDur.includes("Duration:"), false);
+  });
+
+  it("formats Sage comment across initial, revise, and re_audit modes", () => {
+    const initial = formatSageComment({
+      questId: "q-12",
+      commentKey: "sage-rev1",
+      specRevision: 1,
+      mode: "initial",
+      specTitle: "Issue #12: Persona Comments",
+      unresolvedCheckpoints: ["- 🛑 Decide tone"],
+      lenses: ["zoom-out", "design"],
+      durationMs: 450,
+    });
+    assert.ok(initial.includes("### 🧙 Sage — Battle Plan Forged (Rev 1)"));
+    assert.ok(initial.includes("Issue #12: Persona Comments"));
+    assert.ok(initial.includes("lenses audited: zoom-out, design"));
+    assert.ok(initial.includes("1 unresolved"));
+    assert.ok(initial.includes("Duration: 450ms"));
+    assert.ok(initial.endsWith("<!-- guild-comment: q-12:sage-rev1 -->"));
+
+    const revise = formatSageComment({
+      questId: "q-12",
+      commentKey: "sage-rev2",
+      specRevision: 2,
+      mode: "revise",
+      specTitle: "",
+      unresolvedCheckpoints: [],
+      lenses: ["zoom-out", "design"],
+    });
+    assert.ok(revise.includes("### 🧙 Sage — Battle Plan Revised (Rev 2)"));
+    assert.ok(revise.includes("spec.md"));
+    assert.ok(revise.includes("Goldfish re-audit skipped"));
+    assert.equal(revise.includes("zoom-out"), false);
+    assert.ok(revise.includes("guild quest approve q-12"));
+    assert.equal(revise.includes("Duration:"), false);
+
+    const reAudit = formatSageComment({
+      questId: "q-12",
+      commentKey: "sage-rev3",
+      specRevision: 3,
+      mode: "re_audit",
+      specTitle: "Revised Plan",
+      unresolvedCheckpoints: [],
+      lenses: ["combined"],
+    });
+    assert.ok(reAudit.includes("### 🧙 Sage — Battle Plan Revised (Rev 3)"));
+    assert.ok(reAudit.includes("lenses audited: combined"));
+  });
+
+  it("formats Artificer comment with empty summary fallback, safe dynamic fencing, and file list capping", () => {
+    const emptySummary = formatArtificerComment({
+      questId: "q-12",
+      commentKey: "artificer-attempt-1",
+      attempt: 1,
+      branchName: "feature/issue-12",
+      checkpointSha: "abcdef1234567890",
+      filesChanged: ["src/a.mjs", "test/a.test.mjs"],
+      modifiedPreexistingTests: ["test/a.test.mjs"],
+      summaryText: "   ",
+    });
+    assert.ok(emptySummary.includes("### ⚒️ Artificer — Forge Attempt #1 Checkpointed"));
+    assert.ok(emptySummary.includes("`abcdef1`"));
+    assert.ok(emptySummary.includes("Files Changed (2)"));
+    assert.ok(emptySummary.includes("Pre-existing Test Files Modified:** 1"));
+    assert.ok(emptySummary.includes("_No prose summary emitted by Artificer; see changed files above._"));
+    assert.ok(emptySummary.endsWith("<!-- guild-comment: q-12:artificer-attempt-1 -->"));
+
+    const manyFiles = Array.from({ length: MAX_LISTED_FILES + 5 }, (_, i) => `src/f${i}.mjs`);
+    const trickyProse = "# Injected Heading\n```js\nconsole.log('hi');\n```\n" + "x".repeat(MAX_SUMMARY_EXCERPT_CHARS + 500);
+    const fenced = formatArtificerComment({
+      questId: "q-12",
+      commentKey: "artificer-attempt-2",
+      attempt: 2,
+      branchName: "feature/issue-12",
+      checkpointSha: "1234567890abcdef",
+      filesChanged: manyFiles,
+      summaryText: trickyProse,
+      durationMs: 2500,
+    });
+    assert.ok(fenced.includes("(+5 more)"));
+    assert.ok(fenced.includes("````text\n"));
+    assert.ok(fenced.includes("…[truncated]"));
+    assert.ok(fenced.includes("Duration: 2.5s"));
+    assert.ok(fenced.length <= MAX_COMMENT_CHARS);
+  });
+
+  it("formats Gauntlet comments distinctly for pass, retry, blocked_preflight, and blocked_limit", () => {
+    const pass = formatGauntletComment({
+      questId: "q-12",
+      commentKey: "gauntlet-attempt-1",
+      attempt: 1,
+      outcome: "pass",
+      report: {
+        commands: [{ name: "test", passed: true, exitCode: 0, durationMs: 320 }],
+        excerpt: "",
+      },
+      durationMs: 400,
+    });
+    assert.ok(pass.includes("### ⚔️ Gauntlet — Trial Passed (Attempt #1)"));
+    assert.ok(pass.includes("survived the Gauntlet's trials"));
+    assert.ok(pass.includes("`test`: **PASS** (exit 0, 320ms)"));
+
+    const retry = formatGauntletComment({
+      questId: "q-12",
+      commentKey: "gauntlet-attempt-1",
+      attempt: 1,
+      outcome: "retry",
+      report: {
+        commands: [{ name: "test", passed: false, exitCode: 1, durationMs: 120 }],
+        excerpt: "```err\n" + "E".repeat(MAX_GAUNTLET_EXCERPT_CHARS + 300),
+      },
+    });
+    assert.ok(retry.includes("### ⚔️ Gauntlet — Trial Failed (Attempt #1)"));
+    assert.ok(retry.includes("sending diagnostics back to the Artificer"));
+    assert.ok(retry.includes("````text\n"));
+    assert.ok(retry.includes("…[truncated]"));
+
+    const preflight = formatGauntletComment({
+      questId: "q-12",
+      commentKey: "gauntlet-attempt-1-preflight",
+      attempt: 1,
+      outcome: "blocked_preflight",
+      report: { commands: [], excerpt: "[command: preflight exit=1]\ndb down" },
+    });
+    assert.ok(preflight.includes("### ⚔️ Gauntlet — Preflight Failed (Attempt #1)"));
+    assert.ok(preflight.includes("preflight readiness checks"));
+    assert.ok(preflight.endsWith("<!-- guild-comment: q-12:gauntlet-attempt-1-preflight -->"));
+
+    const limit = formatGauntletComment({
+      questId: "q-12",
+      commentKey: "gauntlet-attempt-3",
+      attempt: 3,
+      outcome: "blocked_limit",
+      report: { commands: [{ name: "test", passed: false, exitCode: 1 }], excerpt: "still failing" },
+    });
+    assert.ok(limit.includes("### ⚔️ Gauntlet — Trial Failed (Attempt #3)"));
+    assert.ok(limit.includes("retry limits are exhausted"));
+  });
+
+  it("formats Paladin comments distinctly for approve, request_changes_retry, and request_changes_blocked", () => {
+    const approve = formatPaladinComment({
+      questId: "q-12",
+      commentKey: "paladin-attempt-1",
+      attempt: 1,
+      outcome: "approve",
+      report: { verdict: "APPROVE", summary: "Clean PR.", findings: [] },
+      durationMs: 1500,
+    });
+    assert.ok(approve.includes("### 🛡️ Paladin — Pre-PR Inspection: APPROVE (Attempt #1)"));
+    assert.ok(approve.includes("cleared for the gates of Pull Request"));
+    assert.ok(approve.includes("0 blocker, 0 major, 0 nit"));
+
+    const manyFindings = Array.from({ length: MAX_LISTED_FINDINGS + 2 }, (_, i) => ({
+      severity: i === 0 ? "blocker" : i === 1 ? "major" : "nit",
+      file: `src/f${i}.mjs`,
+      line: i + 10,
+      issue: `Issue number ${i}`,
+      fix: "Fix it",
+    }));
+
+    const retry = formatPaladinComment({
+      questId: "q-12",
+      commentKey: "paladin-attempt-1",
+      attempt: 1,
+      outcome: "request_changes_retry",
+      report: { verdict: "REQUEST_CHANGES", summary: "Fix blockers.", findings: manyFindings },
+    });
+    assert.ok(retry.includes("sent the work back to the forge"));
+    assert.ok(retry.includes("1 blocker, 1 major, 5 nit"));
+    assert.ok(retry.includes("(+2 more finding(s))"));
+
+    const blocked = formatPaladinComment({
+      questId: "q-12",
+      commentKey: "paladin-attempt-2",
+      attempt: 2,
+      outcome: "request_changes_blocked",
+      report: { verdict: "REQUEST_CHANGES", summary: "Still broken.", findings: manyFindings.slice(0, 1) },
+    });
+    assert.ok(blocked.includes("retry limits are exhausted — escalating to the Dungeon Master"));
+  });
+
+  it("sanitizes comment keys against traversal and preserves surrogate pairs and marker under MAX_COMMENT_CHARS", () => {
+    for (const bad of [".", "..", "", "   ", "///", "../secret\\path"]) {
+      const sanitized = sanitizeCommentKey(bad);
+      assert.ok(sanitized.length > 0);
+      assert.match(sanitized, /^[A-Za-z0-9_-]+$/);
+      assert.equal(sanitized.includes("."), false);
+      assert.equal(sanitized.includes("/"), false);
+      assert.equal(sanitized.includes("\\"), false);
+    }
+    assert.equal(sanitizeCommentKey("goldfish-rev1"), "goldfish-rev1");
+    assert.equal(sanitizeCommentKey("gauntlet/attempt 1.pre"), "gauntlet-attempt-1-pre");
+
+    assert.equal(chooseFence("no fences"), "```");
+    assert.equal(chooseFence("has ``` here"), "````");
+    assert.equal(formatOptionalDuration(undefined), null);
+    assert.equal(formatOptionalDuration(0), null);
+    assert.equal(formatOptionalDuration(-5), null);
+    assert.equal(formatOptionalDuration(450), "450ms");
+    assert.equal(formatOptionalDuration(12400), "12.4s");
+
+    const marker = buildCommentMarker("q-emoji", "artificer-attempt-1");
+    const emojiBody = "🧙".repeat(3000) + `\n${marker}`;
+    const bounded = boundCommentBody(emojiBody, marker, MAX_COMMENT_CHARS);
+    assert.ok(bounded.length <= MAX_COMMENT_CHARS);
+    assert.ok(bounded.endsWith(marker));
+    assert.equal(hasLoneSurrogate(bounded), false);
+
+    // Direct odd-boundary surrogate slice check
+    const sliced = sliceCharsSafe("🧙🧙🧙", 3);
+    assert.equal(sliced, "🧙");
+    assert.equal(hasLoneSurrogate(sliced), false);
+  });
+});
+
+describe("core/comments postPersonaComment dispatcher", () => {
+  it("redacts env and explicit secrets in artifacts, posted body, and error warnings, and enforces idempotency", async () => {
+    const questDir = makeTempDir();
+    const envSecret = "ghp_envsecretvalue1234567890abcd";
+    const explicitSecret = "my-custom-secret-token-9999";
+    const prevGhToken = process.env.GH_TOKEN;
+    process.env.GH_TOKEN = envSecret;
+
+    try {
+      const state = {
+        questId: "demo-issue-12-20261205-000000-abcd",
+        issueSnapshot: { number: 12 },
+      };
+      const posted = [];
+      let persistCount = 0;
+      const gh = {
+        async commentOnIssue({ repoPath, issueNumber, bodyFile }) {
+          posted.push({
+            repoPath,
+            issueNumber,
+            bodyFile,
+            bodyText: fs.readFileSync(bodyFile, "utf8"),
+          });
+          return { number: issueNumber, url: "https://github.com/org/demo/issues/12#issuecomment-1" };
+        },
+      };
+
+      const rawBody = [
+        "### 🧙 Sage — Battle Plan Forged (Rev 1)",
+        "",
+        `Leaked env: ${envSecret}`,
+        `Leaked explicit: ${explicitSecret}`,
+        "Leaked bearer: Bearer abcdefgh12345678",
+        "Leaked db: postgres://admin:superpass@localhost:5432/mydb",
+        "",
+        buildCommentMarker(state.questId, "sage-rev1"),
+      ].join("\n");
+
+      const res1 = await postPersonaComment({
+        questDir,
+        state,
+        repoPath: "/repos/demo",
+        gh,
+        commentKey: "sage-rev1",
+        role: "sage",
+        body: rawBody,
+        secretValues: [explicitSecret],
+        persistState: () => {
+          persistCount += 1;
+        },
+      });
+
+      assert.equal(res1.ok, true);
+      assert.equal(res1.skipped, false);
+      assert.equal(posted.length, 1);
+      assert.equal(persistCount, 1);
+      assert.equal(res1.record.artifactPath, "artifacts/comments/sage-rev1.md");
+      assert.ok(state.postedComments["sage-rev1"]);
+
+      const diskBody = fs.readFileSync(path.join(questDir, res1.record.artifactPath), "utf8");
+      for (const secret of [envSecret, explicitSecret, "abcdefgh12345678", "superpass"]) {
+        assert.equal(diskBody.includes(secret), false, `Artifact leaked secret ${secret}`);
+        assert.equal(posted[0].bodyText.includes(secret), false, `Posted body leaked secret ${secret}`);
+      }
+      assert.ok(diskBody.includes("[REDACTED]"));
+      assert.ok(diskBody.endsWith(buildCommentMarker(state.questId, "sage-rev1")));
+
+      // Repeat call with same commentKey must deduplicate cleanly
+      const resDup = await postPersonaComment({
+        questDir,
+        state,
+        repoPath: "/repos/demo",
+        gh,
+        commentKey: "sage-rev1",
+        role: "sage",
+        body: rawBody,
+        secretValues: [explicitSecret],
+        persistState: () => {
+          persistCount += 1;
+        },
+      });
+      assert.equal(resDup.ok, true);
+      assert.equal(resDup.skipped, true);
+      assert.equal(resDup.reason, "already_posted");
+      assert.equal(posted.length, 1);
+      assert.equal(persistCount, 1);
+    } finally {
+      if (prevGhToken === undefined) {
+        delete process.env.GH_TOKEN;
+      } else {
+        process.env.GH_TOKEN = prevGhToken;
+      }
+    }
+  });
+
+  it("handles disabled, unsupported github API, and non-fatal errors from gh, writeArtifact, and persistState without duplicate stderr", async () => {
+    const questDir = makeTempDir();
+    const state = {
+      questId: "q-err",
+      issueSnapshot: { number: 12 },
+      postedComments: {},
+    };
+
+    // Disabled skip
+    const disabledRes = await postPersonaComment({
+      questDir,
+      state,
+      repoPath: "/repos/demo",
+      gh: { commentOnIssue: async () => { throw new Error("should not run"); } },
+      commentKey: "sage-rev1",
+      role: "sage",
+      body: "hello",
+      enabled: false,
+    });
+    assert.deepEqual(disabledRes, { ok: true, skipped: true, reason: "disabled" });
+
+    // Partial mock without commentOnIssue
+    const unsupportedRes = await postPersonaComment({
+      questDir,
+      state,
+      repoPath: "/repos/demo",
+      gh: {},
+      commentKey: "sage-rev1",
+      role: "sage",
+      body: "hello",
+    });
+    assert.deepEqual(unsupportedRes, { ok: true, skipped: true, reason: "unsupported_github_api" });
+
+    // gh.commentOnIssue failure: catches error, redacts secret, warns via onWarning WITHOUT writing to stderr, leaves postedComments unset
+    const warnings = [];
+    const stderrWrites = [];
+    const origStderrWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = (chunk) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    };
+
+    try {
+      const secret = "top-secret-error-token-12345";
+      const ghFail = await postPersonaComment({
+        questDir,
+        state,
+        repoPath: "/repos/demo",
+        gh: {
+          async commentOnIssue() {
+            throw new Error(`API failed using ${secret}`);
+          },
+        },
+        commentKey: "artificer-attempt-1",
+        role: "artificer",
+        body: "attempt summary",
+        secretValues: [secret],
+        onWarning: (line, stream) => warnings.push({ line, stream }),
+      });
+
+      assert.equal(ghFail.ok, false);
+      assert.equal(ghFail.skipped, false);
+      assert.equal(ghFail.error.includes(secret), false);
+      assert.ok(ghFail.error.includes("[REDACTED]"));
+      assert.equal(state.postedComments["artificer-attempt-1"], undefined);
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0].stream, "stderr");
+      assert.equal(warnings[0].line.includes(secret), false);
+      assert.equal(stderrWrites.length, 0);
+
+      // writeArtifact failure (questDir points to a regular file, not a directory)
+      const fileNotDir = path.join(questDir, "not-a-dir.txt");
+      fs.writeFileSync(fileNotDir, "file", "utf8");
+      const writeFail = await postPersonaComment({
+        questDir: fileNotDir,
+        state,
+        repoPath: "/repos/demo",
+        gh: { async commentOnIssue() { return { number: 12, url: "" }; } },
+        commentKey: "gauntlet-attempt-1",
+        role: "gauntlet",
+        body: "trial result",
+        onWarning: (line, stream) => warnings.push({ line, stream }),
+      });
+      assert.equal(writeFail.ok, false);
+      assert.equal(state.postedComments["gauntlet-attempt-1"], undefined);
+      assert.equal(warnings.length, 2);
+      assert.equal(stderrWrites.length, 0);
+
+      // persistState failure: caught cleanly without throwing; falls back to stderr once when onWarning is null
+      const persistFail = await postPersonaComment({
+        questDir,
+        state,
+        repoPath: "/repos/demo",
+        gh: { async commentOnIssue() { return { number: 12, url: "https://example.com/c/1" }; } },
+        commentKey: "paladin-attempt-1",
+        role: "paladin",
+        body: "paladin review",
+        persistState: () => {
+          throw new Error("disk full");
+        },
+        onWarning: null,
+      });
+      assert.equal(persistFail.ok, false);
+      assert.match(persistFail.error, /disk full/);
+      assert.equal(stderrWrites.length, 1);
+      assert.ok(stderrWrites[0].includes("Failed to post paladin comment"));
+    } finally {
+      process.stderr.write = origStderrWrite;
+    }
+  });
+});

@@ -235,6 +235,7 @@ export function createInitialState({
     lastCheckpointSha: null,
     specRevision: 1,
     substeps: {},
+    postedComments: {},
     checkpoint1: {
       specSha256: null,
       manualDiffPath: null,

@@ -225,6 +225,9 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
   const paladinEnabled = Boolean(
     resolveSetting(cliPaladin, localConfig.paladinEnabled, manifest.paladinEnabled, false)
   );
+  const issueComments = Boolean(
+    resolveSetting(cliOverrides.issueComments, undefined, manifest.issueComments, true)
+  );
   const lenses = resolveSetting(cliLenses, undefined, manifest.defaultLenses, [...DEFAULT_LENSES]);
   const gitGlobalArgs = resolveSetting(
     cliOverrides.gitGlobalArgs,
@@ -247,6 +250,7 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     model,
     effort,
     paladinEnabled,
+    issueComments,
     defaultLenses: [...lenses],
     lenses: [...lenses],
     branchOverride: cliOverrides.branch !== undefined ? cliOverrides.branch : null,

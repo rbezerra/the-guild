@@ -198,5 +198,6 @@ export async function runPaladinReview({
     ok: true,
     report: sanitizedReport,
     reportPath: reportArtifact.absPath,
+    durationMs: adapterRes.durationMs ?? 0,
   };
 }

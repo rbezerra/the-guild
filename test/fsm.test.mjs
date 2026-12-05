@@ -189,6 +189,7 @@ function makeFakeGithub(overrides = {}) {
     openPr: overrides.openPr ?? null,
     prState: overrides.prState ?? "OPEN",
     createdPrs: [],
+    issueComments: [],
     pushCount: 0,
   };
 
@@ -233,6 +234,26 @@ function makeFakeGithub(overrides = {}) {
         number: Number(prNumber),
         url: state.openPr?.url ?? "https://github.com/example/sample-repo/pull/101",
         state: state.prState,
+      };
+    },
+    async commentOnIssue({ repoPath, issueNumber, bodyFile }) {
+      if (overrides.commentError) {
+        throw new Error(overrides.commentError);
+      }
+      const bodyText = fs.readFileSync(bodyFile, "utf8");
+      const entry = {
+        repoPath,
+        issueNumber: Number(issueNumber),
+        bodyFile,
+        bodyText,
+      };
+      if (typeof overrides.onComment === "function") {
+        await overrides.onComment(entry);
+      }
+      state.issueComments.push(entry);
+      return {
+        number: Number(issueNumber),
+        url: `https://github.com/example/sample-repo/issues/${issueNumber}#issuecomment-${state.issueComments.length}`,
       };
     },
   };
@@ -304,7 +325,7 @@ describe("FSM and CLI integration tests (scenarios a-l)", () => {
 
     // Zero-diff revise must reject cleanly without changing state or revision
     await assert.rejects(
-      () => reviseSpec({ guildRoot, questId: startRes.questId, sleepFn }),
+      () => reviseSpec({ guildRoot, questId: startRes.questId, github: gh.api, sleepFn }),
       (err) => err.code === "ZERO_SPEC_DIFF"
     );
     assert.equal(readState(startRes.questDir).specRevision, 1);
@@ -327,6 +348,7 @@ describe("FSM and CLI integration tests (scenarios a-l)", () => {
       guildRoot,
       questId: startRes.questId,
       reAudit: true,
+      github: gh.api,
       sleepFn,
     });
     assert.equal(revRes.ok, true);
@@ -592,6 +614,7 @@ describe("FSM and CLI integration tests (scenarios a-l)", () => {
       guildRoot,
       questId: startRes.questId,
       reAudit: true,
+      github: gh.api,
       sleepFn,
     });
     assert.equal(revPause.ok, false);
@@ -1275,5 +1298,328 @@ describe("FSM and CLI integration tests (scenarios a-l)", () => {
     });
     await Promise.all([handler(), handler()]);
     assert.deepEqual(calls, ["kill:1234", "docker:q-sig", "lock", "exit:130"]);
+  });
+
+  it("posts ordered persona comments across lifecycle, persists Sage state first, and matches artifacts/state", async () => {
+    const { guildRoot, repoSlug } = setupTestEnv();
+    const observedStatesOnSageComment = [];
+    const gh = makeFakeGithub({
+      onComment: (entry) => {
+        if (entry.bodyText.includes(":sage-rev1 -->")) {
+          const qDir = path.resolve(path.dirname(entry.bodyFile), "..", "..");
+          observedStatesOnSageComment.push(readState(qDir).state);
+        }
+      },
+    });
+    const sleepFn = async () => {};
+
+    // Rev 1: startQuest
+    setMockScenario([
+      { resultText: "# Draft Spec\n\nInitial draft plan for updating app.mjs to return 2." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_WITH_CHECKPOINT },
+    ]);
+    const startRes = await startQuest({
+      guildRoot,
+      repoArg: repoSlug,
+      issueNumber: 42,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(startRes.ok, true);
+    assert.deepEqual(observedStatesOnSageComment, ["AWAITING_SPEC_APPROVAL"]);
+
+    // Rev 2: reviseSpec --re-audit
+    const specPath = path.join(startRes.questDir, "spec.md");
+    fs.writeFileSync(
+      specPath,
+      VALID_SPEC_WITH_CHECKPOINT + "\n<!-- REVIEW: confirm return value -->\n",
+      "utf8"
+    );
+    setMockScenario([
+      { resultText: "# Revised Draft Spec\n\nUpdated draft incorporating DM review note." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+    ]);
+    const revRes = await reviseSpec({
+      guildRoot,
+      questId: startRes.questId,
+      reAudit: true,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(revRes.ok, true);
+
+    // Approve with Paladin
+    setMockScenario([
+      {
+        resultText: "Updated app.mjs and test/app.test.mjs to return 2.",
+        mutateFiles: {
+          "app.mjs": "export function value() { return 2; }\n",
+          "test/app.test.mjs": 'import { value } from "../app.mjs";\nif (value() !== 2) process.exit(1);\n',
+        },
+      },
+      {
+        structuredOutput: {
+          verdict: "APPROVE",
+          summary: "Clean implementation matching spec and passing Gauntlet.",
+          findings: [],
+        },
+      },
+    ]);
+    const appRes = await approveSpec({
+      guildRoot,
+      questId: startRes.questId,
+      withPaladin: true,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(appRes.ok, true);
+    assert.equal(appRes.state.state, "AWAITING_PR_APPROVAL");
+
+    const expectedKeys = [
+      "goldfish-rev1",
+      "sage-rev1",
+      "goldfish-rev2",
+      "sage-rev2",
+      "artificer-attempt-1",
+      "gauntlet-attempt-1",
+      "paladin-attempt-1",
+    ];
+    assert.equal(gh.state.issueComments.length, expectedKeys.length);
+
+    const finalState = readState(startRes.questDir);
+    for (let i = 0; i < expectedKeys.length; i += 1) {
+      const key = expectedKeys[i];
+      const posted = gh.state.issueComments[i];
+      assert.ok(
+        posted.bodyText.includes(`<!-- guild-comment: ${startRes.questId}:${key} -->`),
+        `Expected comment #${i} to be ${key}, got:\n${posted.bodyText}`
+      );
+      const record = finalState.postedComments[key];
+      assert.ok(record, `Missing state.postedComments[${key}]`);
+      assert.equal(record.artifactPath, `artifacts/comments/${key}.md`);
+      const diskArtifact = fs.readFileSync(path.join(startRes.questDir, record.artifactPath), "utf8");
+      assert.equal(diskArtifact, posted.bodyText);
+    }
+  });
+
+  it("separates Gauntlet preflight failure comment key from resumed trial comment key", async () => {
+    const flagDir = makeTempDir("guild-preflight-flag-");
+    const preflightFlag = path.join(flagDir, "ready.flag");
+    const { guildRoot, repoSlug } = setupTestEnv({
+      manifestOverrides: {
+        gauntlet: {
+          preflightCmd: makeTestCmd(
+            `const fs = require("node:fs"); if (!fs.existsSync(${JSON.stringify(preflightFlag)})) { console.error("db down"); process.exit(1); }`
+          ),
+          commands: [
+            {
+              name: "test",
+              cmd: makeTestCmd("import('./test/app.test.mjs');"),
+              required: true,
+            },
+          ],
+        },
+      },
+    });
+    const gh = makeFakeGithub();
+    const sleepFn = async () => {};
+
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+    ]);
+    const startRes = await startQuest({ guildRoot, repoArg: repoSlug, issueNumber: 42, github: gh.api, sleepFn });
+
+    setMockScenario([
+      {
+        resultText: "Updated app and tests.",
+        mutateFiles: {
+          "app.mjs": "export function value() { return 2; }\n",
+          "test/app.test.mjs": 'import { value } from "../app.mjs";\nif (value() !== 2) process.exit(1);\n',
+        },
+      },
+    ]);
+    const blockedRes = await approveSpec({ guildRoot, questId: startRes.questId, github: gh.api, sleepFn });
+    assert.equal(blockedRes.ok, false);
+    assert.equal(blockedRes.state.state, "BLOCKED_DM");
+    assert.equal(blockedRes.state.interruptedState, "GAUNTLET");
+
+    // Fix preflight condition and resume -> runs Gauntlet attempt 1 again and passes
+    fs.writeFileSync(preflightFlag, "ok", "utf8");
+    const resumed = await resumeQuest({ guildRoot, questId: startRes.questId, github: gh.api, sleepFn });
+    assert.equal(resumed.ok, true);
+    assert.equal(resumed.state.state, "AWAITING_PR_APPROVAL");
+
+    const finalState = readState(startRes.questDir);
+    assert.ok(finalState.postedComments["gauntlet-attempt-1-preflight"]);
+    assert.ok(finalState.postedComments["gauntlet-attempt-1"]);
+
+    const preflightComment = gh.state.issueComments.find((c) =>
+      c.bodyText.includes(":gauntlet-attempt-1-preflight -->")
+    );
+    const trialComment = gh.state.issueComments.find((c) =>
+      c.bodyText.includes(":gauntlet-attempt-1 -->")
+    );
+    assert.ok(preflightComment);
+    assert.ok(preflightComment.bodyText.includes("Preflight Failed (Attempt #1)"));
+    assert.ok(trialComment);
+    assert.ok(trialComment.bodyText.includes("Trial Passed (Attempt #1)"));
+  });
+
+  it("posts escalation wording when Paladin REQUEST_CHANGES hits retry cap, deduplicates Goldfish on ANALYZING resume, and treats comment errors as non-fatal", async () => {
+    const sleepFn = async () => {};
+
+    // 1. Paladin retry-cap REQUEST_CHANGES -> BLOCKED_DM posts escalation wording
+    const env1 = setupTestEnv({
+      manifestOverrides: {
+        retryLimits: { spec: 5, gauntlet: 3, paladin: 1, maxArtificerAttempts: 5 },
+      },
+    });
+    const gh1 = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+    ]);
+    const q1 = await startQuest({ guildRoot: env1.guildRoot, repoArg: env1.repoSlug, issueNumber: 42, github: gh1.api, sleepFn });
+    setMockScenario([
+      {
+        resultText: "Attempt 1 edits.",
+        mutateFiles: {
+          "app.mjs": "export function value() { return 2; }\n",
+          "test/app.test.mjs": 'import { value } from "../app.mjs";\nif (value() !== 2) process.exit(1);\n',
+        },
+      },
+      {
+        structuredOutput: {
+          verdict: "REQUEST_CHANGES",
+          summary: "Missing edge-case guard.",
+          findings: [
+            {
+              severity: "blocker",
+              file: "app.mjs",
+              line: 1,
+              issue: "Guard missing",
+              fix: "Add guard",
+            },
+          ],
+        },
+      },
+    ]);
+    const palBlocked = await approveSpec({
+      guildRoot: env1.guildRoot,
+      questId: q1.questId,
+      withPaladin: true,
+      github: gh1.api,
+      sleepFn,
+    });
+    assert.equal(palBlocked.ok, false);
+    assert.equal(palBlocked.state.state, "BLOCKED_DM");
+    const palComment = gh1.state.issueComments.find((c) =>
+      c.bodyText.includes(":paladin-attempt-1 -->")
+    );
+    assert.ok(palComment);
+    assert.ok(palComment.bodyText.includes("retry limits are exhausted — escalating to the Dungeon Master"));
+    assert.equal(palComment.bodyText.includes("sent the work back to the forge"), false);
+
+    // 2. ANALYZING quota pause after Goldfish -> resume does not duplicate Goldfish comment, posts Sage once
+    const env2 = setupTestEnv({ repoSlug: "repo-resume-idemp" });
+    const gh2 = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { status: "quota_exhausted", resultText: "" },
+    ]);
+    const q2Paused = await startQuest({ guildRoot: env2.guildRoot, repoArg: env2.repoSlug, issueNumber: 42, github: gh2.api, sleepFn });
+    assert.equal(q2Paused.ok, false);
+    assert.equal(q2Paused.state.state, "PAUSED_QUOTA");
+    assert.equal(gh2.state.issueComments.length, 1);
+    assert.ok(gh2.state.issueComments[0].bodyText.includes(":goldfish-rev1 -->"));
+
+    setMockScenario([{ resultText: VALID_SPEC_RESOLVED }]);
+    const q2Resumed = await resumeQuest({ guildRoot: env2.guildRoot, questId: q2Paused.questId, github: gh2.api, sleepFn });
+    assert.equal(q2Resumed.ok, true);
+    assert.equal(q2Resumed.state.state, "AWAITING_SPEC_APPROVAL");
+    assert.equal(gh2.state.issueComments.length, 2);
+    assert.ok(gh2.state.issueComments[1].bodyText.includes(":sage-rev1 -->"));
+
+    // 3. Non-fatal comment failure: quest still reaches AWAITING_SPEC_APPROVAL and AWAITING_PR_APPROVAL
+    const env3 = setupTestEnv({ repoSlug: "repo-comment-err" });
+    const gh3 = makeFakeGithub({ commentError: "GitHub 503 Service Unavailable" });
+    const warnLines = [];
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+    ]);
+    const q3Start = await startQuest({
+      guildRoot: env3.guildRoot,
+      repoArg: env3.repoSlug,
+      issueNumber: 42,
+      github: gh3.api,
+      onVerboseLine: (line) => warnLines.push(line),
+      sleepFn,
+    });
+    assert.equal(q3Start.ok, true);
+    assert.equal(q3Start.state.state, "AWAITING_SPEC_APPROVAL");
+    assert.ok(warnLines.some((l) => l.includes("GitHub 503 Service Unavailable")));
+
+    setMockScenario([
+      {
+        resultText: "Updated app and tests.",
+        mutateFiles: {
+          "app.mjs": "export function value() { return 2; }\n",
+          "test/app.test.mjs": 'import { value } from "../app.mjs";\nif (value() !== 2) process.exit(1);\n',
+        },
+      },
+    ]);
+    const q3App = await approveSpec({
+      guildRoot: env3.guildRoot,
+      questId: q3Start.questId,
+      github: gh3.api,
+      onVerboseLine: (line) => warnLines.push(line),
+      sleepFn,
+    });
+    assert.equal(q3App.ok, true);
+    assert.equal(q3App.state.state, "AWAITING_PR_APPROVAL");
+
+    // 4. --no-comments CLI flag and manifest issueComments: false suppress all commentOnIssue calls
+    const parsedNoComments = parseGuildCliArgs(["quest", "start", "--repo", "demo", "--issue", "12", "--no-comments"]);
+    assert.equal(parsedNoComments.values["no-comments"], true);
+
+    const env4 = setupTestEnv({
+      repoSlug: "repo-no-comments-manifest",
+      manifestOverrides: { issueComments: false },
+    });
+    const gh4 = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+    ]);
+    const q4 = await startQuest({ guildRoot: env4.guildRoot, repoArg: env4.repoSlug, issueNumber: 42, github: gh4.api, sleepFn });
+    assert.equal(q4.ok, true);
+    assert.equal(gh4.state.issueComments.length, 0);
+
+    const env5 = setupTestEnv({ repoSlug: "repo-no-comments-cli" });
+    const gh5 = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+    ]);
+    const q5 = await startQuest({
+      guildRoot: env5.guildRoot,
+      repoArg: env5.repoSlug,
+      issueNumber: 42,
+      comments: false,
+      github: gh5.api,
+      sleepFn,
+    });
+    assert.equal(q5.ok, true);
+    assert.equal(gh5.state.issueComments.length, 0);
   });
 });

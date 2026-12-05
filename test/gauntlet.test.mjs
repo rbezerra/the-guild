@@ -17,6 +17,7 @@ import {
   findOpenPullRequest,
   createPullRequest,
   viewPullRequestState,
+  commentOnIssue,
 } from "../src/core/github.mjs";
 
 function makeTempDir(prefix = "guild-gauntlet-test-") {
@@ -509,4 +510,107 @@ test("github wrapper invokes exact gh CLI arguments and parses responses", async
     url: "https://github.com/org/demo/pull/19",
     state: "MERGED",
   });
+
+  // commentOnIssue: parses URL and passes exact gh CLI arguments
+  const postedComment = await commentOnIssue(
+    {
+      repoPath: "/repos/demo",
+      issueNumber: 12,
+      bodyFile: "/tmp/comment.md",
+    },
+    {
+      exec: makeExec(() => ({
+        exitCode: 0,
+        timedOut: false,
+        stdoutText: "https://github.com/org/demo/issues/12#issuecomment-999\n",
+        stderrText: "",
+      })),
+    }
+  );
+  assert.deepEqual(calls.at(-1), {
+    command: "gh",
+    args: ["issue", "comment", "12", "--body-file", "/tmp/comment.md"],
+    cwd: "/repos/demo",
+  });
+  assert.deepEqual(postedComment, {
+    number: 12,
+    url: "https://github.com/org/demo/issues/12#issuecomment-999",
+  });
+
+  // commentOnIssue: empty stdout returns empty url cleanly
+  const commentNoUrl = await commentOnIssue(
+    {
+      repoPath: "/repos/demo",
+      issueNumber: 12,
+      bodyFile: "/tmp/comment.md",
+    },
+    {
+      exec: makeExec(() => ({
+        exitCode: 0,
+        timedOut: false,
+        stdoutText: "ok\n",
+        stderrText: "",
+      })),
+    }
+  );
+  assert.deepEqual(commentNoUrl, { number: 12, url: "" });
+
+  // commentOnIssue: validates arguments with TypeError
+  await assert.rejects(
+    () => commentOnIssue({ repoPath: "", issueNumber: 12, bodyFile: "/tmp/c.md" }),
+    TypeError
+  );
+  await assert.rejects(
+    () => commentOnIssue({ repoPath: "/repos/demo", issueNumber: 0, bodyFile: "/tmp/c.md" }),
+    TypeError
+  );
+  await assert.rejects(
+    () => commentOnIssue({ repoPath: "/repos/demo", issueNumber: 1.5, bodyFile: "/tmp/c.md" }),
+    TypeError
+  );
+  await assert.rejects(
+    () => commentOnIssue({ repoPath: "/repos/demo", issueNumber: 12, bodyFile: "  " }),
+    TypeError
+  );
+
+  // commentOnIssue: redacts secrets on failure and handles timeouts
+  const secretToken = "ghp_secretcommenttoken1234567890";
+  await assert.rejects(
+    () =>
+      commentOnIssue(
+        { repoPath: "/repos/demo", issueNumber: 12, bodyFile: "/tmp/c.md" },
+        {
+          secretValues: ["custom-secret-value-xyz"],
+          exec: makeExec(() => ({
+            exitCode: 1,
+            timedOut: false,
+            stdoutText: "",
+            stderrText: `HTTP 401 with ${secretToken} and custom-secret-value-xyz`,
+          })),
+        }
+      ),
+    (err) => {
+      assert.match(err.message, /gh issue comment 12 failed \(exit 1\)/);
+      assert.equal(err.message.includes(secretToken), false);
+      assert.equal(err.message.includes("custom-secret-value-xyz"), false);
+      assert.ok(err.message.includes("[REDACTED]"));
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    () =>
+      commentOnIssue(
+        { repoPath: "/repos/demo", issueNumber: 12, bodyFile: "/tmp/c.md" },
+        {
+          exec: makeExec(() => ({
+            exitCode: null,
+            timedOut: true,
+            stdoutText: "",
+            stderrText: "",
+          })),
+        }
+      ),
+    /gh issue comment 12 timed out/
+  );
 });

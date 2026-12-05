@@ -163,6 +163,15 @@ export function validateManifest(obj) {
     }
   }
 
+  let issueComments = true;
+  if (obj.issueComments !== undefined) {
+    if (typeof obj.issueComments !== "boolean") {
+      errors.push({ path: "$.issueComments", message: "must be a boolean" });
+    } else {
+      issueComments = obj.issueComments;
+    }
+  }
+
   const contextFiles =
     obj.contextFiles === undefined
       ? []
@@ -252,6 +261,7 @@ export function validateManifest(obj) {
       commitStyle: "conventional",
       defaultLenses,
       paladinEnabled,
+      issueComments,
       contextFiles,
       protectedPaths,
       testFilePatterns,
@@ -823,6 +833,69 @@ function hasValidH1Heading(markdown) {
   }
 
   return false;
+}
+
+/**
+ * Extract the text of the first unfenced, uncommented top-level `# <title>` H1 heading,
+ * skipping YAML/TOML frontmatter, HTML comments, and fenced code blocks.
+ * Returns `""` if none is found or if input is not a string.
+ */
+export function extractFirstH1Heading(markdown) {
+  if (typeof markdown !== "string") {
+    return "";
+  }
+
+  const normalized = markdown
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/^\uFEFF/, "");
+  const lines = normalized.split("\n");
+
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let inHtmlComment = false;
+
+  for (let k = 0; k < lines.length; k += 1) {
+    const line = lines[k];
+
+    if (inFence) {
+      if (isFenceClose(line, fenceChar, fenceLen)) {
+        inFence = false;
+      }
+      continue;
+    }
+
+    if (inHtmlComment) {
+      inHtmlComment = updateHtmlCommentState(line, true);
+      continue;
+    }
+
+    const fm = matchFrontmatterAt(lines, k);
+    if (fm) {
+      k = fm.end;
+      continue;
+    }
+
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      inFence = true;
+      fenceChar = fence.char;
+      fenceLen = fence.length;
+      continue;
+    }
+
+    if (H1_HEADING_RE.test(line)) {
+      return line
+        .replace(/^#[ \t]+/, "")
+        .replace(/[ \t]+#+[ \t]*$/, "")
+        .trim();
+    }
+
+    inHtmlComment = updateHtmlCommentState(line, false);
+  }
+
+  return "";
 }
 
 /**
