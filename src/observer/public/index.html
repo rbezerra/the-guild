@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The Guild Hall — 16-Bit Visual Observer</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#quest-workspace">Skip to active quest</a>
+
+  <header class="topbar" role="banner">
+    <div class="topbar-left">
+      <button type="button" id="mobile-roster-btn" class="btn btn-ghost mobile-only" aria-expanded="false" aria-controls="quest-roster">
+        <span aria-hidden="true">&#9776;</span> Quests <span id="mobile-quest-count" class="count-pill">0</span>
+      </button>
+      <div class="brand">
+        <span class="brand-emblem" aria-hidden="true">&#9876;</span>
+        <h1 class="brand-title">THE GUILD HALL</h1>
+        <span class="badge badge-readonly" title="Strictly read-only local observer — never modifies quests/">READ-ONLY</span>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <span id="connection-pill" class="status-pill status-connecting" role="status" aria-live="polite">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="connection-label">CONNECTING</span>
+      </span>
+      <button type="button" id="retry-connection-btn" class="btn btn-sm btn-warning hidden">Retry</button>
+      <button type="button" id="auto-follow-btn" class="btn btn-sm btn-toggle" aria-pressed="true" title="Automatically follow newly active live CLI quests">
+        Auto-Follow: <span id="auto-follow-state">ON</span>
+      </button>
+      <button type="button" id="reduce-motion-btn" class="btn btn-sm btn-toggle" aria-pressed="false" title="Toggle reduced motion (M)">
+        Motion: <span id="reduce-motion-state">ON</span>
+      </button>
+      <button type="button" id="shortcuts-btn" class="btn btn-sm btn-ghost" aria-haspopup="dialog" title="Keyboard shortcuts (?)">
+        ? Shortcuts
+      </button>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <div id="sidebar-backdrop" class="backdrop hidden" aria-hidden="true"></div>
+
+    <aside id="quest-roster" class="sidebar" aria-label="Quest Roster">
+      <div class="sidebar-header">
+        <h2 class="section-heading">QUEST ROSTER</h2>
+        <button type="button" id="close-sidebar-btn" class="btn btn-sm btn-ghost mobile-only" aria-label="Close Quest Roster">&#10005;</button>
+      </div>
+
+      <div class="roster-filters">
+        <label class="sr-only" for="repo-filter">Filter by repository</label>
+        <select id="repo-filter" class="select-input">
+          <option value="">Repo: All Repos</option>
+        </select>
+
+        <div class="chip-row" role="group" aria-label="Filter quests by status">
+          <button type="button" class="chip chip-active" data-status-filter="all" aria-pressed="true">All</button>
+          <button type="button" class="chip" data-status-filter="active" aria-pressed="false">Active</button>
+          <button type="button" class="chip" data-status-filter="attention" aria-pressed="false">Wait/Block</button>
+          <button type="button" class="chip" data-status-filter="terminal" aria-pressed="false">Terminal</button>
+        </div>
+      </div>
+
+      <div id="roster-loading" class="skeleton-stack">
+        <div class="skeleton-block"></div>
+        <div class="skeleton-block"></div>
+        <div class="skeleton-block"></div>
+      </div>
+
+      <ul id="quest-list" class="quest-list" aria-label="Discovered quests"></ul>
+
+      <div id="roster-empty-filtered" class="empty-inline hidden">
+        <p>No quests match the current filter.</p>
+        <button type="button" id="reset-filters-btn" class="btn btn-sm">Reset Filters</button>
+      </div>
+    </aside>
+
+    <main id="quest-workspace" class="workspace" tabindex="-1">
+      <div id="workspace-error-banner" class="banner banner-error hidden" role="alert">
+        <div class="banner-body">
+          <strong id="workspace-error-title" class="banner-title"></strong>
+          <p id="workspace-error-detail" class="banner-detail"></p>
+          <div id="workspace-error-actions" class="banner-actions"></div>
+        </div>
+      </div>
+
+      <section id="empty-tavern" class="panel empty-tavern hidden" aria-label="Empty Guild Hall">
+        <div class="arena-frame">
+          <canvas id="tavern-canvas" width="640" height="220" role="img" aria-label="Empty 16-bit Guild Hall tavern hearth awaiting its first quest"></canvas>
+        </div>
+        <div class="empty-tavern-copy">
+          <h2 class="section-heading">AWAITING QUEST</h2>
+          <p>The Guild Hall awaits its first quest. Run a quest in your terminal — this board updates automatically when <code>quests/</code> appears.</p>
+          <div class="cli-hint-row">
+            <code id="empty-cli-cmd" class="cli-code">guild quest start</code>
+            <button type="button" id="copy-empty-cli-btn" class="btn btn-sm">Copy Command</button>
+          </div>
+        </div>
+      </section>
+
+      <div id="active-quest-view" class="quest-view hidden">
+        <section class="panel encounter-header" aria-label="Encounter summary">
+          <div class="encounter-top-row">
+            <div class="encounter-title-wrap">
+              <span id="encounter-kind-badge" class="badge badge-monster">MONSTER</span>
+              <span id="encounter-issue-num" class="mono-num"></span>
+              <h2 id="encounter-title" class="encounter-title"></h2>
+            </div>
+            <div class="encounter-links">
+              <a id="issue-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">Issue &#8599;</a>
+              <a id="pr-link" class="btn btn-sm btn-emerald hidden" target="_blank" rel="noopener noreferrer">PR &#8599;</a>
+            </div>
+          </div>
+
+          <div class="encounter-meta-row">
+            <span id="meta-repo" class="meta-chip"></span>
+            <span id="meta-branch" class="meta-chip"></span>
+            <span id="meta-adapter" class="meta-chip hidden"></span>
+            <span id="badge-cli-live" class="badge badge-live hidden" title="Active CLI process holds .proc.lock">&#9679; CLI LIVE</span>
+            <span id="badge-stale-lock" class="badge badge-stale hidden" title="A previous CLI process exited unexpectedly. Observer is read-only and does not touch .proc.lock.">! STALE LOCK</span>
+            <span id="badge-checkout-lease" class="badge badge-lease hidden" title="Quest currently owns active-checkout.json">CHECKOUT</span>
+            <span id="badge-bard-draft" class="badge badge-bard hidden" title="Bard ballad draft detected under drafts/">&#9835; BARD DRAFT</span>
+          </div>
+
+          <details id="issue-brief-details" class="issue-brief hidden">
+            <summary>Issue Brief (redacted excerpt)</summary>
+            <pre id="issue-brief-body" class="brief-pre"></pre>
+          </details>
+        </section>
+
+        <section id="status-banner" class="banner banner-info" aria-live="polite">
+          <div class="banner-body">
+            <div class="banner-header-row">
+              <strong id="status-banner-title" class="banner-title"></strong>
+              <span id="checkpoint-count-pill" class="badge badge-amber hidden"></span>
+            </div>
+            <p id="status-banner-detail" class="banner-detail"></p>
+          </div>
+          <div class="banner-actions">
+            <button type="button" id="banner-preview-spec-btn" class="btn btn-sm hidden">Preview spec.md</button>
+            <button type="button" id="banner-preview-design-btn" class="btn btn-sm hidden">Preview design.md</button>
+            <button type="button" id="banner-copy-cli-btn" class="btn btn-sm btn-gold hidden"></button>
+          </div>
+        </section>
+
+        <nav class="panel stage-pipeline-panel" aria-label="Quest Stage Pipeline">
+          <div class="panel-header-inline">
+            <h2 class="section-heading">QUEST MAP</h2>
+            <span id="stage-summary-label" class="muted-mono"></span>
+          </div>
+          <ol id="stage-pipeline" class="stage-pipeline"></ol>
+        </nav>
+
+        <section id="replay-transport" class="panel replay-bar hidden" aria-label="Replay Battle Controls">
+          <div class="replay-bar-top">
+            <span class="badge badge-replay">REPLAY MODE</span>
+            <span id="replay-status-text" class="mono-text"></span>
+            <button type="button" id="replay-exit-btn" class="btn btn-sm btn-warning">Exit Replay (Esc)</button>
+          </div>
+          <div class="replay-controls-row">
+            <div class="replay-buttons">
+              <button type="button" id="replay-first-btn" class="btn btn-sm" title="Jump to first event">|&lt;&lt;</button>
+              <button type="button" id="replay-prev-btn" class="btn btn-sm" title="Step back (Left Arrow)">&lt; Step</button>
+              <button type="button" id="replay-play-btn" class="btn btn-sm btn-gold" title="Play / Pause (Space)">&#9654; Play</button>
+              <button type="button" id="replay-next-btn" class="btn btn-sm" title="Step forward (Right Arrow)">Step &gt;</button>
+              <button type="button" id="replay-last-btn" class="btn btn-sm" title="Jump to last event">&gt;&gt;|</button>
+            </div>
+            <label class="sr-only" for="replay-scrubber">Replay event scrubber</label>
+            <input id="replay-scrubber" class="replay-scrubber" type="range" min="0" max="0" value="0">
+            <div class="replay-speed-group" role="group" aria-label="Replay playback speed">
+              <button type="button" class="btn btn-sm speed-btn speed-active" data-speed="1">1x</button>
+              <button type="button" class="btn btn-sm speed-btn" data-speed="2">2x</button>
+              <button type="button" class="btn btn-sm speed-btn" data-speed="4">4x</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="arena-panel" class="panel arena-panel" aria-label="16-Bit Battle Arena">
+          <div class="arena-hud-top">
+            <span id="arena-mode-label" class="muted-mono">GUILD HALL ARENA</span>
+            <div class="boss-hp-hud" aria-label="Encounter HP">
+              <span id="hp-label" class="hp-label">MONSTER HP</span>
+              <div class="hp-bar-track" role="progressbar" id="hp-progressbar" aria-label="Encounter health" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+                <div id="hp-bar-fill" class="hp-bar-fill"></div>
+              </div>
+              <span id="hp-percent-text" class="hp-percent">100%</span>
+            </div>
+          </div>
+          <div class="arena-frame">
+            <canvas id="battle-canvas" width="640" height="220" role="img" aria-label="Guild Hall 16-bit Battle Arena"></canvas>
+          </div>
+          <div id="arena-live-announcer" class="sr-only" aria-live="polite"></div>
+        </section>
+
+        <section class="party-budgets-grid" aria-label="Party Roster and Retry Budgets">
+          <div class="panel party-panel">
+            <div class="panel-header-inline">
+              <h2 class="section-heading">PARTY ROSTER (7)</h2>
+              <span id="active-actor-label" class="muted-mono"></span>
+            </div>
+            <div id="party-grid" class="party-grid"></div>
+          </div>
+
+          <div class="panel budgets-panel">
+            <div class="panel-header-inline">
+              <h2 class="section-heading">RETRY BUDGETS</h2>
+              <span class="muted-mono">used / limit</span>
+            </div>
+            <div id="retry-meters" class="retry-meters"></div>
+          </div>
+        </section>
+
+        <section class="lower-region" aria-label="Chronicle and Artifacts">
+          <div class="mobile-tabs" role="tablist" aria-label="Quest detail panels">
+            <button type="button" id="tab-btn-chronicle" class="tab-btn tab-active" role="tab" aria-selected="true" aria-controls="panel-chronicle">
+              Chronicle <span id="tab-chronicle-count" class="count-pill">0</span>
+            </button>
+            <button type="button" id="tab-btn-artifacts" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-artifacts">
+              Artifacts <span id="tab-artifacts-count" class="count-pill">0</span>
+            </button>
+          </div>
+
+          <div class="lower-split">
+            <section id="panel-chronicle" class="panel chronicle-panel" role="tabpanel" aria-labelledby="tab-btn-chronicle">
+              <div class="panel-toolbar">
+                <div class="panel-toolbar-left">
+                  <h2 class="section-heading">LIVE CHRONICLE</h2>
+                  <span id="chronicle-count" class="count-pill">0</span>
+                </div>
+                <div class="panel-toolbar-right">
+                  <label class="sr-only" for="chronicle-filter">Filter chronicle events</label>
+                  <select id="chronicle-filter" class="select-input select-sm">
+                    <option value="">All events</option>
+                    <option value="sage">Sage / Spec</option>
+                    <option value="goldfish">Goldfish</option>
+                    <option value="illusionist">Illusionist</option>
+                    <option value="artificer">Artificer</option>
+                    <option value="gauntlet">Gauntlet</option>
+                    <option value="paladin">Paladin</option>
+                    <option value="pr">PR / Terminal</option>
+                  </select>
+                  <button type="button" id="follow-tail-btn" class="btn btn-sm btn-toggle" aria-pressed="true">Tail: ON</button>
+                  <button type="button" id="replay-toggle-btn" class="btn btn-sm btn-gold" title="Replay historical battle (R)">&#9654; Replay Battle</button>
+                </div>
+              </div>
+
+              <div id="chronicle-empty" class="empty-inline hidden">
+                <p>Chronicle scroll is blank — awaiting the first quest event.</p>
+              </div>
+              <ol id="chronicle-list" class="chronicle-list"></ol>
+            </section>
+
+            <section id="panel-artifacts" class="panel artifacts-panel" role="tabpanel" aria-labelledby="tab-btn-artifacts">
+              <div class="panel-toolbar">
+                <div class="panel-toolbar-left">
+                  <h2 class="section-heading">ARTIFACTS &amp; REPORTS</h2>
+                  <span id="artifacts-count" class="count-pill">0</span>
+                </div>
+                <span class="muted-mono">Allowlisted read-only</span>
+              </div>
+
+              <div id="artifacts-empty" class="empty-inline hidden">
+                <p>No allowlisted artifacts generated yet.</p>
+              </div>
+              <div id="artifacts-groups" class="artifacts-groups"></div>
+            </section>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="artifact-drawer" class="drawer-dialog" aria-labelledby="drawer-title">
+    <div class="drawer-inner">
+      <div class="drawer-header">
+        <div class="drawer-title-group">
+          <span class="badge badge-readonly">READ-ONLY PREVIEW</span>
+          <h2 id="drawer-title" class="drawer-title">Artifact Preview</h2>
+          <p id="drawer-subtitle" class="drawer-subtitle"></p>
+        </div>
+        <div class="drawer-header-actions">
+          <button type="button" id="drawer-copy-path-btn" class="btn btn-sm">Copy Local Path</button>
+          <button type="button" id="drawer-close-btn" class="btn btn-sm btn-ghost" aria-label="Close artifact preview">&#10005;</button>
+        </div>
+      </div>
+
+      <div id="drawer-truncated-banner" class="banner banner-warning hidden">
+        <div class="banner-body">
+          <strong class="banner-title">Preview Capped at 256 KB</strong>
+          <p id="drawer-truncated-detail" class="banner-detail"></p>
+        </div>
+      </div>
+
+      <div id="drawer-loading" class="drawer-loading hidden">Loading redacted preview...</div>
+      <div id="drawer-error" class="banner banner-error hidden" role="alert">
+        <div class="banner-body">
+          <strong id="drawer-error-title" class="banner-title"></strong>
+          <p id="drawer-error-detail" class="banner-detail"></p>
+        </div>
+      </div>
+
+      <div id="drawer-structured" class="drawer-structured hidden"></div>
+
+      <div id="drawer-raw-toggle-row" class="drawer-raw-toggle hidden">
+        <button type="button" id="drawer-raw-toggle-btn" class="btn btn-sm">Show Raw Redacted JSON</button>
+      </div>
+
+      <div id="drawer-code-wrap" class="drawer-code-wrap hidden">
+        <pre class="drawer-pre"><code id="drawer-code"></code></pre>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="shortcuts-modal" class="modal-dialog" aria-labelledby="shortcuts-title">
+    <div class="modal-inner">
+      <div class="modal-header">
+        <h2 id="shortcuts-title" class="section-heading">KEYBOARD SHORTCUTS</h2>
+        <button type="button" id="shortcuts-close-btn" class="btn btn-sm btn-ghost" aria-label="Close shortcuts">&#10005;</button>
+      </div>
+      <dl class="shortcut-list">
+        <div class="shortcut-row"><dt><kbd>?</kbd></dt><dd>Open / close Keyboard Shortcuts modal</dd></div>
+        <div class="shortcut-row"><dt><kbd>J</kbd> / <kbd>K</kbd></dt><dd>Select next / previous quest in Roster</dd></div>
+        <div class="shortcut-row"><dt><kbd>R</kbd></dt><dd>Toggle Replay Battle mode on/off</dd></div>
+        <div class="shortcut-row"><dt><kbd>Space</kbd></dt><dd>Play / Pause replay playback</dd></div>
+        <div class="shortcut-row"><dt><kbd>&larr;</kbd> / <kbd>&rarr;</kbd></dt><dd>Step backward / forward 1 event in Replay mode</dd></div>
+        <div class="shortcut-row"><dt><kbd>1</kbd> / <kbd>2</kbd> / <kbd>4</kbd></dt><dd>Set replay playback speed (1x / 2x / 4x)</dd></div>
+        <div class="shortcut-row"><dt><kbd>M</kbd></dt><dd>Toggle Reduce Motion</dd></div>
+        <div class="shortcut-row"><dt><kbd>Esc</kbd></dt><dd>Close Drawer &rarr; Modal &rarr; Sidebar &rarr; Exit Replay</dd></div>
+      </dl>
+    </div>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

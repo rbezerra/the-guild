@@ -42,6 +42,7 @@
 * `guild quest status [<quest-id>]`
 * `guild quest abort <quest-id> [--to-base]`
 * `guild bard <quest-id> [--lang pt-BR|en] [--verbose]`
+* `guild ui [--port 4173] [--host 127.0.0.1] [--quest <quest-id>] [--repo <name>] [--poll-ms 1000] [--open]`
 
 ### Exit Codes
 
@@ -54,3 +55,11 @@
 
 1. **Checkpoint 1 (Local Spec & Visual Design Review):** Inspect `quests/<repo-slug>/issue-<N>/<quest-id>/spec.md` (and `design.md` when Illusionist is enabled) in your editor, optionally run `guild quest revise <quest-id>`, and advance with `guild quest approve <quest-id>`.
 2. **Checkpoint 2 (GitHub PR Review):** Inspect the opened Pull Request on GitHub, verify Gauntlet summary and modified test list, and merge manually. Run `guild quest resume <quest-id>` later to sync terminal PR state before running `guild bard <quest-id>`.
+
+## Optional 16-Bit RPG Guild Hall Visual Observer (`guild ui`)
+
+**The Guild** includes an optional, strictly read-only local web UI (`npm run ui` or `guild ui`) built with zero third-party runtime dependencies using Node.js built-ins and offline vanilla ES modules:
+
+* **Strictly Read-Only & Decoupled:** Tails `quests/<repo-slug>/issue-<N>/<quest-id>/events.jsonl` and reads `state.json`, allowlisted artifacts, Bard drafts (`drafts/article-*.md`), and `.proc.lock`/`active-checkout.json` status badges without modifying quest files, acquiring locks, or coupling visual logic into the core CLI orchestrator.
+* **Live 16-Bit RPG Arena & Replay Battle:** Animates all 7 party roles (**Sage**, **Goldfish**, **Illusionist**, **Artificer**, **Gauntlet**, **Paladin**, **Bard**) and the **Monster / Boss** encounter across all 14 FSM states via Server-Sent Events (SSE), and supports stepping through historical `events.jsonl` logs in **Replay Battle** mode.
+* **Loopback-First Security Model:** Binds to `127.0.0.1:4173` by default, validates HTTP `Host` headers against DNS rebinding, enforces `GET`/`HEAD`-only routes with strict CSP headers, applies defense-in-depth secret redaction across API responses and artifact previews, and path-jails artifact previews to an explicit read-only allowlist (blocking `state.json`, baseline snapshots, and `artifacts/aborted-*/**` rollback archives). Pass `--open` to launch your browser automatically.
