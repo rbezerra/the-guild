@@ -35,6 +35,11 @@ export const CLI_PARSE_OPTIONS = {
     effort: { type: "string" },
     "grant-retries": { type: "string" },
     lang: { type: "string" },
+    port: { type: "string" },
+    host: { type: "string" },
+    quest: { type: "string" },
+    "poll-ms": { type: "string" },
+    open: { type: "boolean" },
   },
 };
 
@@ -58,6 +63,7 @@ export function formatHelpText() {
     "  guild quest status [<quest-id>]",
     "  guild quest abort <quest-id> [--to-base]",
     "  guild bard <quest-id> [--lang pt-BR|en] [--verbose]",
+    "  guild ui [--port <N>] [--host <addr>] [--quest <quest-id>] [--repo <name>] [--poll-ms <N>] [--open]",
     "",
     "Exit Codes:",
     "  0  Success / Checkpoint 1 or 2 pause",
@@ -120,6 +126,9 @@ export async function runGuildCli(argv = process.argv.slice(2), {
   stdin = process.stdin,
   stdout = process.stdout,
   stderr = process.stderr,
+  signalTarget = process,
+  openUrlFn,
+  onReady,
 } = {}) {
   let parsed;
   try {
@@ -136,6 +145,29 @@ export async function runGuildCli(argv = process.argv.slice(2), {
     return 0;
   }
 
+  const command = positionals[0];
+
+  // Route optional `guild ui` before attaching createSignalHandler so SIGINT/SIGTERM
+  // cleanly awaits observer server.stop() and exits with code 0 instead of 130.
+  if (command === "ui") {
+    try {
+      const { runObserverCommand } = await import("../src/observer/command.mjs");
+      const res = await runObserverCommand({
+        guildRoot,
+        values,
+        stdout,
+        stderr,
+        signalTarget,
+        ...(openUrlFn ? { openUrlFn } : {}),
+        ...(onReady ? { onReady } : {}),
+      });
+      return res.exitCode;
+    } catch (err) {
+      stderr.write(`Error: ${err?.message || String(err)}\n`);
+      return 1;
+    }
+  }
+
   const signalContext = {
     activePids: new Set(),
     activeQuestId: null,
@@ -148,7 +180,6 @@ export async function runGuildCli(argv = process.argv.slice(2), {
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
 
-  const command = positionals[0];
   try {
     if (command === "doctor") {
       const res = await runDoctorCommand({ guildRoot, values, stdout, stderr });

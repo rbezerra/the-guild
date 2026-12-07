@@ -12,6 +12,7 @@
     "guild": "./bin/guild.mjs"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "ui": "node bin/guild.mjs ui"
   }
 }
