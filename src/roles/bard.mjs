@@ -143,6 +143,11 @@ export async function runBard({
     ? redact(fs.readFileSync(specPath, "utf8").replace(/\r\n/g, "\n"), secretValues)
     : "_(No spec.md was generated before quest ended.)_";
 
+  const designPath = path.join(questDir, "design.md");
+  const designText = fs.existsSync(designPath)
+    ? redact(fs.readFileSync(designPath, "utf8").replace(/\r\n/g, "\n"), secretValues)
+    : "_(No Illusionist visual spec was generated for this quest.)_";
+
   const goldfishSummaryPath = path.join(questDir, "artifacts", "goldfish-summary.md");
   const goldfishSummaryText = fs.existsSync(goldfishSummaryPath)
     ? redact(fs.readFileSync(goldfishSummaryPath, "utf8").replace(/\r\n/g, "\n"), secretValues)
@@ -162,6 +167,7 @@ export async function runBard({
       LANG: lang,
       QUEST_ID: state.questId,
       SPEC_MD: specText,
+      DESIGN_MD: designText,
       GOLDFISH_SUMMARY: goldfishSummaryText,
       CHRONICLE_EVENTS: chronicleText,
       PR_INFO: prInfoText,

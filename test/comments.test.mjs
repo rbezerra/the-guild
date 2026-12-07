@@ -15,6 +15,7 @@ import {
   formatArtificerComment,
   formatGauntletComment,
   formatGoldfishComment,
+  formatIllusionistComment,
   formatOptionalDuration,
   formatPaladinComment,
   formatSageComment,
@@ -129,6 +130,48 @@ describe("core/comments formatters and helpers", () => {
     });
     assert.ok(reAudit.includes("### 🧙 Sage — Battle Plan Revised (Rev 3)"));
     assert.ok(reAudit.includes("lenses audited: combined"));
+
+    const toDesigning = formatSageComment({
+      questId: "q-12",
+      commentKey: "sage-rev1",
+      specRevision: 1,
+      mode: "initial",
+      specTitle: "UI Plan",
+      unresolvedCheckpoints: [],
+      lenses: ["combined"],
+      nextStage: "designing",
+    });
+    assert.ok(toDesigning.includes("Illusionist"));
+    assert.equal(toDesigning.includes("guild quest approve q-12"), false);
+  });
+
+  it("formats Illusionist comment with title fallback, unresolved checkpoints, optional duration, and marker", () => {
+    const ready = formatIllusionistComment({
+      questId: "q-5",
+      commentKey: "illusionist-rev1",
+      specRevision: 1,
+      designTitle: "Visual & UX Design Spec — Issue #5",
+      unresolvedCheckpoints: [],
+      durationMs: 3200,
+    });
+    assert.ok(ready.includes("### 🎨 Illusionist — Visual Spec Conjured (Rev 1)"));
+    assert.ok(ready.includes("Visual & UX Design Spec — Issue #5"));
+    assert.ok(ready.includes("0 unresolved — ready for `guild quest approve q-5`."));
+    assert.ok(ready.includes("Duration: 3.2s"));
+    assert.ok(ready.endsWith("<!-- guild-comment: q-5:illusionist-rev1 -->"));
+
+    const blocked = formatIllusionistComment({
+      questId: "q-5",
+      specRevision: 2,
+      designTitle: "   ",
+      unresolvedCheckpoints: ["- 🛑 Pick light or dark theme"],
+      durationMs: 0,
+    });
+    assert.ok(blocked.includes("### 🎨 Illusionist — Visual Spec Conjured (Rev 2)"));
+    assert.ok(blocked.includes("- **Visual Spec:** design.md"));
+    assert.ok(blocked.includes("1 unresolved — Dungeon Master resolution required in `design.md` before approval."));
+    assert.equal(blocked.includes("Duration:"), false);
+    assert.ok(blocked.endsWith("<!-- guild-comment: q-5:illusionist-rev2 -->"));
   });
 
   it("formats Artificer comment with empty summary fallback, safe dynamic fencing, and file list capping", () => {

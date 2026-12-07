@@ -431,7 +431,8 @@ export async function pushBranch(repoPath, branchName, expectedSquashedSha, opts
 }
 
 /**
- * Asserts the repository has an empty `git status --porcelain` and `HEAD === expectedHeadSha`.
+ * Asserts the repository has an empty `git status --porcelain`, `HEAD === expectedHeadSha`,
+ * and (when `opts.preIgnoredSet` is provided) no newly created ignored files.
  */
 export async function assertUnchangedRepo(repoPath, expectedHeadSha, opts = {}) {
   const headSha = await getHeadSha(repoPath, opts);
@@ -457,6 +458,20 @@ export async function assertUnchangedRepo(repoPath, expectedHeadSha, opts = {}) 
       "REPO_MUTATION_VIOLATION",
       { expectedHeadSha, actualHeadSha: headSha, files }
     );
+  }
+
+  if (opts?.preIgnoredSet instanceof Set) {
+    const postIgnoredSet = await snapshotIgnoredFiles(repoPath, opts);
+    const newIgnored = [...postIgnoredSet]
+      .filter((p) => !isPreIgnored(p, opts.preIgnoredSet))
+      .sort();
+    if (newIgnored.length > 0) {
+      throw createGitError(
+        `Read-only repository check failed: newly created ignored file(s) detected (${newIgnored.join(", ")}).`,
+        "REPO_MUTATION_VIOLATION",
+        { expectedHeadSha, actualHeadSha: headSha, files: newIgnored }
+      );
+    }
   }
 
   return { ok: true, headSha };

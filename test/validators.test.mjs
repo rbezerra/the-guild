@@ -63,6 +63,7 @@ test("exported default constants match specification", () => {
   assert.deepEqual(ALLOWED_LENSES, ["zoom-out", "design", "readiness", "combined"]);
   assert.deepEqual(DEFAULT_RETRY_LIMITS, {
     spec: 5,
+    illusionist: 3,
     gauntlet: 3,
     paladin: 2,
     maxArtificerAttempts: 5,
@@ -70,6 +71,7 @@ test("exported default constants match specification", () => {
   assert.deepEqual(DEFAULT_TIMEOUTS_SEC, {
     sage: 300,
     goldfish: 240,
+    illusionist: 300,
     artificer: 600,
     paladin: 240,
     gauntlet: 300,
@@ -84,6 +86,7 @@ test("validateManifest injects built-in defaults and normalizes commands", () =>
   assert.deepEqual(res.value.protectedPaths, DEFAULT_PROTECTED_PATHS);
   assert.deepEqual(res.value.defaultLenses, DEFAULT_LENSES);
   assert.equal(res.value.paladinEnabled, false);
+  assert.equal(res.value.illusionistEnabled, false);
   assert.equal(res.value.issueComments, true);
   assert.deepEqual(res.value.testFilePatterns, DEFAULT_TEST_FILE_PATTERNS);
   assert.deepEqual(res.value.retryLimits, DEFAULT_RETRY_LIMITS);
@@ -105,10 +108,11 @@ test("validateManifest accepts optional fields, partial maps, and preflightCmd",
     minimalManifest({
       defaultLenses: ["combined"],
       paladinEnabled: true,
+      illusionistEnabled: true,
       issueComments: false,
       contextFiles: ["AGENTS.md"],
-      retryLimits: { gauntlet: 4 },
-      timeoutsSec: { artificer: 900 },
+      retryLimits: { gauntlet: 4, illusionist: 2 },
+      timeoutsSec: { artificer: 900, illusionist: 180 },
       gauntlet: {
         preflightCmd: ["docker", "info"],
         commands: [
@@ -125,9 +129,11 @@ test("validateManifest accepts optional fields, partial maps, and preflightCmd",
   assert.equal(res.ok, true);
   assert.deepEqual(res.value.defaultLenses, ["combined"]);
   assert.equal(res.value.paladinEnabled, true);
+  assert.equal(res.value.illusionistEnabled, true);
   assert.equal(res.value.issueComments, false);
   assert.deepEqual(res.value.retryLimits, {
     spec: 5,
+    illusionist: 2,
     gauntlet: 4,
     paladin: 2,
     maxArtificerAttempts: 5,
@@ -135,6 +141,7 @@ test("validateManifest accepts optional fields, partial maps, and preflightCmd",
   assert.deepEqual(res.value.timeoutsSec, {
     sage: 300,
     goldfish: 240,
+    illusionist: 180,
     artificer: 900,
     paladin: 240,
     gauntlet: 300,
@@ -158,9 +165,10 @@ test("validateManifest rejects invalid fields with SCHEMA_VIOLATION", () => {
     commitStyle: "squash",
     defaultLenses: ["unknown"],
     paladinEnabled: "yes",
+    illusionistEnabled: "yes",
     issueComments: "no",
-    retryLimits: { gauntlet: -1 },
-    timeoutsSec: { sage: 0 },
+    retryLimits: { gauntlet: -1, illusionist: -2 },
+    timeoutsSec: { sage: 0, illusionist: 0 },
     gauntlet: {
       preflightCmd: [],
       commands: [{ name: "", cmd: [] }],
@@ -176,9 +184,12 @@ test("validateManifest rejects invalid fields with SCHEMA_VIOLATION", () => {
   assert.ok(paths.has("$.commitStyle"));
   assert.ok(paths.has("$.defaultLenses[0]"));
   assert.ok(paths.has("$.paladinEnabled"));
+  assert.ok(paths.has("$.illusionistEnabled"));
   assert.ok(paths.has("$.issueComments"));
   assert.ok(paths.has("$.retryLimits.gauntlet"));
+  assert.ok(paths.has("$.retryLimits.illusionist"));
   assert.ok(paths.has("$.timeoutsSec.sage"));
+  assert.ok(paths.has("$.timeoutsSec.illusionist"));
   assert.ok(paths.has("$.gauntlet.preflightCmd"));
   assert.ok(paths.has("$.gauntlet.commands[0].name"));
   assert.ok(paths.has("$.gauntlet.commands[0].cmd"));

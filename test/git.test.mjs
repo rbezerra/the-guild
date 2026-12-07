@@ -259,6 +259,32 @@ describe("read-only and write-scoped security/boundary audits", () => {
     });
   });
 
+  it("assertUnchangedRepo detects newly created gitignored files when preIgnoredSet is provided", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const headSha = await getHeadSha(repoDir, opts);
+
+    // Pre-existing ignored file before snapshot
+    fs.writeFileSync(path.join(repoDir, "preexisting.log"), "existing\n", "utf8");
+    const preIgnoredSet = await snapshotIgnoredFiles(repoDir, opts);
+    assert.equal(preIgnoredSet.has("preexisting.log"), true);
+
+    // Passes when only pre-existing ignored file exists
+    const okRes = await assertUnchangedRepo(repoDir, headSha, { ...opts, preIgnoredSet });
+    assert.equal(okRes.ok, true);
+
+    // Newly created gitignored file (.env) passes without preIgnoredSet (backward-compatible)
+    fs.writeFileSync(path.join(repoDir, ".env"), "SECRET=leaked\n", "utf8");
+    const legacyRes = await assertUnchangedRepo(repoDir, headSha, opts);
+    assert.equal(legacyRes.ok, true);
+
+    // Newly created gitignored file fails with REPO_MUTATION_VIOLATION when preIgnoredSet is provided
+    await assert.rejects(
+      () => assertUnchangedRepo(repoDir, headSha, { ...opts, preIgnoredSet }),
+      (err) => err.code === "REPO_MUTATION_VIOLATION" && err.files.includes(".env")
+    );
+  });
+
   it("blocks protected paths (including :(glob,icase) api/Dockerfile.dev), unauthorized commits, secrets, and zero-diff while exempting .env.example", async () => {
     const { repoDir, guildRoot } = createRepoWithRemote();
     const opts = { guildRoot };

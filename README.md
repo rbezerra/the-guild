@@ -21,6 +21,7 @@
 | **Monster / Boss** | GitHub Issue | Unit of work; each execution is a **Quest** |
 | **Sage** | Analyst (EGM Drafter/Synthesizer) | Read-only LLM role producing/revising `spec.md` |
 | **Goldfish** | Fresh-Context Spec Reviewer | Read-only isolated OS subprocesses auditing `spec.draft.md` per lens |
+| **Illusionist** | UI/UX & Visual Spec Designer *(opt-in)* | Read-only LLM role (`--with-illusionist` or `illusionistEnabled`) producing validated `design.md` wireframes & visual specs before Checkpoint 1 |
 | **Artificer** | Developer | Sandboxed workspace-edit LLM role editing code and tests |
 | **Gauntlet** | Automated QA Gate | Deterministic host runner executing manifest verification commands |
 | **Paladin** | Pre-PR Reviewer *(opt-in)* | Read-only LLM role (`--with-paladin`) emitting structured JSON verdict |
@@ -28,13 +29,13 @@
 
 ## Configuration
 
-* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits`, `timeoutsSec`, and `gauntlet` commands without machine-local paths.
+* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `illusionistEnabled`, `paladinEnabled`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits` (including `retryLimits.illusionist`, default `3`), `timeoutsSec` (including `timeoutsSec.illusionist`, default `300`), and `gauntlet` commands without machine-local paths.
 * **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, adapter binary overrides, and `secretEnvVars`.
 
 ## CLI Subcommands
 
 * `guild doctor [--repo <path-or-name> | --config <path>] [--verbose]`
-* `guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-paladin] [--adapter <name>] [--model <name>] [--effort <level>] [--verbose]`
+* `guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--adapter <name>] [--model <name>] [--effort <level>] [--verbose]`
 * `guild quest revise <quest-id> [--re-audit] [--verbose]`
 * `guild quest approve <quest-id> [--with-paladin] [--allow-open-checkpoints] [--force] [--verbose]`
 * `guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--verbose]`
@@ -51,5 +52,5 @@
 
 ## Human Checkpoints
 
-1. **Checkpoint 1 (Local Spec Review):** Inspect `quests/<repo-slug>/issue-<N>/<quest-id>/spec.md` in your editor, optionally run `guild quest revise <quest-id>`, and advance with `guild quest approve <quest-id>`.
+1. **Checkpoint 1 (Local Spec & Visual Design Review):** Inspect `quests/<repo-slug>/issue-<N>/<quest-id>/spec.md` (and `design.md` when Illusionist is enabled) in your editor, optionally run `guild quest revise <quest-id>`, and advance with `guild quest approve <quest-id>`.
 2. **Checkpoint 2 (GitHub PR Review):** Inspect the opened Pull Request on GitHub, verify Gauntlet summary and modified test list, and merge manually. Run `guild quest resume <quest-id>` later to sync terminal PR state before running `guild bard <quest-id>`.

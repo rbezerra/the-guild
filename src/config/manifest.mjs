@@ -213,6 +213,11 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
       ? cliOverrides.paladinEnabled
       : cliOverrides.withPaladin;
 
+  const cliIllusionist =
+    cliOverrides.illusionistEnabled !== undefined
+      ? cliOverrides.illusionistEnabled
+      : cliOverrides.withIllusionist;
+
   const cliLensesRaw =
     cliOverrides.lenses !== undefined
       ? cliOverrides.lenses
@@ -224,6 +229,9 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
   const effort = resolveSetting(cliOverrides.effort, localConfig.effort, undefined, null);
   const paladinEnabled = Boolean(
     resolveSetting(cliPaladin, localConfig.paladinEnabled, manifest.paladinEnabled, false)
+  );
+  const illusionistEnabled = Boolean(
+    resolveSetting(cliIllusionist, undefined, manifest.illusionistEnabled, false)
   );
   const issueComments = Boolean(
     resolveSetting(cliOverrides.issueComments, undefined, manifest.issueComments, true)
@@ -250,6 +258,7 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     model,
     effort,
     paladinEnabled,
+    illusionistEnabled,
     issueComments,
     defaultLenses: [...lenses],
     lenses: [...lenses],

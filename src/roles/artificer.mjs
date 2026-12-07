@@ -100,6 +100,10 @@ export async function runArtificerAttempt({
   );
   const contextPackText = fs.readFileSync(contextPackInfo.absPath, "utf8").replace(/\r\n/g, "\n");
   const specText = fs.readFileSync(path.join(questDir, "spec.md"), "utf8").replace(/\r\n/g, "\n");
+  const designPath = path.join(questDir, "design.md");
+  const designText = fs.existsSync(designPath)
+    ? fs.readFileSync(designPath, "utf8").replace(/\r\n/g, "\n")
+    : "None (Illusionist stage was not enabled for this quest).";
 
   const preIgnoredSet = await snapshotIgnoredFiles(repoPath, gitOpts);
 
@@ -115,6 +119,7 @@ export async function runArtificerAttempt({
       ATTEMPT: String(attempt),
       BRANCH_NAME: state.branchName,
       SPEC_MD: specText,
+      DESIGN_MD: designText,
       CONTEXT_PACK: contextPackText,
       FEEDBACK: feedbackText,
     }
@@ -184,7 +189,7 @@ export async function runArtificerAttempt({
   } catch (auditErr) {
     if (auditErr?.code === "ZERO_DIFF") {
       if (!state.retryCounts || typeof state.retryCounts !== "object") {
-        state.retryCounts = { spec: 0, gauntlet: 0, paladin: 0, artificerAttempts: 0 };
+        state.retryCounts = { spec: 0, illusionist: 0, gauntlet: 0, paladin: 0, artificerAttempts: 0 };
       }
       state.retryCounts.artificerAttempts = attempt;
       state.updatedAt = new Date().toISOString();
@@ -228,7 +233,7 @@ export async function runArtificerAttempt({
   );
 
   if (!state.retryCounts || typeof state.retryCounts !== "object") {
-    state.retryCounts = { spec: 0, gauntlet: 0, paladin: 0, artificerAttempts: 0 };
+    state.retryCounts = { spec: 0, illusionist: 0, gauntlet: 0, paladin: 0, artificerAttempts: 0 };
   }
   state.lastCheckpointSha = checkpointSha;
   state.retryCounts.artificerAttempts = attempt;
