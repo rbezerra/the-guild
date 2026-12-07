@@ -143,6 +143,7 @@ export async function runSagePhase({
   repoPath,
   gitGlobalArgs = [],
   mode = "initial",
+  nextState = "AWAITING_SPEC_APPROVAL",
   invokeAdapter,
   secretValues = [],
   persistState,
@@ -280,7 +281,7 @@ export async function runSagePhase({
       }
 
       if (!state.retryCounts || typeof state.retryCounts !== "object") {
-        state.retryCounts = { spec: 0, gauntlet: 0, paladin: 0, artificerAttempts: 0 };
+        state.retryCounts = { spec: 0, illusionist: 0, gauntlet: 0, paladin: 0, artificerAttempts: 0 };
       }
       const nextRetryCount = (state.retryCounts.spec ?? 0) + 1;
       state.retryCounts.spec = nextRetryCount;
@@ -476,7 +477,7 @@ export async function runSagePhase({
           questId: state.questId,
           eventType: mode === "initial" ? "spec_ready" : "spec_revised",
           fromState: "ANALYZING",
-          toState: "AWAITING_SPEC_APPROVAL",
+          toState: nextState,
           actor: "sage",
           adapter: state.adapter ?? null,
           attempt: Number(rev),
@@ -628,7 +629,7 @@ export async function runSagePhase({
               questId: state.questId,
               eventType: "spec_revised",
               fromState: "ANALYZING",
-              toState: "AWAITING_SPEC_APPROVAL",
+              toState: nextState,
               actor: "sage",
               adapter: state.adapter ?? null,
               attempt: Number(rev),

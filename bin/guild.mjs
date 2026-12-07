@@ -17,6 +17,7 @@ export const CLI_PARSE_OPTIONS = {
   allowPositionals: true,
   options: {
     "with-paladin": { type: "boolean" },
+    "with-illusionist": { type: "boolean" },
     "no-comments": { type: "boolean" },
     "re-audit": { type: "boolean" },
     "allow-open-checkpoints": { type: "boolean" },
@@ -50,7 +51,7 @@ export function formatHelpText() {
     "",
     "Usage:",
     "  guild doctor [--repo <path-or-name> | --config <path>] [--verbose]",
-    "  guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-paladin] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--verbose]",
+    "  guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--verbose]",
     "  guild quest revise <quest-id> [--re-audit] [--no-comments] [--verbose]",
     "  guild quest approve <quest-id> [--with-paladin] [--no-comments] [--allow-open-checkpoints] [--force] [--verbose]",
     "  guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--no-comments] [--verbose]",

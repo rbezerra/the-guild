@@ -32,6 +32,7 @@ export const ALLOWED_LENSES = Object.freeze([
 
 export const DEFAULT_RETRY_LIMITS = Object.freeze({
   spec: 5,
+  illusionist: 3,
   gauntlet: 3,
   paladin: 2,
   maxArtificerAttempts: 5,
@@ -40,6 +41,7 @@ export const DEFAULT_RETRY_LIMITS = Object.freeze({
 export const DEFAULT_TIMEOUTS_SEC = Object.freeze({
   sage: 300,
   goldfish: 240,
+  illusionist: 300,
   artificer: 600,
   paladin: 240,
   gauntlet: 300,
@@ -209,6 +211,15 @@ export function validateManifest(obj) {
     }
   }
 
+  let illusionistEnabled = false;
+  if (obj.illusionistEnabled !== undefined) {
+    if (typeof obj.illusionistEnabled !== "boolean") {
+      errors.push({ path: "$.illusionistEnabled", message: "must be a boolean" });
+    } else {
+      illusionistEnabled = obj.illusionistEnabled;
+    }
+  }
+
   let issueComments = true;
   if (obj.issueComments !== undefined) {
     if (typeof obj.issueComments !== "boolean") {
@@ -312,6 +323,7 @@ export function validateManifest(obj) {
       commitStyle: "conventional",
       defaultLenses,
       paladinEnabled,
+      illusionistEnabled,
       issueComments,
       contextFiles,
       contextExcludeDirs,

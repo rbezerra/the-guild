@@ -6,6 +6,7 @@ import {
   formatArtificerComment,
   formatGauntletComment,
   formatGoldfishComment,
+  formatIllusionistComment,
   formatPaladinComment,
   formatSageComment,
   postPersonaComment,
@@ -53,6 +54,7 @@ import {
 } from "../core/store.mjs";
 import { extractFirstH1Heading, findUnresolvedCheckpoints } from "../core/validators.mjs";
 import { runArtificerAttempt } from "../roles/artificer.mjs";
+import { runIllusionistDesign } from "../roles/illusionist.mjs";
 import { runPaladinReview } from "../roles/paladin.mjs";
 import { runSagePhase } from "../roles/sage.mjs";
 
@@ -62,6 +64,7 @@ const RATE_LIMIT_MAX_TOTAL_MS = 60000;
 
 const ACTIVE_STATES = new Set([
   "ANALYZING",
+  "DESIGNING",
   "IMPLEMENTING",
   "GAUNTLET",
   "PALADIN",
@@ -97,6 +100,7 @@ function createCodeError(message, code, extra = {}) {
 function hasRetryBudget(state, manifest, key) {
   const limitMap = {
     spec: manifest.retryLimits.spec,
+    illusionist: manifest.retryLimits.illusionist,
     gauntlet: manifest.retryLimits.gauntlet,
     paladin: manifest.retryLimits.paladin,
     artificerAttempts: manifest.retryLimits.maxArtificerAttempts,
@@ -1184,7 +1188,7 @@ async function runExecutionLoop({
   }
 }
 
-async function runAnalyzingAndHandleOutcome({
+async function runDesigningAndHandleOutcome({
   guildRoot,
   questDir,
   state,
@@ -1192,7 +1196,7 @@ async function runAnalyzingAndHandleOutcome({
   localConfig,
   effective,
   repoPath,
-  mode,
+  designFeedback = "",
   secretValues,
   persistState,
   recordEvent,
@@ -1219,6 +1223,155 @@ async function runAnalyzingAndHandleOutcome({
     sleepFn,
     onVerboseLine,
   });
+
+  const headSha = await getHeadSha(repoPath, gitOpts);
+  const designRes = await runIllusionistDesign({
+    guildRoot,
+    questDir,
+    state,
+    manifest,
+    repoPath,
+    gitGlobalArgs: effective.gitGlobalArgs,
+    designFeedback,
+    invokeAdapter,
+    secretValues,
+    persistState,
+    recordEvent,
+  });
+
+  if (designRes.ok) {
+    const specPath = path.join(questDir, "spec.md");
+    const baselinePath = path.join(questDir, "spec.baseline.md");
+    const specText = fs.existsSync(specPath)
+      ? fs.readFileSync(specPath, "utf8").replace(/\r\n/g, "\n")
+      : "";
+    const specUnresolved = specText ? findUnresolvedCheckpoints(specText) : [];
+    const designUnresolved = designRes.unresolvedCheckpoints ?? [];
+    const unresolvedCheckpoints = [...specUnresolved, ...designUnresolved];
+
+    state.state = "AWAITING_SPEC_APPROVAL";
+    state.interruptedState = null;
+    persistState(state);
+
+    const illusionistCommentKey = `illusionist-rev${state.specRevision}`;
+    await postPersonaComment({
+      questDir,
+      state,
+      repoPath,
+      gh,
+      ghOpts,
+      commentKey: illusionistCommentKey,
+      role: "illusionist",
+      body: formatIllusionistComment({
+        questId: state.questId,
+        commentKey: illusionistCommentKey,
+        specRevision: state.specRevision,
+        designTitle: extractFirstH1Heading(designRes.designMarkdown),
+        unresolvedCheckpoints: designUnresolved,
+        durationMs: designRes.durationMs,
+      }),
+      secretValues,
+      persistState,
+      enabled: commentsEnabled,
+      onWarning: verboseCb,
+    });
+
+    return {
+      ok: true,
+      questId: state.questId,
+      questDir,
+      state,
+      specPath,
+      baselinePath,
+      designPath: designRes.designPath,
+      designBaselinePath: designRes.baselinePath,
+      unresolvedCheckpoints,
+    };
+  }
+
+  const targetState = designRes.pauseOrBlock === "PAUSED_QUOTA" ? "PAUSED_QUOTA" : "BLOCKED_DM";
+  state.interruptedState = "DESIGNING";
+  state.state = targetState;
+  state.escalation = {
+    reason: designRes.reason || `Illusionist design failed (${targetState})`,
+    failedState: "DESIGNING",
+    summary: designRes.reason || `Illusionist design failed (${targetState})`,
+    archiveDir: designRes.archivedDir ?? null,
+    occurredAt: new Date().toISOString(),
+  };
+  persistState(state);
+  recordEvent({
+    questId: state.questId,
+    eventType: targetState === "PAUSED_QUOTA" ? "quest_paused" : "quest_blocked",
+    fromState: "DESIGNING",
+    toState: targetState,
+    actor: "guild",
+    adapter: state.adapter,
+    status: "fail",
+    gitShaBefore: headSha,
+    gitShaAfter: headSha,
+    summary: state.escalation.reason,
+  });
+  return {
+    ok: false,
+    questId: state.questId,
+    questDir,
+    state,
+    pauseOrBlock: targetState,
+    reason: state.escalation.reason,
+  };
+}
+
+async function runAnalyzingAndHandleOutcome({
+  guildRoot,
+  questDir,
+  state,
+  manifest,
+  localConfig,
+  effective,
+  repoPath,
+  mode,
+  runIllusionist,
+  designFeedback = "",
+  secretValues,
+  persistState,
+  recordEvent,
+  gitOpts,
+  gh,
+  ghOpts = {},
+  commentsEnabled = true,
+  sleepFn,
+  verbose,
+  onVerboseLine,
+}) {
+  const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
+  const invokeAdapter = createRateLimitedRunner({
+    guildRoot,
+    questDir,
+    state,
+    manifest,
+    localConfig,
+    adapterName: state.adapter,
+    model: state.model,
+    effort: state.effort,
+    secretValues,
+    verbose,
+    sleepFn,
+    onVerboseLine,
+  });
+
+  const revKey = String(state.specRevision ?? 1);
+  if (!state.substeps || typeof state.substeps !== "object") {
+    state.substeps = {};
+  }
+  if (!state.substeps[revKey] || typeof state.substeps[revKey] !== "object") {
+    state.substeps[revKey] = { mode, lenses: {} };
+  }
+  const shouldRunIllusionist = Boolean(
+    state.substeps[revKey].runIllusionist ?? (runIllusionist ?? state.illusionistEnabled)
+  );
+  state.substeps[revKey].runIllusionist = shouldRunIllusionist;
+  persistState(state);
 
   const onPersonaComplete = async (payload) => {
     if (payload?.role !== "goldfish") {
@@ -1257,6 +1410,7 @@ async function runAnalyzingAndHandleOutcome({
     repoPath,
     gitGlobalArgs: effective.gitGlobalArgs,
     mode,
+    nextState: shouldRunIllusionist ? "DESIGNING" : "AWAITING_SPEC_APPROVAL",
     invokeAdapter,
     secretValues,
     persistState,
@@ -1265,6 +1419,59 @@ async function runAnalyzingAndHandleOutcome({
   });
 
   if (sageRes.ok) {
+    if (shouldRunIllusionist) {
+      state.state = "DESIGNING";
+      state.interruptedState = null;
+      persistState(state);
+
+      const sageCommentKey = `sage-rev${state.specRevision}`;
+      await postPersonaComment({
+        questDir,
+        state,
+        repoPath,
+        gh,
+        ghOpts,
+        commentKey: sageCommentKey,
+        role: "sage",
+        body: formatSageComment({
+          questId: state.questId,
+          commentKey: sageCommentKey,
+          specRevision: state.specRevision,
+          mode,
+          specTitle: extractFirstH1Heading(sageRes.specMarkdown),
+          unresolvedCheckpoints: sageRes.unresolvedCheckpoints ?? [],
+          lenses: mode === "revise" ? [] : (state.lenses ?? []),
+          nextStage: "designing",
+          durationMs: sageRes.durationMs,
+        }),
+        secretValues,
+        persistState,
+        enabled: commentsEnabled,
+        onWarning: verboseCb,
+      });
+
+      return await runDesigningAndHandleOutcome({
+        guildRoot,
+        questDir,
+        state,
+        manifest,
+        localConfig,
+        effective,
+        repoPath,
+        designFeedback,
+        secretValues,
+        persistState,
+        recordEvent,
+        gitOpts,
+        gh,
+        ghOpts,
+        commentsEnabled,
+        sleepFn,
+        verbose,
+        onVerboseLine,
+      });
+    }
+
     state.state = "AWAITING_SPEC_APPROVAL";
     state.interruptedState = null;
     persistState(state);
@@ -1349,6 +1556,7 @@ export async function startQuest({
   lenses,
   branch,
   withPaladin,
+  withIllusionist,
   comments,
   adapter,
   model,
@@ -1372,6 +1580,7 @@ export async function startQuest({
     effort,
     branch,
     ...(withPaladin !== undefined ? { withPaladin } : {}),
+    ...(withIllusionist !== undefined ? { withIllusionist } : {}),
     ...(comments !== undefined ? { issueComments: comments } : {}),
     ...(lenses !== undefined ? { lenses } : {}),
   };
@@ -1451,6 +1660,7 @@ export async function startQuest({
       model: effective.model,
       effort: effective.effort,
       paladinEnabled: effective.paladinEnabled,
+      illusionistEnabled: effective.illusionistEnabled,
       lenses: selectedLenses,
       baseBranch: effective.baseBranch,
       branchName,
@@ -1470,6 +1680,11 @@ export async function startQuest({
       await ensureFreshContextPack(questDir, repoPath, manifest, issueSnapshot, secretValues);
       const headSha = await getHeadSha(repoPath, gitOpts);
 
+      state.substeps["1"] = {
+        mode: "initial",
+        runIllusionist: Boolean(state.illusionistEnabled),
+        lenses: {},
+      };
       state.state = "ANALYZING";
       persistState(state);
       recordEvent({
@@ -1495,6 +1710,7 @@ export async function startQuest({
         effective,
         repoPath,
         mode: "initial",
+        runIllusionist: Boolean(state.illusionistEnabled),
         secretValues,
         persistState,
         recordEvent,
@@ -1565,6 +1781,7 @@ export async function reviseSpec({
       model: state.model,
       effort: state.effort,
       withPaladin: state.paladinEnabled,
+      withIllusionist: Boolean(state.illusionistEnabled),
       ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
     },
@@ -1607,26 +1824,128 @@ export async function reviseSpec({
     };
     const commentsEnabled = !offline && effective.issueComments !== false;
 
-    const diffText = await diffFilesNoIndex(baselinePath, specPath, gitOpts);
-    if (diffText.trim().length === 0) {
+    const specDiff = await diffFilesNoIndex(baselinePath, specPath, gitOpts);
+    const designPath = path.join(questDir, "design.md");
+    const designBaselinePath = path.join(questDir, "design.baseline.md");
+    let designDiff = "";
+    if (
+      Boolean(state.illusionistEnabled) &&
+      fs.existsSync(designPath) &&
+      fs.existsSync(designBaselinePath)
+    ) {
+      designDiff = await diffFilesNoIndex(designBaselinePath, designPath, gitOpts);
+    }
+
+    const hasSpecDiff = specDiff.trim().length > 0;
+    const hasDesignDiff = designDiff.trim().length > 0;
+    if (!hasSpecDiff && !hasDesignDiff) {
       throw createCodeError(
-        "No changes detected between spec.baseline.md and spec.md; edit spec.md before running revise.",
+        Boolean(state.illusionistEnabled)
+          ? "No changes detected in spec.md or design.md; edit spec.md and/or design.md before running revise."
+          : "No changes detected between spec.baseline.md and spec.md; edit spec.md before running revise.",
         "ZERO_SPEC_DIFF"
       );
     }
 
     const prevRevision = state.specRevision;
-    const dmEditedRaw = fs.readFileSync(specPath, "utf8");
-    const archivedInfo = writeArtifact(questDir, `artifacts/spec-rev-${prevRevision}.md`, dmEditedRaw);
-    writeArtifact(questDir, "artifacts/spec-diff.patch", diffText);
+    let archivedSpecInfo = null;
+    if (hasSpecDiff) {
+      const dmEditedRaw = fs.readFileSync(specPath, "utf8");
+      archivedSpecInfo = writeArtifact(questDir, `artifacts/spec-rev-${prevRevision}.md`, dmEditedRaw);
+      writeArtifact(questDir, "artifacts/spec-diff.patch", specDiff);
+    }
+
+    let archivedDesignInfo = null;
+    const designDiffRelPath = "artifacts/design-diff.patch";
+    if (hasDesignDiff) {
+      const dmEditedDesignRaw = fs.readFileSync(designPath, "utf8");
+      archivedDesignInfo = writeArtifact(
+        questDir,
+        `artifacts/design-rev-${prevRevision}.md`,
+        dmEditedDesignRaw
+      );
+      writeArtifact(questDir, designDiffRelPath, designDiff);
+    } else {
+      const staleDesignDiffPath = path.join(questDir, designDiffRelPath);
+      if (fs.existsSync(staleDesignDiffPath)) {
+        fs.rmSync(staleDesignDiffPath, { force: true });
+      }
+    }
 
     const { persistState, recordEvent } = makePersister(questDir, secretValues, signalContext);
     state.specRevision = prevRevision + 1;
-    const mode = reAudit ? "re_audit" : "revise";
+    const revKey = String(state.specRevision);
+    if (!state.substeps || typeof state.substeps !== "object") {
+      state.substeps = {};
+    }
 
     await ensureFreshContextPack(questDir, repoPath, manifest, state.issueSnapshot, secretValues);
     const headSha = await getHeadSha(repoPath, gitOpts);
 
+    if (!hasSpecDiff && hasDesignDiff) {
+      const mode = "design_only";
+      state.substeps[revKey] = {
+        mode,
+        runIllusionist: true,
+        lenses: {},
+      };
+      state.state = "DESIGNING";
+      persistState(state);
+      recordEvent({
+        questId,
+        eventType: "spec_revised",
+        fromState: "AWAITING_SPEC_APPROVAL",
+        toState: "DESIGNING",
+        actor: "dm",
+        adapter: state.adapter,
+        status: "ok",
+        gitShaBefore: headSha,
+        gitShaAfter: headSha,
+        summary: `DM requested visual design revision ${state.specRevision} (mode=${mode})`,
+        artifactRefs: [
+          { name: "archived_design", path: archivedDesignInfo.path, sha256: archivedDesignInfo.sha256 },
+        ],
+      });
+
+      const outcome = await runDesigningAndHandleOutcome({
+        guildRoot,
+        questDir,
+        state,
+        manifest,
+        localConfig,
+        effective,
+        repoPath,
+        secretValues,
+        persistState,
+        recordEvent,
+        gitOpts,
+        gh,
+        ghOpts,
+        commentsEnabled,
+        sleepFn,
+        verbose,
+        onVerboseLine,
+      });
+
+      if (!outcome.ok) {
+        return outcome;
+      }
+
+      const designDiffSummary = await diffFilesNoIndex(archivedDesignInfo.absPath, designPath, gitOpts);
+      return {
+        ...outcome,
+        archivedDesignPath: archivedDesignInfo.absPath,
+        designDiffSummary,
+      };
+    }
+
+    const mode = reAudit ? "re_audit" : "revise";
+    const runIllusionist = Boolean(state.illusionistEnabled);
+    state.substeps[revKey] = {
+      mode,
+      runIllusionist,
+      lenses: {},
+    };
     state.state = "ANALYZING";
     persistState(state);
     recordEvent({
@@ -1640,7 +1959,12 @@ export async function reviseSpec({
       gitShaBefore: headSha,
       gitShaAfter: headSha,
       summary: `DM requested spec revision ${state.specRevision} (mode=${mode})`,
-      artifactRefs: [{ name: "archived_spec", path: archivedInfo.path, sha256: archivedInfo.sha256 }],
+      artifactRefs: [
+        { name: "archived_spec", path: archivedSpecInfo.path, sha256: archivedSpecInfo.sha256 },
+        ...(archivedDesignInfo
+          ? [{ name: "archived_design", path: archivedDesignInfo.path, sha256: archivedDesignInfo.sha256 }]
+          : []),
+      ],
     });
 
     const outcome = await runAnalyzingAndHandleOutcome({
@@ -1652,6 +1976,7 @@ export async function reviseSpec({
       effective,
       repoPath,
       mode,
+      runIllusionist,
       secretValues,
       persistState,
       recordEvent,
@@ -1668,11 +1993,17 @@ export async function reviseSpec({
       return outcome;
     }
 
-    const diffSummary = await diffFilesNoIndex(archivedInfo.absPath, specPath, gitOpts);
+    const diffSummary = await diffFilesNoIndex(archivedSpecInfo.absPath, specPath, gitOpts);
+    let designDiffSummary;
+    if (archivedDesignInfo && fs.existsSync(designPath)) {
+      designDiffSummary = await diffFilesNoIndex(archivedDesignInfo.absPath, designPath, gitOpts);
+    }
     return {
       ...outcome,
-      archivedSpecPath: archivedInfo.absPath,
+      archivedSpecPath: archivedSpecInfo.absPath,
       diffSummary,
+      ...(archivedDesignInfo ? { archivedDesignPath: archivedDesignInfo.absPath } : {}),
+      ...(designDiffSummary !== undefined ? { designDiffSummary } : {}),
     };
   } finally {
     procLock.release();
@@ -1716,6 +2047,7 @@ export async function approveSpec({
       model: state.model,
       effort: state.effort,
       withPaladin: state.paladinEnabled,
+      withIllusionist: Boolean(state.illusionistEnabled),
       ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
     },
@@ -1742,6 +2074,17 @@ export async function approveSpec({
       throw createCodeError("Missing spec.md in quest directory.", "MISSING_SPEC");
     }
 
+    const illusionistActive = Boolean(state.illusionistEnabled);
+    const designPath = path.join(questDir, "design.md");
+    const designBaselinePath = path.join(questDir, "design.baseline.md");
+    let designNormalized = null;
+    if (illusionistActive) {
+      if (!fs.existsSync(designPath)) {
+        throw createCodeError("Missing design.md in quest directory.", "MISSING_DESIGN");
+      }
+      designNormalized = fs.readFileSync(designPath, "utf8").replace(/\r\n/g, "\n");
+    }
+
     const secretValues = collectSecretValues(process.env, effective.secretEnvVars);
     const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
     const gitOpts = {
@@ -1760,12 +2103,21 @@ export async function approveSpec({
     const rawSpec = fs.readFileSync(specPath, "utf8");
     const specNormalized = rawSpec.replace(/\r\n/g, "\n");
 
-    const unresolved = findUnresolvedCheckpoints(specNormalized);
+    const specUnresolved = findUnresolvedCheckpoints(specNormalized);
+    const designUnresolved =
+      designNormalized !== null ? findUnresolvedCheckpoints(designNormalized) : [];
+    const unresolved = [...specUnresolved, ...designUnresolved];
     if (unresolved.length > 0 && !allowOpenCheckpoints) {
+      const sourceLabel =
+        specUnresolved.length > 0 && designUnresolved.length > 0
+          ? "spec.md and design.md"
+          : designUnresolved.length > 0
+            ? "design.md"
+            : "spec.md";
       throw createCodeError(
-        `Unresolved 🛑 decision checkpoint(s) in spec.md (${unresolved.length}):\n${unresolved.join("\n")}\nResolve them or pass --allow-open-checkpoints.`,
+        `Unresolved 🛑 decision checkpoint(s) in ${sourceLabel} (${unresolved.length}):\n${unresolved.join("\n")}\nResolve them or pass --allow-open-checkpoints.`,
         "UNRESOLVED_CHECKPOINTS",
-        { unresolved }
+        { unresolved, specUnresolved, designUnresolved }
       );
     }
 
@@ -1801,6 +2153,25 @@ export async function approveSpec({
       }
     }
 
+    let designSha256 = null;
+    let designManualDiffPath = null;
+    if (illusionistActive && designNormalized !== null) {
+      const designWritten = writeArtifact(questDir, "design.md", designNormalized);
+      designSha256 = designWritten.sha256;
+      if (fs.existsSync(designBaselinePath)) {
+        const designManualDiff = await diffFilesNoIndex(designBaselinePath, designPath, gitOpts);
+        if (designManualDiff.trim().length > 0) {
+          const diffInfo = writeArtifact(
+            questDir,
+            "artifacts/design-manual-diff.patch",
+            designManualDiff
+          );
+          writeArtifact(questDir, "design.baseline.md", designNormalized);
+          designManualDiffPath = diffInfo.path;
+        }
+      }
+    }
+
     acquireCheckoutLease(guildRoot, repoSlug, {
       questId,
       repoSlug,
@@ -1825,6 +2196,8 @@ export async function approveSpec({
     state.checkpoint1 = {
       specSha256: specWritten.sha256,
       manualDiffPath,
+      designSha256: designSha256 ?? null,
+      designManualDiffPath: designManualDiffPath ?? null,
       approvedAt: new Date().toISOString(),
     };
     state.state = "IMPLEMENTING";
@@ -1840,7 +2213,10 @@ export async function approveSpec({
       gitShaBefore: baseSha,
       gitShaAfter: baseSha,
       summary: `Approved spec (sha256=${specWritten.sha256.slice(0, 12)}) on branch ${state.branchName}`,
-      artifactRefs: [{ name: "spec", path: "spec.md", sha256: specWritten.sha256 }],
+      artifactRefs: [
+        { name: "spec", path: "spec.md", sha256: specWritten.sha256 },
+        ...(designSha256 ? [{ name: "design", path: "design.md", sha256: designSha256 }] : []),
+      ],
     });
 
     const invokeAdapter = createRateLimitedRunner({
@@ -1917,6 +2293,7 @@ export async function resumeQuest({
       model: model !== undefined ? model : state.model,
       effort: effort !== undefined ? effort : state.effort,
       withPaladin: state.paladinEnabled,
+      withIllusionist: Boolean(state.illusionistEnabled),
       ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
     },
@@ -2014,6 +2391,7 @@ export async function resumeQuest({
       if (state.state === "BLOCKED_DM") {
         const gateMap = {
           ANALYZING: "spec",
+          DESIGNING: "illusionist",
           IMPLEMENTING: "artificerAttempts",
           GAUNTLET: "gauntlet",
           PALADIN: "paladin",
@@ -2038,6 +2416,15 @@ export async function resumeQuest({
         }
 
         if (grantAmount > 0 && gate) {
+          if (!state.grantedRetries || typeof state.grantedRetries !== "object") {
+            state.grantedRetries = {
+              spec: 0,
+              illusionist: 0,
+              gauntlet: 0,
+              paladin: 0,
+              artificerAttempts: 0,
+            };
+          }
           state.grantedRetries[gate] = (state.grantedRetries[gate] ?? 0) + grantAmount;
           if (failedState === "GAUNTLET" || failedState === "PALADIN") {
             state.grantedRetries.artificerAttempts =
@@ -2088,6 +2475,8 @@ export async function resumeQuest({
       const revKey = String(state.specRevision);
       const mode =
         state.substeps?.[revKey]?.mode || (state.specRevision > 1 ? "revise" : "initial");
+      const runIllusionist =
+        state.substeps?.[revKey]?.runIllusionist ?? Boolean(state.illusionistEnabled);
 
       return await runAnalyzingAndHandleOutcome({
         guildRoot,
@@ -2098,6 +2487,31 @@ export async function resumeQuest({
         effective,
         repoPath,
         mode,
+        runIllusionist,
+        secretValues,
+        persistState,
+        recordEvent,
+        gitOpts,
+        gh,
+        ghOpts,
+        commentsEnabled,
+        sleepFn,
+        verbose,
+        onVerboseLine,
+      });
+    }
+
+    if (resumeTarget === "DESIGNING") {
+      await assertCleanWorkingTree(repoPath, gitOpts);
+      await ensureFreshContextPack(questDir, repoPath, manifest, state.issueSnapshot, secretValues);
+      return await runDesigningAndHandleOutcome({
+        guildRoot,
+        questDir,
+        state,
+        manifest,
+        localConfig,
+        effective,
+        repoPath,
         secretValues,
         persistState,
         recordEvent,
@@ -2265,6 +2679,7 @@ export async function abortQuest({
       model: state.model,
       effort: state.effort,
       withPaladin: state.paladinEnabled,
+      withIllusionist: Boolean(state.illusionistEnabled),
       lenses: state.lenses,
     },
   });
@@ -2302,6 +2717,7 @@ export async function abortQuest({
     const skipGitStates = new Set([
       "INIT",
       "ANALYZING",
+      "DESIGNING",
       "AWAITING_SPEC_APPROVAL",
       "AWAITING_PR_APPROVAL",
     ]);

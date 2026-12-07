@@ -16,6 +16,7 @@ import {
   readCheckoutLease,
   readEvents,
   readState,
+  writeState,
 } from "../src/core/store.mjs";
 import {
   abortQuest,
@@ -1621,5 +1622,655 @@ describe("FSM and CLI integration tests (scenarios a-l)", () => {
     });
     assert.equal(q5.ok, true);
     assert.equal(gh5.state.issueComments.length, 0);
+  });
+});
+
+const VALID_DESIGN_WITH_CHECKPOINT = [
+  "# Visual & UX Design Spec — Issue #42: Implement Phase Four Feature",
+  "",
+  "## Information Architecture & Wireframes",
+  "```text",
+  "+--------------------------+",
+  "| Header                   |",
+  "| [Main View]              |",
+  "+--------------------------+",
+  "```",
+  "",
+  "## Open UX Decisions",
+  "- 🛑 Should the action bar be sticky on mobile? — Options: (A) Sticky, (B) Inline",
+  "",
+].join("\n");
+
+const VALID_DESIGN_RESOLVED = [
+  "# Visual & UX Design Spec — Issue #42: Implement Phase Four Feature",
+  "",
+  "## Information Architecture & Wireframes",
+  "```text",
+  "+--------------------------+",
+  "| Header                   |",
+  "| [Main View]              |",
+  "+--------------------------+",
+  "```",
+  "",
+  "## Open UX Decisions",
+  "None.",
+  "",
+].join("\n");
+
+describe("Illusionist (DESIGNING) FSM and CLI integration tests", () => {
+  it("keeps default opt-out behavior and prevents legacy state.json from inheriting manifest.illusionistEnabled", async () => {
+    const { guildRoot, repoSlug, manifest } = setupTestEnv();
+    const gh = makeFakeGithub();
+    const sleepFn = async () => {};
+
+    // Default start without --with-illusionist never enters DESIGNING
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+    ]);
+    const startRes = await startQuest({
+      guildRoot,
+      repoArg: repoSlug,
+      issueNumber: 42,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(startRes.ok, true);
+    assert.equal(startRes.state.state, "AWAITING_SPEC_APPROVAL");
+    assert.equal(startRes.state.illusionistEnabled, false);
+    assert.equal(startRes.designPath, undefined);
+    assert.equal(fs.existsSync(path.join(startRes.questDir, "design.md")), false);
+
+    // Simulate a legacy pre-Issue-#5 state.json (missing illusionistEnabled, retryCounts.illusionist, etc.)
+    // while manifest later enables illusionistEnabled: true
+    fs.writeFileSync(
+      path.join(guildRoot, "repos", `${repoSlug}.json`),
+      JSON.stringify({ ...manifest, illusionistEnabled: true }, null, 2) + "\n",
+      "utf8"
+    );
+    const legacyState = readState(startRes.questDir);
+    delete legacyState.illusionistEnabled;
+    delete legacyState.retryCounts.illusionist;
+    delete legacyState.grantedRetries.illusionist;
+    delete legacyState.checkpoint1.designSha256;
+    delete legacyState.checkpoint1.designManualDiffPath;
+    delete legacyState.substeps["1"].runIllusionist;
+    writeState(startRes.questDir, legacyState);
+
+    // Revise on legacy state must NOT invoke Illusionist even though manifest has illusionistEnabled: true
+    fs.writeFileSync(
+      path.join(startRes.questDir, "spec.md"),
+      VALID_SPEC_RESOLVED + "\n<!-- DM edit -->\n",
+      "utf8"
+    );
+    setMockScenario([{ resultText: VALID_SPEC_RESOLVED }]);
+    const revRes = await reviseSpec({
+      guildRoot,
+      questId: startRes.questId,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(revRes.ok, true);
+    assert.equal(revRes.state.state, "AWAITING_SPEC_APPROVAL");
+    assert.equal(fs.existsSync(path.join(startRes.questDir, "design.md")), false);
+
+    // Approve on legacy state succeeds without design.md and writes full checkpoint1 schema with nulls
+    setMockScenario([
+      {
+        resultText: "Updated app and tests.",
+        mutateFiles: {
+          "app.mjs": "export function value() { return 2; }\n",
+          "test/app.test.mjs": 'import { value } from "../app.mjs";\nif (value() !== 2) process.exit(1);\n',
+        },
+      },
+    ]);
+    const appRes = await approveSpec({
+      guildRoot,
+      questId: startRes.questId,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(appRes.ok, true);
+    assert.equal(appRes.state.state, "AWAITING_PR_APPROVAL");
+    assert.equal(appRes.state.checkpoint1.designSha256, null);
+    assert.equal(appRes.state.checkpoint1.designManualDiffPath, null);
+    const events = readEvents(startRes.questDir).map((e) => e.eventType);
+    assert.equal(events.includes("illusionist_completed"), false);
+
+    // Legacy state on resumeQuest and abortQuest also stays opt-out (does not inherit manifest.illusionistEnabled)
+    const preResumeState = readState(startRes.questDir);
+    delete preResumeState.illusionistEnabled;
+    writeState(startRes.questDir, preResumeState);
+    const legacyResume = await resumeQuest({
+      guildRoot,
+      questId: startRes.questId,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(legacyResume.ok, true);
+    assert.equal(legacyResume.state.state, "AWAITING_PR_APPROVAL");
+    assert.equal(fs.existsSync(path.join(startRes.questDir, "design.md")), false);
+
+    const legacyAbort = await abortQuest({
+      guildRoot,
+      questId: startRes.questId,
+    });
+    assert.equal(legacyAbort.ok, true);
+    assert.equal(legacyAbort.state.state, "ABORTED");
+  });
+
+  it("runs opt-in Illusionist happy path (--with-illusionist and manifest), source-attributed checkpoints, manual design diff, and downstream prompt injection", async () => {
+    const { guildRoot, repoDir, repoSlug } = setupTestEnv();
+    const gh = makeFakeGithub();
+    const sleepFn = async () => {};
+
+    const headBefore = rawGit(repoDir, ["rev-parse", "HEAD"]);
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+      { resultText: VALID_DESIGN_WITH_CHECKPOINT },
+    ]);
+    const startRes = await startQuest({
+      guildRoot,
+      repoArg: repoSlug,
+      issueNumber: 42,
+      withIllusionist: true,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(startRes.ok, true);
+    assert.equal(startRes.state.state, "AWAITING_SPEC_APPROVAL");
+    assert.equal(startRes.state.illusionistEnabled, true);
+    assert.ok(startRes.designPath && fs.existsSync(startRes.designPath));
+    assert.equal(startRes.unresolvedCheckpoints.length, 1);
+
+    // Repo untouched during ANALYZING and DESIGNING
+    assert.equal(rawGit(repoDir, ["rev-parse", "HEAD"]), headBefore);
+    assert.equal(rawGit(repoDir, ["status", "--porcelain"]), "");
+
+    // Ordered comments: goldfish-rev1, sage-rev1 (handoff wording), illusionist-rev1
+    assert.equal(gh.state.issueComments.length, 3);
+    assert.ok(gh.state.issueComments[0].bodyText.includes(":goldfish-rev1 -->"));
+    assert.ok(gh.state.issueComments[1].bodyText.includes(":sage-rev1 -->"));
+    assert.ok(gh.state.issueComments[1].bodyText.includes("Illusionist"));
+    assert.equal(gh.state.issueComments[1].bodyText.includes("guild quest approve"), false);
+    assert.ok(gh.state.issueComments[2].bodyText.includes(":illusionist-rev1 -->"));
+
+    // Source-attributed UNRESOLVED_CHECKPOINTS for design.md only
+    await assert.rejects(
+      () => approveSpec({ guildRoot, questId: startRes.questId, github: gh.api, sleepFn }),
+      (err) =>
+        err.code === "UNRESOLVED_CHECKPOINTS" &&
+        err.message.includes("in design.md") &&
+        err.specUnresolved.length === 0 &&
+        err.designUnresolved.length === 1
+    );
+
+    // Source-attributed UNRESOLVED_CHECKPOINTS for both spec.md and design.md
+    fs.writeFileSync(path.join(startRes.questDir, "spec.md"), VALID_SPEC_WITH_CHECKPOINT, "utf8");
+    await assert.rejects(
+      () => approveSpec({ guildRoot, questId: startRes.questId, github: gh.api, sleepFn }),
+      (err) =>
+        err.code === "UNRESOLVED_CHECKPOINTS" &&
+        err.message.includes("in spec.md and design.md") &&
+        err.specUnresolved.length === 1 &&
+        err.designUnresolved.length === 1
+    );
+
+    // Resolve checkpoints directly in spec.md and design.md (manual DM edit to design.md)
+    fs.writeFileSync(path.join(startRes.questDir, "spec.md"), VALID_SPEC_RESOLVED, "utf8");
+    const manuallyEditedDesign = VALID_DESIGN_RESOLVED + "\n<!-- DM manual tweak: use compact spacing -->\n";
+    fs.writeFileSync(path.join(startRes.questDir, "design.md"), manuallyEditedDesign, "utf8");
+
+    setMockScenario([
+      {
+        resultText: "Implemented feature and UI changes.",
+        mutateFiles: {
+          "app.mjs": "export function value() { return 2; }\n",
+          "test/app.test.mjs": 'import { value } from "../app.mjs";\nif (value() !== 2) process.exit(1);\n',
+        },
+      },
+      {
+        structuredOutput: {
+          verdict: "APPROVE",
+          summary: "Matches both spec.md and design.md.",
+          findings: [],
+        },
+      },
+    ]);
+    const appRes = await approveSpec({
+      guildRoot,
+      questId: startRes.questId,
+      withPaladin: true,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(appRes.ok, true);
+    assert.equal(appRes.state.state, "AWAITING_PR_APPROVAL");
+    assert.ok(appRes.state.checkpoint1.designSha256);
+    assert.equal(appRes.state.checkpoint1.designManualDiffPath, "artifacts/design-manual-diff.patch");
+    assert.ok(fs.existsSync(path.join(startRes.questDir, "artifacts", "design-manual-diff.patch")));
+
+    // Verify design.md injected into Artificer and Paladin prompts
+    const artificerPrompt = fs.readFileSync(
+      path.join(startRes.questDir, "logs", "prompt-artificer-1.md"),
+      "utf8"
+    );
+    assert.ok(artificerPrompt.includes("Visual & UX Design Spec — Issue #42"));
+    assert.ok(artificerPrompt.includes("use compact spacing"));
+
+    const paladinPrompt = fs.readFileSync(
+      path.join(startRes.questDir, "logs", "prompt-paladin-1.md"),
+      "utf8"
+    );
+    assert.ok(paladinPrompt.includes("Visual & UX Design Spec — Issue #42"));
+    assert.ok(paladinPrompt.includes("use compact spacing"));
+
+    // Verify Bard also receives design.md
+    setMockScenario([
+      { resultText: "# Technical Chronicle\n\nDetailed chronicle covering Sage, Illusionist, and Artificer milestones." },
+    ]);
+    const bardRes = await runBardCommand({
+      guildRoot,
+      positionals: ["bard", startRes.questId],
+      values: { lang: "en" },
+      stdout: { write: () => {} },
+      stderr: { write: () => {} },
+      sleepFn,
+    });
+    assert.equal(bardRes.exitCode, 0);
+    const bardPrompt = fs.readFileSync(
+      path.join(startRes.questDir, "logs", "prompt-bard-en.md"),
+      "utf8"
+    );
+    assert.ok(bardPrompt.includes("Visual & UX Design Spec — Issue #42"));
+
+    // Verify illusionist_completed and spec_approved design artifactRef in events.jsonl
+    const events = readEvents(startRes.questDir);
+    const illuEvent = events.find((e) => e.eventType === "illusionist_completed");
+    assert.ok(illuEvent);
+    assert.equal(illuEvent.fromState, "DESIGNING");
+    assert.equal(illuEvent.toState, "AWAITING_SPEC_APPROVAL");
+    const specReadyEvent = events.find((e) => e.eventType === "spec_ready");
+    assert.equal(specReadyEvent.toState, "DESIGNING");
+    const approvedEvent = events.find((e) => e.eventType === "spec_approved");
+    assert.ok(approvedEvent.artifactRefs.some((r) => r.name === "design" && r.path === "design.md"));
+
+    // Manifest illusionistEnabled: true enables Illusionist without CLI flag
+    const envManifest = setupTestEnv({
+      repoSlug: "ui-manifest-repo",
+      manifestOverrides: { illusionistEnabled: true },
+    });
+    const ghManifest = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+      { resultText: VALID_DESIGN_RESOLVED },
+    ]);
+    const manifestStart = await startQuest({
+      guildRoot: envManifest.guildRoot,
+      repoArg: envManifest.repoSlug,
+      issueNumber: 42,
+      github: ghManifest.api,
+      sleepFn,
+    });
+    assert.equal(manifestStart.ok, true);
+    assert.equal(manifestStart.state.illusionistEnabled, true);
+    assert.ok(fs.existsSync(path.join(manifestStart.questDir, "design.md")));
+  });
+
+  it("handles revise interaction: zero-diff rejection, spec-only -> Sage + Illusionist, and design-only -> Illusionist directly", async () => {
+    const { guildRoot, repoSlug } = setupTestEnv();
+    const gh = makeFakeGithub();
+    const sleepFn = async () => {};
+
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+      { resultText: VALID_DESIGN_RESOLVED },
+    ]);
+    const startRes = await startQuest({
+      guildRoot,
+      repoArg: repoSlug,
+      issueNumber: 42,
+      withIllusionist: true,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(startRes.ok, true);
+
+    // 1. Neither spec.md nor design.md edited -> ZERO_SPEC_DIFF
+    await assert.rejects(
+      () => reviseSpec({ guildRoot, questId: startRes.questId, github: gh.api, sleepFn }),
+      (err) => err.code === "ZERO_SPEC_DIFF"
+    );
+
+    // 2. Spec-only edit -> re-runs Sage then Illusionist (rev 2)
+    fs.writeFileSync(
+      path.join(startRes.questDir, "spec.md"),
+      VALID_SPEC_RESOLVED + "\n## Extra Requirement\nSupport keyboard shortcut.\n",
+      "utf8"
+    );
+    const rolesRev2 = [];
+    setMockScenario([
+      (req) => {
+        rolesRev2.push(req.role);
+        return { resultText: VALID_SPEC_RESOLVED + "\n## Extra Requirement\nSupport keyboard shortcut.\n" };
+      },
+      (req) => {
+        rolesRev2.push(req.role);
+        return { resultText: VALID_DESIGN_RESOLVED + "\n## Keyboard Shortcuts\nPress Enter.\n" };
+      },
+    ]);
+    const rev2 = await reviseSpec({
+      guildRoot,
+      questId: startRes.questId,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(rev2.ok, true);
+    assert.equal(rev2.state.specRevision, 2);
+    assert.deepEqual(rolesRev2, ["sage", "illusionist"]);
+    assert.ok(rev2.designPath);
+
+    // 3. Design-only edit -> skips Sage, persists design-rev-2.md + design-diff.patch, runs Illusionist directly (mode: design_only)
+    fs.writeFileSync(
+      path.join(startRes.questDir, "design.md"),
+      VALID_DESIGN_RESOLVED + "\n## Keyboard Shortcuts\nPress Enter or Space.\n<!-- REVIEW: enlarge CTA button -->\n",
+      "utf8"
+    );
+    const rolesRev3 = [];
+    setMockScenario([
+      (req) => {
+        rolesRev3.push(req.role);
+        return { resultText: VALID_DESIGN_RESOLVED + "\n## Keyboard Shortcuts\nLarge CTA button + Enter/Space.\n" };
+      },
+    ]);
+    const rev3 = await reviseSpec({
+      guildRoot,
+      questId: startRes.questId,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(rev3.ok, true);
+    assert.equal(rev3.state.specRevision, 3);
+    assert.equal(rev3.state.substeps["3"].mode, "design_only");
+    assert.deepEqual(rolesRev3, ["illusionist"]);
+    assert.ok(fs.existsSync(path.join(startRes.questDir, "artifacts", "design-rev-2.md")));
+    assert.ok(fs.existsSync(path.join(startRes.questDir, "artifacts", "design-diff.patch")));
+    assert.ok(rev3.archivedDesignPath);
+    const promptRev3 = fs.readFileSync(
+      path.join(startRes.questDir, "logs", "prompt-illusionist-rev3.md"),
+      "utf8"
+    );
+    assert.ok(promptRev3.includes("enlarge CTA button"));
+  });
+
+  it("recovers cleanly from quota pause, validation-cap BLOCKED_DM, crash in DESIGNING, and pause in ANALYZING", async () => {
+    const sleepFn = async () => {};
+
+    // 1. Quota pause in DESIGNING -> resume enters DESIGNING directly without re-running Sage/Goldfish or duplicating comments
+    const env1 = setupTestEnv({ repoSlug: "repo-design-quota" });
+    const gh1 = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_WITH_CHECKPOINT },
+      { status: "quota_exhausted", resultText: "" },
+    ]);
+    const q1 = await startQuest({
+      guildRoot: env1.guildRoot,
+      repoArg: env1.repoSlug,
+      issueNumber: 42,
+      withIllusionist: true,
+      github: gh1.api,
+      sleepFn,
+    });
+    assert.equal(q1.ok, false);
+    assert.equal(q1.state.state, "PAUSED_QUOTA");
+    assert.equal(q1.state.interruptedState, "DESIGNING");
+    assert.equal(gh1.state.issueComments.length, 2); // goldfish-rev1 + sage-rev1
+
+    const resumeRoles1 = [];
+    setMockScenario([
+      (req) => {
+        resumeRoles1.push(req.role);
+        return { resultText: VALID_DESIGN_WITH_CHECKPOINT };
+      },
+    ]);
+    const res1 = await resumeQuest({
+      guildRoot: env1.guildRoot,
+      questId: q1.questId,
+      github: gh1.api,
+      sleepFn,
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.state.state, "AWAITING_SPEC_APPROVAL");
+    assert.deepEqual(resumeRoles1, ["illusionist"]);
+    assert.ok(res1.designPath);
+    assert.equal(res1.unresolvedCheckpoints.length, 2); // 1 from spec.md + 1 from design.md
+    assert.equal(gh1.state.issueComments.length, 3); // added illusionist-rev1 only, no duplicates
+
+    // 2. Validation-cap BLOCKED_DM in DESIGNING -> resume grants retries to grantedRetries.illusionist
+    const env2 = setupTestEnv({
+      repoSlug: "repo-design-valcap",
+      manifestOverrides: {
+        retryLimits: { spec: 5, illusionist: 1, gauntlet: 3, paladin: 2, maxArtificerAttempts: 5 },
+      },
+    });
+    const gh2 = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+      { resultText: "too short invalid" },
+    ]);
+    const q2 = await startQuest({
+      guildRoot: env2.guildRoot,
+      repoArg: env2.repoSlug,
+      issueNumber: 42,
+      withIllusionist: true,
+      github: gh2.api,
+      sleepFn,
+    });
+    assert.equal(q2.ok, false);
+    assert.equal(q2.state.state, "BLOCKED_DM");
+    assert.equal(q2.state.interruptedState, "DESIGNING");
+    assert.equal(q2.state.retryCounts.illusionist, 1);
+
+    setMockScenario([{ resultText: VALID_DESIGN_RESOLVED }]);
+    const res2 = await resumeQuest({
+      guildRoot: env2.guildRoot,
+      questId: q2.questId,
+      github: gh2.api,
+      sleepFn,
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.state.state, "AWAITING_SPEC_APPROVAL");
+    assert.equal(res2.state.grantedRetries.illusionist, 1);
+
+    // 3. Crash recovery with state.json stuck in DESIGNING (no checkout lease)
+    const crashedState = readState(q2.questDir);
+    crashedState.state = "DESIGNING";
+    delete crashedState.substeps["1"].illusionist;
+    writeState(q2.questDir, crashedState);
+    assert.equal(readCheckoutLease(env2.guildRoot, env2.repoSlug), null);
+
+    setMockScenario([{ resultText: VALID_DESIGN_RESOLVED }]);
+    const resCrash = await resumeQuest({
+      guildRoot: env2.guildRoot,
+      questId: q2.questId,
+      github: gh2.api,
+      sleepFn,
+    });
+    assert.equal(resCrash.ok, true);
+    assert.equal(resCrash.state.state, "AWAITING_SPEC_APPROVAL");
+    assert.equal(readCheckoutLease(env2.guildRoot, env2.repoSlug), null);
+
+    // 4. Pause during ANALYZING on Illusionist-enabled quest -> resume completes ANALYZING and chains into DESIGNING
+    const env3 = setupTestEnv({ repoSlug: "repo-analyze-chain" });
+    const gh3 = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { status: "quota_exhausted", resultText: "" },
+    ]);
+    const q3 = await startQuest({
+      guildRoot: env3.guildRoot,
+      repoArg: env3.repoSlug,
+      issueNumber: 42,
+      withIllusionist: true,
+      github: gh3.api,
+      sleepFn,
+    });
+    assert.equal(q3.ok, false);
+    assert.equal(q3.state.state, "PAUSED_QUOTA");
+    assert.equal(q3.state.interruptedState, "ANALYZING");
+    assert.equal(q3.state.substeps["1"].runIllusionist, true);
+
+    const chainRoles = [];
+    setMockScenario([
+      (req) => { chainRoles.push(req.role); return { resultText: VALID_GOLDFISH }; },
+      (req) => { chainRoles.push(req.role); return { resultText: VALID_SPEC_RESOLVED }; },
+      (req) => { chainRoles.push(req.role); return { resultText: VALID_DESIGN_RESOLVED }; },
+    ]);
+    const res3 = await resumeQuest({
+      guildRoot: env3.guildRoot,
+      questId: q3.questId,
+      github: gh3.api,
+      sleepFn,
+    });
+    assert.equal(res3.ok, true);
+    assert.equal(res3.state.state, "AWAITING_SPEC_APPROVAL");
+    assert.deepEqual(chainRoles, ["goldfish", "sage", "illusionist"]);
+    assert.ok(res3.designPath && fs.existsSync(res3.designPath));
+  });
+
+  it("blocks on read-only repo violation in DESIGNING (including new gitignored file), supports abort in DESIGNING, and exposes CLI flags/output", async () => {
+    const sleepFn = async () => {};
+
+    // 1. Read-only violation (newly created .env) in DESIGNING -> BLOCKED_DM, rolled back, archived
+    const env1 = setupTestEnv({ repoSlug: "repo-design-violation" });
+    const gh1 = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+      { resultText: VALID_DESIGN_RESOLVED, createEnvFile: true },
+    ]);
+    const violRes = await startQuest({
+      guildRoot: env1.guildRoot,
+      repoArg: env1.repoSlug,
+      issueNumber: 42,
+      withIllusionist: true,
+      github: gh1.api,
+      sleepFn,
+    });
+    assert.equal(violRes.ok, false);
+    assert.equal(violRes.state.state, "BLOCKED_DM");
+    assert.equal(violRes.state.interruptedState, "DESIGNING");
+    assert.ok(violRes.state.escalation.archiveDir && fs.existsSync(violRes.state.escalation.archiveDir));
+    assert.equal(fs.existsSync(path.join(env1.repoDir, ".env")), false);
+
+    // 2. Abort directly from DESIGNING skips repo Git mutations and marks ABORTED
+    const stateDesigning = readState(violRes.questDir);
+    stateDesigning.state = "DESIGNING";
+    writeState(violRes.questDir, stateDesigning);
+    const headBeforeAbort = rawGit(env1.repoDir, ["rev-parse", "HEAD"]);
+    const abortRes = await abortQuest({
+      guildRoot: env1.guildRoot,
+      questId: violRes.questId,
+    });
+    assert.equal(abortRes.ok, true);
+    assert.equal(abortRes.state.state, "ABORTED");
+    assert.equal(rawGit(env1.repoDir, ["rev-parse", "HEAD"]), headBeforeAbort);
+
+    // 3. CLI surface: --with-illusionist parsing and start/revise/resume/status output
+    const parsed = parseGuildCliArgs([
+      "quest",
+      "start",
+      "--repo",
+      "demo",
+      "--issue",
+      "5",
+      "--with-illusionist",
+    ]);
+    assert.equal(parsed.values["with-illusionist"], true);
+
+    const env2 = setupTestEnv({ repoSlug: "repo-design-cli" });
+    const gh2 = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient content length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { resultText: VALID_SPEC_RESOLVED },
+      { resultText: VALID_DESIGN_RESOLVED },
+    ]);
+    let startOut = "";
+    const cliStart = await runQuestCommand({
+      guildRoot: env2.guildRoot,
+      positionals: ["quest", "start"],
+      values: { repo: env2.repoSlug, issue: "42", "with-illusionist": true },
+      stdout: { write: (s) => { startOut += s; } },
+      stderr: { write: () => {} },
+      github: gh2.api,
+    });
+    assert.equal(cliStart.exitCode, 0);
+    assert.ok(startOut.includes("Design:"));
+
+    // CLI status shows Design Path and illusionist retry counter
+    let statusOut = "";
+    const cliStatus = await runQuestCommand({
+      guildRoot: env2.guildRoot,
+      positionals: ["quest", "status", cliStart.result.questId],
+      values: {},
+      stdout: { write: (s) => { statusOut += s; } },
+      stderr: { write: () => {} },
+      github: gh2.api,
+    });
+    assert.equal(cliStatus.exitCode, 0);
+    assert.ok(statusOut.includes("illusionist=0"));
+    assert.ok(statusOut.includes("Design Path:"));
+
+    // CLI revise (design-only) prints Design:
+    fs.writeFileSync(
+      path.join(cliStart.result.questDir, "design.md"),
+      VALID_DESIGN_RESOLVED + "\n<!-- tweak -->\n",
+      "utf8"
+    );
+    setMockScenario([{ resultText: VALID_DESIGN_RESOLVED + "\n<!-- revised -->\n" }]);
+    let reviseOut = "";
+    const cliRevise = await runQuestCommand({
+      guildRoot: env2.guildRoot,
+      positionals: ["quest", "revise", cliStart.result.questId],
+      values: {},
+      stdout: { write: (s) => { reviseOut += s; } },
+      stderr: { write: () => {} },
+      github: gh2.api,
+    });
+    assert.equal(cliRevise.exitCode, 0);
+    assert.ok(reviseOut.includes("Design:"));
+
+    // CLI resume from DESIGNING prints Spec: and Design:
+    const pausedDesigning = readState(cliStart.result.questDir);
+    pausedDesigning.state = "PAUSED_QUOTA";
+    pausedDesigning.interruptedState = "DESIGNING";
+    delete pausedDesigning.substeps[String(pausedDesigning.specRevision)].illusionist;
+    writeState(cliStart.result.questDir, pausedDesigning);
+    setMockScenario([{ resultText: VALID_DESIGN_RESOLVED }]);
+    let resumeOut = "";
+    const cliResume = await runQuestCommand({
+      guildRoot: env2.guildRoot,
+      positionals: ["quest", "resume", cliStart.result.questId],
+      values: {},
+      stdout: { write: (s) => { resumeOut += s; } },
+      stderr: { write: () => {} },
+      github: gh2.api,
+    });
+    assert.equal(cliResume.exitCode, 0);
+    assert.ok(resumeOut.includes("Spec:"));
+    assert.ok(resumeOut.includes("Design:"));
   });
 });

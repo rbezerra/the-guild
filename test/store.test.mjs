@@ -70,13 +70,14 @@ function sampleState(guildRoot, overrides = {}) {
 }
 
 describe("EVENT_TYPES", () => {
-  it("exports the exact 17 event type strings", () => {
+  it("exports the exact 18 event type strings", () => {
     assert.deepEqual(EVENT_TYPES, [
       "quest_started",
       "substep_completed",
       "goldfish_completed",
       "spec_ready",
       "spec_revised",
+      "illusionist_completed",
       "spec_approved",
       "attempt_started",
       "attempt_checkpointed",
@@ -90,7 +91,7 @@ describe("EVENT_TYPES", () => {
       "quest_blocked",
       "quest_terminal",
     ]);
-    assert.equal(EVENT_TYPES.length, 17);
+    assert.equal(EVENT_TYPES.length, 18);
   });
 });
 
@@ -124,14 +125,17 @@ describe("quest ID, paths, state initialization, lookup, and listing", () => {
     assert.equal(fs.readFileSync(paths.eventsPath, "utf8"), "");
 
     assert.equal(initial.schemaVersion, 1);
+    assert.equal(initial.illusionistEnabled, false);
     assert.deepEqual(initial.retryCounts, {
       spec: 0,
+      illusionist: 0,
       gauntlet: 0,
       paladin: 0,
       artificerAttempts: 0,
     });
     assert.deepEqual(initial.grantedRetries, {
       spec: 0,
+      illusionist: 0,
       gauntlet: 0,
       paladin: 0,
       artificerAttempts: 0,
@@ -140,8 +144,13 @@ describe("quest ID, paths, state initialization, lookup, and listing", () => {
     assert.deepEqual(initial.checkpoint1, {
       specSha256: null,
       manualDiffPath: null,
+      designSha256: null,
+      designManualDiffPath: null,
       approvedAt: null,
     });
+
+    const withIllusionist = sampleState(guildRoot, { illusionistEnabled: true });
+    assert.equal(withIllusionist.illusionistEnabled, true);
     assert.deepEqual(initial.publishing, {
       squashedSha: null,
       pushedSha: null,

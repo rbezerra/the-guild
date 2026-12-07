@@ -224,6 +224,7 @@ export function formatSageComment({
   specTitle = "",
   unresolvedCheckpoints = [],
   lenses = [],
+  nextStage = "checkpoint1",
   durationMs,
 } = {}) {
   const key = commentKey ?? `sage-rev${specRevision}`;
@@ -249,18 +250,65 @@ export function formatSageComment({
   const unresolvedCount = Array.isArray(unresolvedCheckpoints)
     ? unresolvedCheckpoints.length
     : Number(unresolvedCheckpoints) || 0;
+  const flavor =
+    nextStage === "designing"
+      ? "*The Sage has inscribed the Battle Plan and handed it off to the Illusionist before Checkpoint 1.*"
+      : "*The Sage has inscribed the Battle Plan and awaits the Dungeon Master's seal at Checkpoint 1.*";
   const checkpointLine =
     unresolvedCount > 0
       ? `- **Checkpoints (🛑):** ${unresolvedCount} unresolved — Dungeon Master resolution required in \`spec.md\` before approval.`
-      : `- **Checkpoints (🛑):** 0 unresolved — ready for \`guild quest approve ${String(questId ?? "")}\`.`;
+      : nextStage === "designing"
+        ? "- **Checkpoints (🛑):** 0 unresolved — handing off to **Illusionist** before Checkpoint 1."
+        : `- **Checkpoints (🛑):** 0 unresolved — ready for \`guild quest approve ${String(questId ?? "")}\`.`;
 
   const lines = [
     heading,
     "",
-    "*The Sage has inscribed the Battle Plan and awaits the Dungeon Master's seal at Checkpoint 1.*",
+    flavor,
     "",
     `- **Battle Plan:** ${title}`,
     modeLine,
+    checkpointLine,
+  ];
+
+  return appendMetadataFooter(lines.join("\n"), {
+    questId,
+    commentKey: key,
+    durationMs,
+  });
+}
+
+/**
+ * Formats the Illusionist visual design specification comment.
+ */
+export function formatIllusionistComment({
+  questId,
+  commentKey,
+  specRevision = 1,
+  designTitle = "",
+  unresolvedCheckpoints = [],
+  durationMs,
+} = {}) {
+  const key = commentKey ?? `illusionist-rev${specRevision}`;
+  const title =
+    typeof designTitle === "string" && designTitle.trim().length > 0
+      ? designTitle.trim()
+      : "design.md";
+
+  const unresolvedCount = Array.isArray(unresolvedCheckpoints)
+    ? unresolvedCheckpoints.length
+    : Number(unresolvedCheckpoints) || 0;
+  const checkpointLine =
+    unresolvedCount > 0
+      ? `- **Checkpoints (🛑):** ${unresolvedCount} unresolved — Dungeon Master resolution required in \`design.md\` before approval.`
+      : `- **Checkpoints (🛑):** 0 unresolved — ready for \`guild quest approve ${String(questId ?? "")}\`.`;
+
+  const lines = [
+    `### 🎨 Illusionist — Visual Spec Conjured (Rev ${specRevision})`,
+    "",
+    "*The Illusionist has conjured the visual design specification and awaits the Dungeon Master's seal at Checkpoint 1.*",
+    "",
+    `- **Visual Spec:** ${title}`,
     checkpointLine,
   ];
 

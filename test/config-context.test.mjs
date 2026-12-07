@@ -196,6 +196,39 @@ describe("config/manifest", () => {
         },
       });
       assert.equal(resolvedNoComments.effective.issueComments, false);
+      assert.equal(resolvedNoComments.effective.illusionistEnabled, false);
+
+      // CLI withIllusionist: true overrides default/manifest false
+      const resolvedCliIllusionist = resolveConfig({
+        guildRoot,
+        configArg: altConfigPath,
+        cliOverrides: {
+          withIllusionist: true,
+        },
+      });
+      assert.equal(resolvedCliIllusionist.effective.illusionistEnabled, true);
+
+      // Manifest illusionistEnabled: true overrides default false; explicit CLI false overrides manifest true
+      const illusionistManifestPath = path.join(tmpRoot, "illusionist-manifest.json");
+      fs.writeFileSync(
+        illusionistManifestPath,
+        JSON.stringify(makeValidManifest({ name: "my-app", illusionistEnabled: true })),
+        "utf8"
+      );
+      const resolvedFromManifest = resolveConfig({
+        guildRoot,
+        configArg: illusionistManifestPath,
+      });
+      assert.equal(resolvedFromManifest.effective.illusionistEnabled, true);
+
+      const resolvedCliFalseOverride = resolveConfig({
+        guildRoot,
+        configArg: illusionistManifestPath,
+        cliOverrides: {
+          withIllusionist: false,
+        },
+      });
+      assert.equal(resolvedCliFalseOverride.effective.illusionistEnabled, false);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -627,10 +660,23 @@ describe("prompts language-neutrality", () => {
         "{{BRANCH_NAME}}",
         "{{ATTEMPT}}",
         "{{SPEC_MD}}",
+        "{{DESIGN_MD}}",
         "{{FEEDBACK}}",
         "{{CONTEXT_PACK}}",
       ],
       markers: ["## Post-PR DM Checklist"],
+    },
+    {
+      relPath: "prompts/roles/illusionist.md",
+      placeholders: [
+        "{{REPO_SLUG}}",
+        "{{ISSUE_NUMBER}}",
+        "{{ISSUE_TITLE}}",
+        "{{SPEC_MD}}",
+        "{{CONTEXT_PACK}}",
+        "{{DESIGN_FEEDBACK}}",
+      ],
+      markers: ["\u{1F6D1}", "```text"],
     },
     {
       relPath: "prompts/egm/sage-draft.md",

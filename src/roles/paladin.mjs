@@ -85,12 +85,17 @@ export async function runPaladinReview({
   writeArtifact(questDir, `artifacts/review-diff-${attempt}.patch`, redactedDiff);
 
   const specText = fs.readFileSync(path.join(questDir, "spec.md"), "utf8").replace(/\r\n/g, "\n");
+  const designPath = path.join(questDir, "design.md");
+  const designText = fs.existsSync(designPath)
+    ? fs.readFileSync(designPath, "utf8").replace(/\r\n/g, "\n")
+    : "None (Illusionist stage was not enabled for this quest).";
   const gauntletReportJson = redact(JSON.stringify(gauntletReport ?? {}, null, 2), secretValues);
 
   const assembledPrompt = renderPromptTemplate(
     path.join(guildRoot, "prompts", "roles", "paladin.md"),
     {
       SPEC_MD: specText,
+      DESIGN_MD: designText,
       GAUNTLET_REPORT: gauntletReportJson,
       BRANCH_DIFF: redactedDiff,
     }

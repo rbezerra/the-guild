@@ -100,7 +100,7 @@ function printQuestDetail(questDir, state, stdout) {
   stdout.write(`Branch: ${state.branchName} (base=${state.baseBranch})\n`);
   stdout.write(`Spec Revision: ${state.specRevision} (mode=${substeps.mode ?? "none"}, lenses=${completedLenses.join(", ") || "none"})\n`);
   stdout.write(
-    `Retries: spec=${state.retryCounts?.spec ?? 0}, artificer=${state.retryCounts?.artificerAttempts ?? 0}, gauntlet=${state.retryCounts?.gauntlet ?? 0}, paladin=${state.retryCounts?.paladin ?? 0}\n`
+    `Retries: spec=${state.retryCounts?.spec ?? 0}, illusionist=${state.retryCounts?.illusionist ?? 0}, artificer=${state.retryCounts?.artificerAttempts ?? 0}, gauntlet=${state.retryCounts?.gauntlet ?? 0}, paladin=${state.retryCounts?.paladin ?? 0}\n`
   );
   stdout.write(`Elapsed: ${elapsed}\n`);
   if (state.pr?.url) {
@@ -111,6 +111,10 @@ function printQuestDetail(questDir, state, stdout) {
   }
   stdout.write(`Quest Dir: ${questDir}\n`);
   stdout.write(`Spec Path: ${path.join(questDir, "spec.md")}\n`);
+  const designPath = path.join(questDir, "design.md");
+  if (state.illusionistEnabled || fs.existsSync(designPath)) {
+    stdout.write(`Design Path: ${designPath}\n`);
+  }
   stdout.write(`Chronicle: ${path.join(questDir, "events.jsonl")}\n`);
   stdout.write(`Artifacts: ${path.join(questDir, "artifacts")}\n`);
   stdout.write(`Logs: ${path.join(questDir, "logs")}\n`);
@@ -161,6 +165,7 @@ export async function runQuestCommand({
       lenses: values.lenses,
       branch: values.branch,
       withPaladin: values["with-paladin"] ? true : undefined,
+      withIllusionist: values["with-illusionist"] ? true : undefined,
       comments: values["no-comments"] ? false : undefined,
       adapter: values.adapter,
       model: values.model,
@@ -174,6 +179,9 @@ export async function runQuestCommand({
       stdout.write(`Quest started: ${res.questId}\n`);
       stdout.write(`State: ${res.state.state}\n`);
       stdout.write(`Spec: ${res.specPath}\n`);
+      if (res.designPath) {
+        stdout.write(`Design: ${res.designPath}\n`);
+      }
       stdout.write(`Unresolved checkpoints (🛑): ${res.unresolvedCheckpoints?.length ?? 0}\n`);
     } else {
       stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
@@ -198,9 +206,20 @@ export async function runQuestCommand({
     });
     if (res.ok) {
       stdout.write(`Spec revised (rev ${res.state.specRevision}): ${res.specPath}\n`);
-      stdout.write(`Archived DM edit: ${res.archivedSpecPath}\n`);
+      if (res.designPath) {
+        stdout.write(`Design: ${res.designPath}\n`);
+      }
+      if (res.archivedSpecPath) {
+        stdout.write(`Archived DM edit: ${res.archivedSpecPath}\n`);
+      }
+      if (res.archivedDesignPath) {
+        stdout.write(`Archived DM design edit: ${res.archivedDesignPath}\n`);
+      }
       if (res.diffSummary) {
         stdout.write(`--- Diff vs DM edit ---\n${res.diffSummary}\n`);
+      }
+      if (res.designDiffSummary) {
+        stdout.write(`--- Design diff vs DM edit ---\n${res.designDiffSummary}\n`);
       }
     } else {
       stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
@@ -260,6 +279,12 @@ export async function runQuestCommand({
     });
     if (res.ok) {
       stdout.write(`Quest ${res.questId} state: ${res.state.state}\n`);
+      if (res.specPath) {
+        stdout.write(`Spec: ${res.specPath}\n`);
+      }
+      if (res.designPath) {
+        stdout.write(`Design: ${res.designPath}\n`);
+      }
       if (res.pr?.url) {
         stdout.write(`Pull Request (${res.pr.state}): ${res.pr.url}\n`);
       }
