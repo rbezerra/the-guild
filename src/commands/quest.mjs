@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline/promises";
+import { createCliAnimator } from "../cli/animator.mjs";
 import { resolveConfig } from "../config/manifest.mjs";
 import * as defaultGithub from "../core/github.mjs";
+import { safeNotify } from "../core/progress.mjs";
 import { findQuestDir, listQuests, readState } from "../core/store.mjs";
 import {
   abortQuest,
@@ -19,8 +21,7 @@ export function mapStateToExitCode(stateName) {
   return 0;
 }
 
-async function promptIssueSelection({ repoPath, github, stdin, stdout }) {
-  const issues = await github.listOpenIssues(repoPath);
+async function promptIssueSelection({ issues, stdin, stdout }) {
   if (!Array.isArray(issues) || issues.length === 0) {
     throw new Error("No open GitHub issues found for this repository.");
   }
@@ -133,8 +134,37 @@ export async function runQuestCommand({
   isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY),
   github = defaultGithub,
   signalContext = null,
+  onProgress = null,
 } = {}) {
   const subcommand = positionals[1];
+
+  function createAnimatorSession() {
+    const animator = createCliAnimator({
+      stream: stderr,
+      noAnim: Boolean(values["no-anim"]),
+      verbose: Boolean(values.verbose),
+    });
+    if (signalContext) {
+      signalContext.onCleanup = () => animator.stop();
+    }
+    const dispatchProgress = (ev) => {
+      animator.handleProgress(ev);
+      if (typeof onProgress === "function") {
+        onProgress(ev);
+      }
+    };
+    const onVerboseLine = values.verbose
+      ? (line, stream) => animator.writeLogLine(`[guild:${stream}] ${line}`)
+      : null;
+    const onWarning = (line) => animator.writeLogLine(line);
+    const cleanup = () => {
+      animator.stop();
+      if (signalContext) {
+        signalContext.onCleanup = null;
+      }
+    };
+    return { animator, dispatchProgress, onVerboseLine, onWarning, cleanup };
+  }
 
   if (subcommand === "start") {
     let issueNumber;
@@ -144,154 +174,227 @@ export async function runQuestCommand({
         stderr.write(`Invalid --issue "${values.issue}": expected a positive integer.\n`);
         return { exitCode: 1 };
       }
-    } else {
-      if (!isTTY) {
-        stderr.write("--issue <N> is required in non-interactive mode.\n");
-        return { exitCode: 1 };
+    } else if (!isTTY) {
+      stderr.write("--issue <N> is required in non-interactive mode.\n");
+      return { exitCode: 1 };
+    }
+
+    const { animator, dispatchProgress, onVerboseLine, onWarning, cleanup } =
+      createAnimatorSession();
+    try {
+      if (issueNumber === undefined) {
+        const { repoPath } = resolveConfig({
+          guildRoot,
+          repoArg: values.repo,
+          configArg: values.config,
+        });
+        const fetchStart = Date.now();
+        safeNotify(dispatchProgress, {
+          type: "step_started",
+          persona: "guild",
+          step: "fetch_issues",
+          label: "Fetching open GitHub issues",
+        });
+        let issues;
+        try {
+          issues = await github.listOpenIssues(repoPath);
+        } catch (err) {
+          safeNotify(dispatchProgress, {
+            type: "step_failed",
+            persona: "guild",
+            step: "fetch_issues",
+            label: "Fetch open GitHub issues",
+            summary: err?.message || String(err),
+            durationMs: Date.now() - fetchStart,
+          });
+          throw err;
+        }
+        safeNotify(dispatchProgress, {
+          type: "step_completed",
+          persona: "guild",
+          step: "fetch_issues",
+          label: `Fetched ${Array.isArray(issues) ? issues.length : 0} open GitHub issue(s)`,
+          durationMs: Date.now() - fetchStart,
+        });
+        animator.pause();
+        issueNumber = await promptIssueSelection({ issues, stdin, stdout });
+        animator.resume();
       }
-      const { repoPath } = resolveConfig({
+
+      const res = await startQuest({
         guildRoot,
         repoArg: values.repo,
         configArg: values.config,
+        issueNumber,
+        lenses: values.lenses,
+        branch: values.branch,
+        withPaladin: values["with-paladin"] ? true : undefined,
+        withIllusionist: values["with-illusionist"] ? true : undefined,
+        comments: values["no-comments"] ? false : undefined,
+        adapter: values.adapter,
+        model: values.model,
+        effort: values.effort,
+        verbose: Boolean(values.verbose),
+        onVerboseLine,
+        onProgress: dispatchProgress,
+        onWarning,
+        github,
+        signalContext,
       });
-      issueNumber = await promptIssueSelection({ repoPath, github, stdin, stdout });
-    }
 
-    const res = await startQuest({
-      guildRoot,
-      repoArg: values.repo,
-      configArg: values.config,
-      issueNumber,
-      lenses: values.lenses,
-      branch: values.branch,
-      withPaladin: values["with-paladin"] ? true : undefined,
-      withIllusionist: values["with-illusionist"] ? true : undefined,
-      comments: values["no-comments"] ? false : undefined,
-      adapter: values.adapter,
-      model: values.model,
-      effort: values.effort,
-      verbose: Boolean(values.verbose),
-      github,
-      signalContext,
-    });
-
-    if (res.ok) {
-      stdout.write(`Quest started: ${res.questId}\n`);
-      stdout.write(`State: ${res.state.state}\n`);
-      stdout.write(`Spec: ${res.specPath}\n`);
-      if (res.designPath) {
-        stdout.write(`Design: ${res.designPath}\n`);
+      animator.stop();
+      if (res.ok) {
+        stdout.write(`Quest started: ${res.questId}\n`);
+        stdout.write(`State: ${res.state.state}\n`);
+        stdout.write(`Spec: ${res.specPath}\n`);
+        if (res.designPath) {
+          stdout.write(`Design: ${res.designPath}\n`);
+        }
+        stdout.write(`Unresolved checkpoints (🛑): ${res.unresolvedCheckpoints?.length ?? 0}\n`);
+      } else {
+        stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
       }
-      stdout.write(`Unresolved checkpoints (🛑): ${res.unresolvedCheckpoints?.length ?? 0}\n`);
-    } else {
-      stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
+      return { exitCode: mapStateToExitCode(res.state.state), result: res };
+    } finally {
+      cleanup();
     }
-    return { exitCode: mapStateToExitCode(res.state.state), result: res };
   }
 
   if (subcommand === "revise") {
     const questId = positionals[2];
     if (!questId) {
-      stderr.write("Usage: guild quest revise <quest-id> [--re-audit] [--no-comments] [--verbose]\n");
+      stderr.write(
+        "Usage: guild quest revise <quest-id> [--re-audit] [--no-comments] [--no-anim] [--verbose]\n"
+      );
       return { exitCode: 1 };
     }
-    const res = await reviseSpec({
-      guildRoot,
-      questId,
-      reAudit: Boolean(values["re-audit"]),
-      comments: values["no-comments"] ? false : undefined,
-      verbose: Boolean(values.verbose),
-      github,
-      signalContext,
-    });
-    if (res.ok) {
-      stdout.write(`Spec revised (rev ${res.state.specRevision}): ${res.specPath}\n`);
-      if (res.designPath) {
-        stdout.write(`Design: ${res.designPath}\n`);
+    const { animator, dispatchProgress, onVerboseLine, onWarning, cleanup } =
+      createAnimatorSession();
+    try {
+      const res = await reviseSpec({
+        guildRoot,
+        questId,
+        reAudit: Boolean(values["re-audit"]),
+        comments: values["no-comments"] ? false : undefined,
+        verbose: Boolean(values.verbose),
+        onVerboseLine,
+        onProgress: dispatchProgress,
+        onWarning,
+        github,
+        signalContext,
+      });
+      animator.stop();
+      if (res.ok) {
+        stdout.write(`Spec revised (rev ${res.state.specRevision}): ${res.specPath}\n`);
+        if (res.designPath) {
+          stdout.write(`Design: ${res.designPath}\n`);
+        }
+        if (res.archivedSpecPath) {
+          stdout.write(`Archived DM edit: ${res.archivedSpecPath}\n`);
+        }
+        if (res.archivedDesignPath) {
+          stdout.write(`Archived DM design edit: ${res.archivedDesignPath}\n`);
+        }
+        if (res.diffSummary) {
+          stdout.write(`--- Diff vs DM edit ---\n${res.diffSummary}\n`);
+        }
+        if (res.designDiffSummary) {
+          stdout.write(`--- Design diff vs DM edit ---\n${res.designDiffSummary}\n`);
+        }
+      } else {
+        stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
       }
-      if (res.archivedSpecPath) {
-        stdout.write(`Archived DM edit: ${res.archivedSpecPath}\n`);
-      }
-      if (res.archivedDesignPath) {
-        stdout.write(`Archived DM design edit: ${res.archivedDesignPath}\n`);
-      }
-      if (res.diffSummary) {
-        stdout.write(`--- Diff vs DM edit ---\n${res.diffSummary}\n`);
-      }
-      if (res.designDiffSummary) {
-        stdout.write(`--- Design diff vs DM edit ---\n${res.designDiffSummary}\n`);
-      }
-    } else {
-      stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
+      return { exitCode: mapStateToExitCode(res.state.state), result: res };
+    } finally {
+      cleanup();
     }
-    return { exitCode: mapStateToExitCode(res.state.state), result: res };
   }
 
   if (subcommand === "approve") {
     const questId = positionals[2];
     if (!questId) {
       stderr.write(
-        "Usage: guild quest approve <quest-id> [--with-paladin] [--no-comments] [--allow-open-checkpoints] [--force] [--verbose]\n"
+        "Usage: guild quest approve <quest-id> [--with-paladin] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]\n"
       );
       return { exitCode: 1 };
     }
-    const res = await approveSpec({
-      guildRoot,
-      questId,
-      withPaladin: values["with-paladin"] ? true : undefined,
-      comments: values["no-comments"] ? false : undefined,
-      allowOpenCheckpoints: Boolean(values["allow-open-checkpoints"]),
-      force: Boolean(values.force),
-      verbose: Boolean(values.verbose),
-      github,
-      signalContext,
-    });
-    if (res.ok) {
-      stdout.write(`Quest ${res.questId} reached ${res.state.state}\n`);
-      if (res.pr?.url) {
-        stdout.write(`Pull Request: ${res.pr.url}\n`);
+    const { animator, dispatchProgress, onVerboseLine, onWarning, cleanup } =
+      createAnimatorSession();
+    try {
+      const res = await approveSpec({
+        guildRoot,
+        questId,
+        withPaladin: values["with-paladin"] ? true : undefined,
+        comments: values["no-comments"] ? false : undefined,
+        allowOpenCheckpoints: Boolean(values["allow-open-checkpoints"]),
+        force: Boolean(values.force),
+        verbose: Boolean(values.verbose),
+        onVerboseLine,
+        onProgress: dispatchProgress,
+        onWarning,
+        github,
+        signalContext,
+      });
+      animator.stop();
+      if (res.ok) {
+        stdout.write(`Quest ${res.questId} reached ${res.state.state}\n`);
+        if (res.pr?.url) {
+          stdout.write(`Pull Request: ${res.pr.url}\n`);
+        }
+      } else {
+        stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
       }
-    } else {
-      stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
+      return { exitCode: mapStateToExitCode(res.state.state), result: res };
+    } finally {
+      cleanup();
     }
-    return { exitCode: mapStateToExitCode(res.state.state), result: res };
   }
 
   if (subcommand === "resume") {
     const questId = positionals[2];
     if (!questId) {
       stderr.write(
-        "Usage: guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--no-comments] [--verbose]\n"
+        "Usage: guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]\n"
       );
       return { exitCode: 1 };
     }
-    const res = await resumeQuest({
-      guildRoot,
-      questId,
-      adapter: values.adapter,
-      model: values.model,
-      effort: values.effort,
-      grantRetries: values["grant-retries"] !== undefined ? Number(values["grant-retries"]) : undefined,
-      comments: values["no-comments"] ? false : undefined,
-      verbose: Boolean(values.verbose),
-      github,
-      signalContext,
-    });
-    if (res.ok) {
-      stdout.write(`Quest ${res.questId} state: ${res.state.state}\n`);
-      if (res.specPath) {
-        stdout.write(`Spec: ${res.specPath}\n`);
+    const { animator, dispatchProgress, onVerboseLine, onWarning, cleanup } =
+      createAnimatorSession();
+    try {
+      const res = await resumeQuest({
+        guildRoot,
+        questId,
+        adapter: values.adapter,
+        model: values.model,
+        effort: values.effort,
+        grantRetries: values["grant-retries"] !== undefined ? Number(values["grant-retries"]) : undefined,
+        comments: values["no-comments"] ? false : undefined,
+        verbose: Boolean(values.verbose),
+        onVerboseLine,
+        onProgress: dispatchProgress,
+        onWarning,
+        github,
+        signalContext,
+      });
+      animator.stop();
+      if (res.ok) {
+        stdout.write(`Quest ${res.questId} state: ${res.state.state}\n`);
+        if (res.specPath) {
+          stdout.write(`Spec: ${res.specPath}\n`);
+        }
+        if (res.designPath) {
+          stdout.write(`Design: ${res.designPath}\n`);
+        }
+        if (res.pr?.url) {
+          stdout.write(`Pull Request (${res.pr.state}): ${res.pr.url}\n`);
+        }
+      } else {
+        stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
       }
-      if (res.designPath) {
-        stdout.write(`Design: ${res.designPath}\n`);
-      }
-      if (res.pr?.url) {
-        stdout.write(`Pull Request (${res.pr.state}): ${res.pr.url}\n`);
-      }
-    } else {
-      stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
+      return { exitCode: mapStateToExitCode(res.state.state), result: res };
+    } finally {
+      cleanup();
     }
-    return { exitCode: mapStateToExitCode(res.state.state), result: res };
   }
 
   if (subcommand === "status") {

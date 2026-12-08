@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { safeNotify } from "../core/progress.mjs";
 import { redact } from "../core/redactor.mjs";
 import { writeArtifact } from "../core/store.mjs";
 import { DEFAULT_TIMEOUTS_SEC, validateMarkdownArtifact } from "../core/validators.mjs";
@@ -114,6 +115,7 @@ export async function runBard({
   lang = "pt-BR",
   invokeAdapter,
   secretValues = [],
+  onProgress = null,
 }) {
   if (!state || !ALLOWED_BARD_STATES.has(state.state)) {
     return {
@@ -138,6 +140,20 @@ export async function runBard({
   if (typeof invokeAdapter !== "function") {
     throw new TypeError("runBard requires an invokeAdapter callback.");
   }
+
+  const startMs = Date.now();
+  const relPath = `drafts/article-${lang}.md`;
+  safeNotify(
+    onProgress,
+    {
+      type: "step_started",
+      persona: "bard",
+      step: `bard-${lang}`,
+      label: "Drafting chronicle article",
+      detail: `lang: ${lang} (${relPath})`,
+    },
+    secretValues
+  );
 
   const specText = hasSpec
     ? redact(fs.readFileSync(specPath, "utf8").replace(/\r\n/g, "\n"), secretValues)
@@ -194,34 +210,88 @@ export async function runBard({
       step: `bard-${lang}`,
     });
   } catch (err) {
+    const reason = `Bard adapter threw an error: ${err?.message || String(err)}`;
+    safeNotify(
+      onProgress,
+      {
+        type: "step_failed",
+        persona: "bard",
+        step: `bard-${lang}`,
+        label: `Chronicle (${lang})`,
+        detail: lang,
+        summary: reason,
+        durationMs: Date.now() - startMs,
+      },
+      secretValues
+    );
     return {
       ok: false,
       pauseOrBlock: "BLOCKED_DM",
-      reason: `Bard adapter threw an error: ${err?.message || String(err)}`,
+      reason,
     };
   }
 
   if (!adapterRes || adapterRes.status !== "ok") {
     const status = adapterRes?.status ?? "crash";
+    const reason = `Bard failed with adapter status "${status}"${adapterRes?.error ? `: ${adapterRes.error}` : ""}`;
+    safeNotify(
+      onProgress,
+      {
+        type: "step_failed",
+        persona: "bard",
+        step: `bard-${lang}`,
+        label: `Chronicle (${lang})`,
+        detail: lang,
+        summary: reason,
+        durationMs: adapterRes?.durationMs ?? Date.now() - startMs,
+      },
+      secretValues
+    );
     return {
       ok: false,
       pauseOrBlock: mapAdapterFailureToPauseOrBlock(status),
-      reason: `Bard failed with adapter status "${status}"${adapterRes?.error ? `: ${adapterRes.error}` : ""}`,
+      reason,
     };
   }
 
   const validation = validateMarkdownArtifact(adapterRes.resultText);
   if (!validation.ok) {
+    const reason = `Bard output failed Markdown validation: ${validation.errors.join("; ")}`;
+    safeNotify(
+      onProgress,
+      {
+        type: "step_failed",
+        persona: "bard",
+        step: `bard-${lang}`,
+        label: `Chronicle (${lang})`,
+        detail: lang,
+        summary: reason,
+        durationMs: adapterRes.durationMs ?? Date.now() - startMs,
+      },
+      secretValues
+    );
     return {
       ok: false,
       pauseOrBlock: "BLOCKED_DM",
-      reason: `Bard output failed Markdown validation: ${validation.errors.join("; ")}`,
+      reason,
     };
   }
 
   const cleanDraft = redact(validation.markdown, secretValues);
-  const relPath = `drafts/article-${lang}.md`;
   const written = writeArtifact(questDir, relPath, cleanDraft);
+
+  safeNotify(
+    onProgress,
+    {
+      type: "step_completed",
+      persona: "bard",
+      step: `bard-${lang}`,
+      label: `Drafted ${relPath}`,
+      detail: lang,
+      durationMs: adapterRes.durationMs ?? Date.now() - startMs,
+    },
+    secretValues
+  );
 
   return {
     ok: true,

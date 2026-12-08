@@ -8,6 +8,7 @@ import {
   getHeadSha,
   snapshotIgnoredFiles,
 } from "../core/git.mjs";
+import { safeNotify } from "../core/progress.mjs";
 import { redact } from "../core/redactor.mjs";
 import {
   appendEvent,
@@ -58,6 +59,8 @@ export async function runArtificerAttempt({
   secretValues = [],
   persistState,
   recordEvent,
+  onProgress = null,
+  onWarning = null,
 }) {
   if (typeof invokeAdapter !== "function") {
     throw new TypeError("runArtificerAttempt requires an invokeAdapter callback.");
@@ -74,6 +77,23 @@ export async function runArtificerAttempt({
   const gitOpts = { guildRoot, gitGlobalArgs, secretValues };
   const attempt = (state.retryCounts?.artificerAttempts ?? 0) + 1;
   const expectedHeadSha = state.lastCheckpointSha || (await getHeadSha(repoPath, gitOpts));
+
+  safeNotify(
+    onProgress,
+    {
+      type: "step_started",
+      persona: "artificer",
+      stage: "IMPLEMENTING",
+      step: `artificer-${attempt}`,
+      label: `Forging attempt #${attempt}`,
+      detail:
+        typeof feedback === "string" && feedback.trim().length > 0
+          ? "Addressing prior feedback"
+          : "Implementing spec + tests",
+      attempt,
+    },
+    secretValues
+  );
 
   await emitEvent({
     questId: state.questId,
@@ -166,6 +186,21 @@ export async function runArtificerAttempt({
     const archiveDir = path.join(questDir, "artifacts", `aborted-IMPLEMENTING-${attempt}`);
     await archiveAndRollback(repoPath, expectedHeadSha, archiveDir, preIgnoredSet, gitOpts);
 
+    safeNotify(
+      onProgress,
+      {
+        type: "step_failed",
+        persona: "artificer",
+        stage: "IMPLEMENTING",
+        step: `artificer-${attempt}`,
+        label: `Attempt #${attempt}`,
+        summary: reason,
+        durationMs: adapterRes?.durationMs,
+        attempt,
+      },
+      secretValues
+    );
+
     return {
       ok: false,
       attempt,
@@ -197,7 +232,26 @@ export async function runArtificerAttempt({
 
       const diagnostic = `Warning: Artificer attempt ${attempt} produced zero file changes.`;
       writeArtifact(questDir, `logs/artificer-zero-diff-${attempt}.log`, `${diagnostic}\n`);
-      process.stderr.write(`${diagnostic}\n`);
+      if (typeof onWarning === "function") {
+        onWarning(diagnostic, "stderr");
+      } else {
+        process.stderr.write(`${diagnostic}\n`);
+      }
+
+      safeNotify(
+        onProgress,
+        {
+          type: "step_failed",
+          persona: "artificer",
+          stage: "IMPLEMENTING",
+          step: `artificer-${attempt}`,
+          label: `Attempt #${attempt} (zero diff)`,
+          summary: auditErr.message,
+          durationMs: adapterRes.durationMs ?? 0,
+          attempt,
+        },
+        secretValues
+      );
 
       const maxAttempts =
         (manifest?.retryLimits?.maxArtificerAttempts ?? DEFAULT_RETRY_LIMITS.maxArtificerAttempts) +
@@ -214,6 +268,20 @@ export async function runArtificerAttempt({
 
     const archiveDir = path.join(questDir, "artifacts", `aborted-IMPLEMENTING-${attempt}`);
     await archiveAndRollback(repoPath, expectedHeadSha, archiveDir, preIgnoredSet, gitOpts);
+    safeNotify(
+      onProgress,
+      {
+        type: "step_failed",
+        persona: "artificer",
+        stage: "IMPLEMENTING",
+        step: `artificer-${attempt}`,
+        label: `Attempt #${attempt}`,
+        summary: auditErr.message,
+        durationMs: adapterRes.durationMs ?? 0,
+        attempt,
+      },
+      secretValues
+    );
     return {
       ok: false,
       attempt,
@@ -256,6 +324,20 @@ export async function runArtificerAttempt({
     summary: `Checkpointed Artificer attempt ${attempt} (${auditResult.filesChanged.length} file(s) changed)`,
     artifactRefs: [{ name: `attempt_${attempt}_patch`, path: patchRelPath, sha256: patchSha256 }],
   });
+
+  safeNotify(
+    onProgress,
+    {
+      type: "step_completed",
+      persona: "artificer",
+      stage: "IMPLEMENTING",
+      step: `artificer-${attempt}`,
+      label: `Checkpointed attempt #${attempt} (${auditResult.filesChanged.length} file(s))`,
+      durationMs: adapterRes.durationMs ?? 0,
+      attempt,
+    },
+    secretValues
+  );
 
   return {
     ok: true,

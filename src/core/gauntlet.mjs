@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnProcess } from "./process.mjs";
+import { safeNotify } from "./progress.mjs";
 import { collectSecretValues, redact } from "./redactor.mjs";
 
 export const DEFAULT_PREFLIGHT_TIMEOUT_MS = 60000;
@@ -253,6 +254,7 @@ export async function runPreflight({
   logFile = null,
   secretValues = [],
   onVerboseLine = null,
+  onProgress = null,
   env = process.env,
   exec = null,
 }) {
@@ -346,6 +348,7 @@ export async function runGauntlet({
   reportOutPath = null,
   secretValues = [],
   onVerboseLine = null,
+  onProgress = null,
   env = process.env,
   exec = null,
 }) {
@@ -372,6 +375,20 @@ export async function runGauntlet({
   try {
     const preflightCmd = manifest.gauntlet?.preflightCmd;
     if (Array.isArray(preflightCmd) && preflightCmd.length > 0) {
+      safeNotify(
+        onProgress,
+        {
+          type: "step_started",
+          persona: "gauntlet",
+          stage: "GAUNTLET",
+          step: "gauntlet:preflight",
+          label: "Running preflight",
+          detail: "preflight",
+          required: true,
+        },
+        effectiveSecrets
+      );
+
       const preflightTimeoutMs = Math.min(DEFAULT_PREFLIGHT_TIMEOUT_MS, timeoutMs);
       const preflightResult = await runPreflight({
         preflightCmd,
@@ -386,6 +403,23 @@ export async function runGauntlet({
       });
 
       if (!preflightResult.ok) {
+        safeNotify(
+          onProgress,
+          {
+            type: "step_failed",
+            persona: "gauntlet",
+            stage: "GAUNTLET",
+            step: "gauntlet:preflight",
+            label: "preflight",
+            passed: false,
+            required: true,
+            exitCode: preflightResult.exitCode,
+            durationMs: preflightResult.durationMs,
+            summary: preflightResult.summary,
+          },
+          effectiveSecrets
+        );
+
         const preflightOutput =
           [preflightResult.stdoutText, preflightResult.stderrText].filter(Boolean).join("\n") ||
           preflightResult.summary;
@@ -412,6 +446,22 @@ export async function runGauntlet({
         writeJsonReport(reportOutPath, report);
         return report;
       }
+
+      safeNotify(
+        onProgress,
+        {
+          type: "step_completed",
+          persona: "gauntlet",
+          stage: "GAUNTLET",
+          step: "gauntlet:preflight",
+          label: "preflight",
+          passed: true,
+          required: true,
+          exitCode: preflightResult.exitCode,
+          durationMs: preflightResult.durationMs,
+        },
+        effectiveSecrets
+      );
     }
 
     const commandSpecs = Array.isArray(manifest.gauntlet?.commands)
@@ -421,11 +471,30 @@ export async function runGauntlet({
     const failedOutputs = [];
     let requiredFailed = false;
 
-    for (const cmdSpec of commandSpecs) {
+    for (let i = 0; i < commandSpecs.length; i += 1) {
+      const cmdSpec = commandSpecs[i];
       const required = cmdSpec.required !== false;
       const continueOnFail = cmdSpec.continueOnFail === true;
       const argv = injectDockerQuestLabel(cmdSpec.cmd, questId);
       const [command, ...args] = argv;
+      const cmdIndex = i + 1;
+      const cmdTotal = commandSpecs.length;
+
+      safeNotify(
+        onProgress,
+        {
+          type: "step_started",
+          persona: "gauntlet",
+          stage: "GAUNTLET",
+          step: `gauntlet:${cmdSpec.name}`,
+          label: `Running ${cmdSpec.name}`,
+          detail: `cmd ${cmdIndex}/${cmdTotal}: ${cmdSpec.name} (${required ? "required" : "optional"})`,
+          index: cmdIndex,
+          total: cmdTotal,
+          required,
+        },
+        effectiveSecrets
+      );
 
       logStream?.write(
         `=== [gauntlet] ${cmdSpec.name}: ${redact(argv.join(" "), effectiveSecrets)} ===\n`
@@ -458,7 +527,43 @@ export async function runGauntlet({
         `=== [gauntlet] ${cmdSpec.name} finished (exit=${exitCode}, timedOut=${Boolean(res.timedOut)}, durationMs=${durationMs}) ===\n`
       );
 
-      if (!passed) {
+      if (passed) {
+        safeNotify(
+          onProgress,
+          {
+            type: "step_completed",
+            persona: "gauntlet",
+            stage: "GAUNTLET",
+            step: `gauntlet:${cmdSpec.name}`,
+            label: cmdSpec.name,
+            index: cmdIndex,
+            total: cmdTotal,
+            passed: true,
+            required,
+            exitCode,
+            durationMs,
+          },
+          effectiveSecrets
+        );
+      } else {
+        safeNotify(
+          onProgress,
+          {
+            type: "step_failed",
+            persona: "gauntlet",
+            stage: "GAUNTLET",
+            step: `gauntlet:${cmdSpec.name}`,
+            label: cmdSpec.name,
+            index: cmdIndex,
+            total: cmdTotal,
+            passed: false,
+            required,
+            exitCode: res.timedOut ? "timeout" : exitCode,
+            durationMs,
+          },
+          effectiveSecrets
+        );
+
         const combinedRaw = [res.stdoutText, res.stderrText].filter(Boolean).join("\n");
         const timeoutNote = res.timedOut ? `[timed out after ${timeoutMs}ms]` : "";
         const combined = redact(

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getAdapter } from "../adapters/index.mjs";
+import { createCliAnimator } from "../cli/animator.mjs";
 import { resolveConfig } from "../config/manifest.mjs";
 import { runPreflight } from "../core/gauntlet.mjs";
 import { assertCleanWorkingTree, checkBaseSync } from "../core/git.mjs";
@@ -11,6 +12,7 @@ import {
   ensureRuntimeDirs,
   spawnProcess,
 } from "../core/process.mjs";
+import { safeNotify } from "../core/progress.mjs";
 import { collectSecretValues, redact } from "../core/redactor.mjs";
 import { validateLocalConfig } from "../core/validators.mjs";
 
@@ -74,225 +76,516 @@ export async function runDoctorCommand({
   stderr = process.stderr,
   github = defaultGithub,
   spawnFn = spawnProcess,
+  signalContext = null,
+  onProgress = null,
 } = {}) {
   const checks = [];
   const verbose = Boolean(values.verbose);
-  const onVerboseLine = verbose
-    ? (line, stream) => stderr.write(`[doctor:${stream}] ${line}\n`)
-    : null;
-
-  const nodeMajor = Number.parseInt(process.versions.node.split(".")[0], 10);
-  checks.push({
-    name: "node >= 22",
-    ok: Number.isInteger(nodeMajor) && nodeMajor >= 22,
-    details: `v${process.versions.node}`,
+  const animator = createCliAnimator({
+    stream: stderr,
+    noAnim: Boolean(values["no-anim"]),
+    verbose,
   });
-
-  try {
-    const gitRes = await spawnFn({
-      command: "git",
-      args: ["--version"],
-      cwd: guildRoot,
-      timeoutMs: 10000,
-    });
-    const parsed = parseMinGitVersion(gitRes.stdoutText);
-    const ok = gitRes.exitCode === 0 && isGitAtLeast224(parsed);
-    checks.push({
-      name: "git >= 2.24",
-      ok,
-      details: parsed ? parsed.raw : (gitRes.stderrText || gitRes.stdoutText || "git not found").trim(),
-    });
-  } catch (err) {
-    checks.push({
-      name: "git >= 2.24",
-      ok: false,
-      details: err?.message || String(err),
-    });
+  if (signalContext) {
+    signalContext.onCleanup = () => animator.stop();
   }
 
-  let resolvedConfig = null;
-  if (values.repo || values.config) {
+  let currentSecrets = collectSecretValues(process.env);
+  const dispatchProgress = (ev) => {
+    animator.handleProgress(ev);
+    if (typeof onProgress === "function") {
+      onProgress(ev);
+    }
+  };
+  const onVerboseLine = verbose
+    ? (line, stream) => animator.writeLogLine(`[doctor:${stream}] ${redact(line, currentSecrets)}`)
+    : null;
+
+  let plannedTotal = 3; // git, gh, adapter
+
+  try {
+    const nodeMajor = Number.parseInt(process.versions.node.split(".")[0], 10);
+    checks.push({
+      name: "node >= 22",
+      ok: Number.isInteger(nodeMajor) && nodeMajor >= 22,
+      details: `v${process.versions.node}`,
+    });
+
+    const gitStart = Date.now();
+    safeNotify(
+      dispatchProgress,
+      {
+        type: "doctor_check_started",
+        persona: "guild",
+        step: "git",
+        label: "Checking git >= 2.24",
+        detail: "git --version",
+        total: plannedTotal,
+      },
+      currentSecrets
+    );
     try {
-      resolvedConfig = resolveConfig({
-        guildRoot,
-        repoArg: values.repo,
-        configArg: values.config,
-        cliOverrides: {
-          ...(values.adapter !== undefined ? { adapter: values.adapter } : {}),
-        },
+      const gitRes = await spawnFn({
+        command: "git",
+        args: ["--version"],
+        cwd: guildRoot,
+        timeoutMs: 10000,
       });
+      const parsed = parseMinGitVersion(gitRes.stdoutText);
+      const ok = gitRes.exitCode === 0 && isGitAtLeast224(parsed);
       checks.push({
-        name: "config",
-        ok: true,
-        details: `repo=${resolvedConfig.repoSlug}, path=${resolvedConfig.repoPath || "<unset>"}`,
+        name: "git >= 2.24",
+        ok,
+        details: parsed ? parsed.raw : (gitRes.stderrText || gitRes.stdoutText || "git not found").trim(),
       });
+      safeNotify(
+        dispatchProgress,
+        {
+          type: "doctor_check_done",
+          persona: "guild",
+          step: "git",
+          label: "git >= 2.24",
+          ok,
+          durationMs: Date.now() - gitStart,
+        },
+        currentSecrets
+      );
     } catch (err) {
       checks.push({
-        name: "config",
+        name: "git >= 2.24",
         ok: false,
         details: err?.message || String(err),
       });
+      safeNotify(
+        dispatchProgress,
+        {
+          type: "doctor_check_done",
+          persona: "guild",
+          step: "git",
+          label: "git >= 2.24",
+          ok: false,
+          durationMs: Date.now() - gitStart,
+        },
+        currentSecrets
+      );
     }
-  }
 
-  const repoPath = resolvedConfig?.repoPath;
-  const manifest = resolvedConfig?.manifest;
-  const effective = resolvedConfig?.effective;
-  const localConfig = resolvedConfig?.localConfig ?? loadLocalConfigSafe(guildRoot);
-  const secretValues = collectSecretValues(process.env, effective?.secretEnvVars ?? localConfig.secretEnvVars);
-
-  try {
-    const auth = await github.checkAuth({
-      cwd: repoPath && fs.existsSync(repoPath) ? repoPath : guildRoot,
-      secretValues,
-    });
-    checks.push({
-      name: "gh auth status",
-      ok: Boolean(auth.ok),
-      details: String(auth.details || "").split(/\r?\n/)[0] || (auth.ok ? "Authenticated" : "Not authenticated"),
-    });
-  } catch (err) {
-    checks.push({
-      name: "gh auth status",
-      ok: false,
-      details: err?.message || String(err),
-    });
-  }
-
-  if (resolvedConfig) {
-    const gitOpts = {
-      guildRoot,
-      gitGlobalArgs: effective.gitGlobalArgs,
-      secretValues,
-      onVerboseLine,
-    };
-
-    if (!repoPath || !fs.existsSync(repoPath)) {
-      checks.push({
-        name: "repo working tree",
-        ok: false,
-        details: `Repository path does not exist: ${String(repoPath)}`,
-      });
-      checks.push({
-        name: "base branch sync",
-        ok: false,
-        details: "Skipped (missing repoPath)",
-      });
-    } else {
+    let resolvedConfig = null;
+    if (values.repo || values.config) {
       try {
-        await assertCleanWorkingTree(repoPath, gitOpts);
+        resolvedConfig = resolveConfig({
+          guildRoot,
+          repoArg: values.repo,
+          configArg: values.config,
+          cliOverrides: {
+            ...(values.adapter !== undefined ? { adapter: values.adapter } : {}),
+          },
+        });
         checks.push({
-          name: "repo working tree",
+          name: "config",
           ok: true,
-          details: "clean",
+          details: `repo=${resolvedConfig.repoSlug}, path=${resolvedConfig.repoPath || "<unset>"}`,
         });
       } catch (err) {
+        checks.push({
+          name: "config",
+          ok: false,
+          details: err?.message || String(err),
+        });
+      }
+    }
+
+    const repoPath = resolvedConfig?.repoPath;
+    const manifest = resolvedConfig?.manifest;
+    const effective = resolvedConfig?.effective;
+    const localConfig = resolvedConfig?.localConfig ?? loadLocalConfigSafe(guildRoot);
+    const secretValues = collectSecretValues(process.env, effective?.secretEnvVars ?? localConfig.secretEnvVars);
+    currentSecrets = secretValues;
+
+    if (resolvedConfig && repoPath && fs.existsSync(repoPath)) {
+      plannedTotal += 2; // repo working tree + base branch sync
+      if (usesDockerInGauntlet(manifest)) {
+        plannedTotal += 1;
+      }
+      if (Array.isArray(manifest.gauntlet?.preflightCmd) && manifest.gauntlet.preflightCmd.length > 0) {
+        plannedTotal += 1;
+      }
+    }
+
+    const ghStart = Date.now();
+    safeNotify(
+      dispatchProgress,
+      {
+        type: "doctor_check_started",
+        persona: "guild",
+        step: "gh_auth",
+        label: "Checking gh auth status",
+        detail: "GitHub CLI authentication",
+        total: plannedTotal,
+      },
+      currentSecrets
+    );
+    try {
+      const auth = await github.checkAuth({
+        cwd: repoPath && fs.existsSync(repoPath) ? repoPath : guildRoot,
+        secretValues,
+      });
+      const authOk = Boolean(auth.ok);
+      checks.push({
+        name: "gh auth status",
+        ok: authOk,
+        details: String(auth.details || "").split(/\r?\n/)[0] || (authOk ? "Authenticated" : "Not authenticated"),
+      });
+      safeNotify(
+        dispatchProgress,
+        {
+          type: "doctor_check_done",
+          persona: "guild",
+          step: "gh_auth",
+          label: "gh auth status",
+          ok: authOk,
+          durationMs: Date.now() - ghStart,
+        },
+        currentSecrets
+      );
+    } catch (err) {
+      checks.push({
+        name: "gh auth status",
+        ok: false,
+        details: err?.message || String(err),
+      });
+      safeNotify(
+        dispatchProgress,
+        {
+          type: "doctor_check_done",
+          persona: "guild",
+          step: "gh_auth",
+          label: "gh auth status",
+          ok: false,
+          durationMs: Date.now() - ghStart,
+        },
+        currentSecrets
+      );
+    }
+
+    if (resolvedConfig) {
+      const gitOpts = {
+        guildRoot,
+        gitGlobalArgs: effective.gitGlobalArgs,
+        secretValues,
+        onVerboseLine,
+      };
+
+      if (!repoPath || !fs.existsSync(repoPath)) {
         checks.push({
           name: "repo working tree",
           ok: false,
-          details: err?.message || String(err),
+          details: `Repository path does not exist: ${String(repoPath)}`,
         });
-      }
-
-      try {
-        const sync = await checkBaseSync(repoPath, manifest.baseBranch, gitOpts);
-        const synced = sync.behind === 0 && sync.ahead === 0;
-        checks.push({
-          name: "base branch sync",
-          ok: synced,
-          details: `${manifest.baseBranch} (ahead=${sync.ahead}, behind=${sync.behind})`,
-        });
-      } catch (err) {
         checks.push({
           name: "base branch sync",
           ok: false,
-          details: err?.message || String(err),
+          details: "Skipped (missing repoPath)",
         });
-      }
-
-      if (usesDockerInGauntlet(manifest)) {
+      } else {
+        const treeStart = Date.now();
+        safeNotify(
+          dispatchProgress,
+          {
+            type: "doctor_check_started",
+            persona: "guild",
+            step: "repo_working_tree",
+            label: "Checking repo working tree",
+            detail: resolvedConfig.repoSlug,
+            total: plannedTotal,
+          },
+          currentSecrets
+        );
         try {
-          const dockerRes = await spawnFn({
-            command: "docker",
-            args: ["info", "--format", "{{.ServerVersion}}"],
-            cwd: repoPath,
-            timeoutMs: 15000,
-          });
+          await assertCleanWorkingTree(repoPath, gitOpts);
           checks.push({
-            name: "docker",
-            ok: !dockerRes.timedOut && dockerRes.exitCode === 0,
-            details:
-              dockerRes.exitCode === 0
-                ? `Docker server ${dockerRes.stdoutText.trim() || "ready"}`
-                : redact(
-                    (dockerRes.stderrText || dockerRes.stdoutText || `exit ${dockerRes.exitCode}`).trim(),
-                    secretValues
-                  ),
+            name: "repo working tree",
+            ok: true,
+            details: "clean",
           });
+          safeNotify(
+            dispatchProgress,
+            {
+              type: "doctor_check_done",
+              persona: "guild",
+              step: "repo_working_tree",
+              label: "repo working tree",
+              ok: true,
+              durationMs: Date.now() - treeStart,
+            },
+            currentSecrets
+          );
         } catch (err) {
           checks.push({
-            name: "docker",
+            name: "repo working tree",
             ok: false,
             details: err?.message || String(err),
           });
+          safeNotify(
+            dispatchProgress,
+            {
+              type: "doctor_check_done",
+              persona: "guild",
+              step: "repo_working_tree",
+              label: "repo working tree",
+              ok: false,
+              durationMs: Date.now() - treeStart,
+            },
+            currentSecrets
+          );
+        }
+
+        const syncStart = Date.now();
+        safeNotify(
+          dispatchProgress,
+          {
+            type: "doctor_check_started",
+            persona: "guild",
+            step: "base_branch_sync",
+            label: "Checking base branch sync",
+            detail: manifest.baseBranch,
+            total: plannedTotal,
+          },
+          currentSecrets
+        );
+        try {
+          const sync = await checkBaseSync(repoPath, manifest.baseBranch, gitOpts);
+          const synced = sync.behind === 0 && sync.ahead === 0;
+          checks.push({
+            name: "base branch sync",
+            ok: synced,
+            details: `${manifest.baseBranch} (ahead=${sync.ahead}, behind=${sync.behind})`,
+          });
+          safeNotify(
+            dispatchProgress,
+            {
+              type: "doctor_check_done",
+              persona: "guild",
+              step: "base_branch_sync",
+              label: "base branch sync",
+              ok: synced,
+              durationMs: Date.now() - syncStart,
+            },
+            currentSecrets
+          );
+        } catch (err) {
+          checks.push({
+            name: "base branch sync",
+            ok: false,
+            details: err?.message || String(err),
+          });
+          safeNotify(
+            dispatchProgress,
+            {
+              type: "doctor_check_done",
+              persona: "guild",
+              step: "base_branch_sync",
+              label: "base branch sync",
+              ok: false,
+              durationMs: Date.now() - syncStart,
+            },
+            currentSecrets
+          );
+        }
+
+        if (usesDockerInGauntlet(manifest)) {
+          const dockerStart = Date.now();
+          safeNotify(
+            dispatchProgress,
+            {
+              type: "doctor_check_started",
+              persona: "guild",
+              step: "docker",
+              label: "Checking docker",
+              detail: "docker info",
+              total: plannedTotal,
+            },
+            currentSecrets
+          );
+          try {
+            const dockerRes = await spawnFn({
+              command: "docker",
+              args: ["info", "--format", "{{.ServerVersion}}"],
+              cwd: repoPath,
+              timeoutMs: 15000,
+            });
+            const dockerOk = !dockerRes.timedOut && dockerRes.exitCode === 0;
+            checks.push({
+              name: "docker",
+              ok: dockerOk,
+              details:
+                dockerRes.exitCode === 0
+                  ? `Docker server ${dockerRes.stdoutText.trim() || "ready"}`
+                  : redact(
+                      (dockerRes.stderrText || dockerRes.stdoutText || `exit ${dockerRes.exitCode}`).trim(),
+                      secretValues
+                    ),
+            });
+            safeNotify(
+              dispatchProgress,
+              {
+                type: "doctor_check_done",
+                persona: "guild",
+                step: "docker",
+                label: "docker",
+                ok: dockerOk,
+                durationMs: Date.now() - dockerStart,
+              },
+              currentSecrets
+            );
+          } catch (err) {
+            checks.push({
+              name: "docker",
+              ok: false,
+              details: err?.message || String(err),
+            });
+            safeNotify(
+              dispatchProgress,
+              {
+                type: "doctor_check_done",
+                persona: "guild",
+                step: "docker",
+                label: "docker",
+                ok: false,
+                durationMs: Date.now() - dockerStart,
+              },
+              currentSecrets
+            );
+          }
+        }
+
+        if (Array.isArray(manifest.gauntlet?.preflightCmd) && manifest.gauntlet.preflightCmd.length > 0) {
+          const preStart = Date.now();
+          safeNotify(
+            dispatchProgress,
+            {
+              type: "doctor_check_started",
+              persona: "guild",
+              step: "gauntlet_preflight",
+              label: "Checking gauntlet preflight",
+              detail: resolvedConfig.repoSlug,
+              total: plannedTotal,
+            },
+            currentSecrets
+          );
+          const preRes = await runPreflight({
+            preflightCmd: manifest.gauntlet.preflightCmd,
+            repoPath,
+            secretValues,
+            onVerboseLine,
+          });
+          checks.push({
+            name: "gauntlet preflight",
+            ok: preRes.ok,
+            details: preRes.summary,
+          });
+          safeNotify(
+            dispatchProgress,
+            {
+              type: "doctor_check_done",
+              persona: "guild",
+              step: "gauntlet_preflight",
+              label: "gauntlet preflight",
+              ok: preRes.ok,
+              durationMs: Date.now() - preStart,
+            },
+            currentSecrets
+          );
         }
       }
+    }
 
-      if (Array.isArray(manifest.gauntlet?.preflightCmd) && manifest.gauntlet.preflightCmd.length > 0) {
-        const preRes = await runPreflight({
-          preflightCmd: manifest.gauntlet.preflightCmd,
-          repoPath,
-          secretValues,
-          onVerboseLine,
-        });
-        checks.push({
-          name: "gauntlet preflight",
-          ok: preRes.ok,
-          details: preRes.summary,
-        });
-      }
+    const adapterName = values.adapter ?? effective?.adapter ?? localConfig.defaultAdapter ?? "agy";
+    const adapterStart = Date.now();
+    safeNotify(
+      dispatchProgress,
+      {
+        type: "doctor_check_started",
+        persona: "guild",
+        step: `adapter:${adapterName}`,
+        label: `Probing adapter (${adapterName})`,
+        detail: adapterName,
+        total: plannedTotal,
+      },
+      currentSecrets
+    );
+    try {
+      const adapter = getAdapter(adapterName, localConfig);
+      const runtimeDirs = ensureRuntimeDirs(guildRoot);
+      const { env, secretValues: envSecrets } = buildAgentEnv({
+        baseEnv: process.env,
+        requiredEnvVars: adapter.requiredEnvVars(),
+        runtimeDirs,
+        secretEnvNames: localConfig.secretEnvVars,
+      });
+      const combinedSecrets = [...new Set([...secretValues, ...envSecrets])];
+      currentSecrets = combinedSecrets;
+      const probeExec = createAdapterExec({
+        cwd: repoPath && fs.existsSync(repoPath) ? repoPath : guildRoot,
+        env,
+        secretValues: combinedSecrets,
+        logDir: null,
+        onVerboseLine,
+      });
+      const probeRes = await adapter.probe(probeExec);
+      const probeOk = Boolean(probeRes.ok);
+      checks.push({
+        name: `adapter (${adapterName})`,
+        ok: probeOk,
+        details: redact(
+          `${probeRes.version || "unknown"}${probeRes.details ? ` — ${probeRes.details}` : ""}`,
+          combinedSecrets
+        ),
+      });
+      safeNotify(
+        dispatchProgress,
+        {
+          type: "doctor_check_done",
+          persona: "guild",
+          step: `adapter:${adapterName}`,
+          label: `adapter (${adapterName})`,
+          ok: probeOk,
+          durationMs: Date.now() - adapterStart,
+        },
+        currentSecrets
+      );
+    } catch (err) {
+      checks.push({
+        name: `adapter (${adapterName})`,
+        ok: false,
+        details: err?.message || String(err),
+      });
+      safeNotify(
+        dispatchProgress,
+        {
+          type: "doctor_check_done",
+          persona: "guild",
+          step: `adapter:${adapterName}`,
+          label: `adapter (${adapterName})`,
+          ok: false,
+          durationMs: Date.now() - adapterStart,
+        },
+        currentSecrets
+      );
+    }
+
+    animator.stop();
+    const ok = checks.every((c) => c.ok);
+    stdout.write(formatCheckTable(checks));
+    return {
+      ok,
+      checks,
+      exitCode: ok ? 0 : 1,
+    };
+  } finally {
+    animator.stop();
+    if (signalContext) {
+      signalContext.onCleanup = null;
     }
   }
-
-  const adapterName = values.adapter ?? effective?.adapter ?? localConfig.defaultAdapter ?? "agy";
-  try {
-    const adapter = getAdapter(adapterName, localConfig);
-    const runtimeDirs = ensureRuntimeDirs(guildRoot);
-    const { env, secretValues: envSecrets } = buildAgentEnv({
-      baseEnv: process.env,
-      requiredEnvVars: adapter.requiredEnvVars(),
-      runtimeDirs,
-      secretEnvNames: localConfig.secretEnvVars,
-    });
-    const probeExec = createAdapterExec({
-      cwd: repoPath && fs.existsSync(repoPath) ? repoPath : guildRoot,
-      env,
-      secretValues: [...new Set([...secretValues, ...envSecrets])],
-      logDir: null,
-      onVerboseLine,
-    });
-    const probeRes = await adapter.probe(probeExec);
-    checks.push({
-      name: `adapter (${adapterName})`,
-      ok: Boolean(probeRes.ok),
-      details: redact(
-        `${probeRes.version || "unknown"}${probeRes.details ? ` — ${probeRes.details}` : ""}`,
-        [...new Set([...secretValues, ...envSecrets])]
-      ),
-    });
-  } catch (err) {
-    checks.push({
-      name: `adapter (${adapterName})`,
-      ok: false,
-      details: err?.message || String(err),
-    });
-  }
-
-  const ok = checks.every((c) => c.ok);
-  stdout.write(formatCheckTable(checks));
-  return {
-    ok,
-    checks,
-    exitCode: ok ? 0 : 1,
-  };
 }

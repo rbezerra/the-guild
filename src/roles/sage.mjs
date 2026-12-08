@@ -7,6 +7,7 @@ import {
   getHeadSha,
   snapshotIgnoredFiles,
 } from "../core/git.mjs";
+import { safeNotify } from "../core/progress.mjs";
 import { redact } from "../core/redactor.mjs";
 import {
   appendEvent,
@@ -149,6 +150,7 @@ export async function runSagePhase({
   persistState,
   recordEvent,
   onPersonaComplete = null,
+  onProgress = null,
 }) {
   if (mode !== "initial" && mode !== "revise" && mode !== "re_audit") {
     throw new Error(`Invalid Sage mode "${String(mode)}". Expected "initial", "revise", or "re_audit".`);
@@ -207,8 +209,29 @@ export async function runSagePhase({
     outputRelPaths,
     timeoutMs,
     onSuccess,
+    progressMeta = {},
   }) {
     let validationFeedback = "";
+    const stepLabel = progressMeta.label || stepId;
+    const completedLabel = progressMeta.completedLabel || stepLabel;
+    const extraMeta = {
+      ...(progressMeta.lensIndex !== undefined ? { lensIndex: progressMeta.lensIndex } : {}),
+      ...(progressMeta.lensTotal !== undefined ? { lensTotal: progressMeta.lensTotal } : {}),
+    };
+
+    safeNotify(
+      onProgress,
+      {
+        type: "step_started",
+        persona: role,
+        stage: "ANALYZING",
+        step: stepId,
+        label: stepLabel,
+        ...(progressMeta.detail !== undefined ? { detail: progressMeta.detail } : {}),
+        ...extraMeta,
+      },
+      secretValues
+    );
 
     while (true) {
       let promptBody = renderPromptTemplate(path.join(guildRoot, templateRelPath), templateVars);
@@ -231,10 +254,24 @@ export async function runSagePhase({
           step: stepId,
         });
       } catch (err) {
+        const reason = `${role} adapter invocation threw an error during ${stepId}: ${err?.message || String(err)}`;
+        safeNotify(
+          onProgress,
+          {
+            type: "step_failed",
+            persona: role,
+            stage: "ANALYZING",
+            step: stepId,
+            label: stepLabel,
+            summary: reason,
+            ...extraMeta,
+          },
+          secretValues
+        );
         return {
           ok: false,
           pauseOrBlock: "BLOCKED_DM",
-          reason: `${role} adapter invocation threw an error during ${stepId}: ${err?.message || String(err)}`,
+          reason,
         };
       }
 
@@ -247,6 +284,19 @@ export async function runSagePhase({
         } catch {
           // Best-effort rollback if repo mutation check failed
         }
+        safeNotify(
+          onProgress,
+          {
+            type: "step_failed",
+            persona: role,
+            stage: "ANALYZING",
+            step: stepId,
+            label: stepLabel,
+            summary: mutationErr.message,
+            ...extraMeta,
+          },
+          secretValues
+        );
         return {
           ok: false,
           pauseOrBlock: "BLOCKED_DM",
@@ -258,10 +308,25 @@ export async function runSagePhase({
       if (!adapterRes || adapterRes.status !== "ok") {
         const status = adapterRes?.status ?? "crash";
         const detail = adapterRes?.error ? `: ${adapterRes.error}` : "";
+        const reason = `${role} step "${stepId}" failed with adapter status "${status}"${detail}`;
+        safeNotify(
+          onProgress,
+          {
+            type: "step_failed",
+            persona: role,
+            stage: "ANALYZING",
+            step: stepId,
+            label: stepLabel,
+            summary: reason,
+            durationMs: adapterRes?.durationMs,
+            ...extraMeta,
+          },
+          secretValues
+        );
         return {
           ok: false,
           pauseOrBlock: mapAdapterFailureToPauseOrBlock(status),
-          reason: `${role} step "${stepId}" failed with adapter status "${status}"${detail}`,
+          reason,
         };
       }
 
@@ -271,7 +336,21 @@ export async function runSagePhase({
         const writtenArtifacts = outputRelPaths.map((relPath) =>
           writeArtifact(questDir, relPath, cleanMarkdown)
         );
-        await onSuccess(writtenArtifacts, cleanMarkdown, adapterRes);
+        const extraCompleted = (await onSuccess(writtenArtifacts, cleanMarkdown, adapterRes)) ?? {};
+        safeNotify(
+          onProgress,
+          {
+            type: "step_completed",
+            persona: role,
+            stage: "ANALYZING",
+            step: stepId,
+            label: completedLabel,
+            durationMs: adapterRes.durationMs ?? 0,
+            ...extraMeta,
+            ...(extraCompleted && typeof extraCompleted === "object" ? extraCompleted : {}),
+          },
+          secretValues
+        );
         return {
           ok: true,
           markdown: cleanMarkdown,
@@ -293,12 +372,43 @@ export async function runSagePhase({
 
       const errorSummary = validation.errors.join("; ");
       if (nextRetryCount >= specRetryLimit) {
+        const reason = `Markdown validation failed in "${stepId}" (${errorSummary}); spec retry limit (${specRetryLimit}) reached.`;
+        safeNotify(
+          onProgress,
+          {
+            type: "step_failed",
+            persona: role,
+            stage: "ANALYZING",
+            step: stepId,
+            label: stepLabel,
+            summary: reason,
+            durationMs: adapterRes.durationMs ?? 0,
+            ...extraMeta,
+          },
+          secretValues
+        );
         return {
           ok: false,
           pauseOrBlock: "BLOCKED_DM",
-          reason: `Markdown validation failed in "${stepId}" (${errorSummary}); spec retry limit (${specRetryLimit}) reached.`,
+          reason,
         };
       }
+
+      safeNotify(
+        onProgress,
+        {
+          type: "step_retry",
+          persona: role,
+          stage: "ANALYZING",
+          step: stepId,
+          label: stepLabel,
+          detail: `Markdown retry ${nextRetryCount}/${specRetryLimit}`,
+          retryAttempt: nextRetryCount,
+          retryMax: specRetryLimit,
+          ...extraMeta,
+        },
+        secretValues
+      );
 
       validationFeedback = [
         "## Previous Output Validation Failure",
@@ -314,22 +424,42 @@ export async function runSagePhase({
       : manifest?.defaultLenses ?? ["combined"];
     const lensOutputs = [];
 
-    for (const lens of lenses) {
+    for (let i = 0; i < lenses.length; i += 1) {
+      const lens = lenses[i];
+      const lensIndex = i + 1;
+      const lensTotal = lenses.length;
+      const lensLabel = `lens ${lensIndex}/${lensTotal}: ${lens}`;
       const relPath = `artifacts/goldfish-${lens}.md`;
       const existingRecord = state.substeps[rev].lenses[lens];
+      const stepId = rev === "1" ? `goldfish-${lens}` : `goldfish-${lens}-rev${rev}`;
 
       if (isSubstepCompleted(questDir, existingRecord)) {
         const existingMd = fs.readFileSync(path.join(questDir, relPath), "utf8").replace(/\r\n/g, "\n");
+        const counts = countSeverities(existingMd);
+        safeNotify(
+          onProgress,
+          {
+            type: "step_completed",
+            persona: "goldfish",
+            stage: "ANALYZING",
+            step: stepId,
+            label: lensLabel,
+            lensIndex,
+            lensTotal,
+            counts,
+            cached: true,
+          },
+          secretValues
+        );
         lensOutputs.push({
           lens,
           markdown: existingMd,
-          counts: countSeverities(existingMd),
+          counts,
           durationMs: undefined,
         });
         continue;
       }
 
-      const stepId = rev === "1" ? `goldfish-${lens}` : `goldfish-${lens}-rev${rev}`;
       const stepRes = await runMarkdownStep({
         stepId,
         role: "goldfish",
@@ -341,6 +471,13 @@ export async function runSagePhase({
         },
         outputRelPaths: [relPath],
         timeoutMs: goldfishTimeoutMs,
+        progressMeta: {
+          label: "Auditing spec draft",
+          detail: lensLabel,
+          completedLabel: lensLabel,
+          lensIndex,
+          lensTotal,
+        },
         onSuccess: async ([written], markdown, adapterRes) => {
           state.substeps[rev].lenses[lens] = {
             path: written.path,
@@ -365,6 +502,7 @@ export async function runSagePhase({
             summary: `Goldfish ${lens} completed (BLOCKER: ${counts.BLOCKER}, MAJOR: ${counts.MAJOR}, NIT: ${counts.NIT})`,
             artifactRefs: [{ name: `goldfish_${lens}`, path: written.path, sha256: written.sha256 }],
           });
+          return { counts };
         },
       });
 
@@ -409,8 +547,33 @@ export async function runSagePhase({
   async function ensureSummary(lensOutputs) {
     const summaryRelPath = "artifacts/goldfish-summary.md";
     if (isSubstepCompleted(questDir, state.substeps[rev].summary)) {
+      safeNotify(
+        onProgress,
+        {
+          type: "step_completed",
+          persona: "goldfish",
+          stage: "ANALYZING",
+          step: "goldfish-summary",
+          label: "Compiled Goldfish summary",
+          cached: true,
+        },
+        secretValues
+      );
       return fs.readFileSync(path.join(questDir, summaryRelPath), "utf8").replace(/\r\n/g, "\n");
     }
+
+    safeNotify(
+      onProgress,
+      {
+        type: "step_started",
+        persona: "goldfish",
+        stage: "ANALYZING",
+        step: "goldfish-summary",
+        label: "Compiling Goldfish summary",
+        detail: `rev ${rev}`,
+      },
+      secretValues
+    );
 
     const summaryMd = redact(compileGoldfishSummary(lensOutputs), secretValues);
     const written = writeArtifact(questDir, summaryRelPath, summaryMd);
@@ -437,23 +600,48 @@ export async function runSagePhase({
       artifactRefs: [{ name: "goldfish_summary", path: written.path, sha256: written.sha256 }],
     });
 
+    safeNotify(
+      onProgress,
+      {
+        type: "step_completed",
+        persona: "goldfish",
+        stage: "ANALYZING",
+        step: "goldfish-summary",
+        label: "Compiled Goldfish summary",
+        durationMs: 0,
+      },
+      secretValues
+    );
+
     return summaryMd;
   }
 
   async function ensureSynthesize(draftMarkdown, summaryMarkdown) {
     const specAbsPath = path.join(questDir, "spec.md");
     const baselineAbsPath = path.join(questDir, "spec.baseline.md");
+    const stepId = rev === "1" ? "sage-synthesize" : `sage-synthesize-rev${rev}`;
 
     if (
       isSubstepCompleted(questDir, state.substeps[rev].synthesize) &&
       fs.existsSync(specAbsPath) &&
       fs.existsSync(baselineAbsPath)
     ) {
+      safeNotify(
+        onProgress,
+        {
+          type: "step_completed",
+          persona: "sage",
+          stage: "ANALYZING",
+          step: stepId,
+          label: "Synthesized spec.md",
+          cached: true,
+        },
+        secretValues
+      );
       const existingSpec = fs.readFileSync(specAbsPath, "utf8").replace(/\r\n/g, "\n");
       return { ok: true, specMarkdown: existingSpec, durationMs: undefined };
     }
 
-    const stepId = rev === "1" ? "sage-synthesize" : `sage-synthesize-rev${rev}`;
     const stepRes = await runMarkdownStep({
       stepId,
       role: "sage",
@@ -465,6 +653,11 @@ export async function runSagePhase({
       },
       outputRelPaths: ["spec.md", "spec.baseline.md"],
       timeoutMs: sageTimeoutMs,
+      progressMeta: {
+        label: "Synthesizing spec.md",
+        detail: `rev ${rev}`,
+        completedLabel: "Synthesized spec.md",
+      },
       onSuccess: async ([specWritten], _markdown, adapterRes) => {
         state.substeps[rev].synthesize = {
           path: specWritten.path,
@@ -504,12 +697,25 @@ export async function runSagePhase({
 
   if (mode === "initial") {
     const draftRelPath = "artifacts/spec.draft.md";
+    const draftStepId = rev === "1" ? "sage-draft" : `sage-draft-rev${rev}`;
     let draftMarkdown;
     if (isSubstepCompleted(questDir, state.substeps[rev].draft)) {
+      safeNotify(
+        onProgress,
+        {
+          type: "step_completed",
+          persona: "sage",
+          stage: "ANALYZING",
+          step: draftStepId,
+          label: "Drafted spec.draft.md",
+          cached: true,
+        },
+        secretValues
+      );
       draftMarkdown = fs.readFileSync(path.join(questDir, draftRelPath), "utf8").replace(/\r\n/g, "\n");
     } else {
       const draftRes = await runMarkdownStep({
-        stepId: rev === "1" ? "sage-draft" : `sage-draft-rev${rev}`,
+        stepId: draftStepId,
         role: "sage",
         templateRelPath: "prompts/egm/sage-draft.md",
         templateVars: {
@@ -520,6 +726,11 @@ export async function runSagePhase({
         },
         outputRelPaths: [draftRelPath],
         timeoutMs: sageTimeoutMs,
+        progressMeta: {
+          label: "Drafting spec.draft.md",
+          detail: `rev ${rev}`,
+          completedLabel: "Drafted spec.draft.md",
+        },
         onSuccess: async ([written], _markdown, adapterRes) => {
           state.substeps[rev].draft = {
             path: written.path,
@@ -598,16 +809,29 @@ export async function runSagePhase({
       : "";
 
     if (mode === "revise") {
+      const reviseStepId = `sage-revise-rev${rev}`;
       if (
         isSubstepCompleted(questDir, state.substeps[rev].revise) &&
         fs.existsSync(specPath) &&
         fs.existsSync(baselinePath)
       ) {
+        safeNotify(
+          onProgress,
+          {
+            type: "step_completed",
+            persona: "sage",
+            stage: "ANALYZING",
+            step: reviseStepId,
+            label: "Revised spec.md",
+            cached: true,
+          },
+          secretValues
+        );
         finalSpecMarkdown = fs.readFileSync(specPath, "utf8").replace(/\r\n/g, "\n");
         sageDurationMs = undefined;
       } else {
         const reviseRes = await runMarkdownStep({
-          stepId: `sage-revise-rev${rev}`,
+          stepId: reviseStepId,
           role: "sage",
           templateRelPath: "prompts/egm/sage-revise.md",
           templateVars: {
@@ -617,6 +841,11 @@ export async function runSagePhase({
           },
           outputRelPaths: ["spec.md", "spec.baseline.md"],
           timeoutMs: sageTimeoutMs,
+          progressMeta: {
+            label: "Revising spec.md",
+            detail: `rev ${rev}`,
+            completedLabel: "Revised spec.md",
+          },
           onSuccess: async ([specWritten], _markdown, adapterRes) => {
             state.substeps[rev].revise = {
               path: specWritten.path,
@@ -657,12 +886,25 @@ export async function runSagePhase({
     } else {
       // mode === "re_audit"
       const draftRelPath = "artifacts/spec.draft.md";
+      const reviseStepId = `sage-revise-rev${rev}`;
       let updatedDraftMarkdown;
       if (isSubstepCompleted(questDir, state.substeps[rev].revise)) {
+        safeNotify(
+          onProgress,
+          {
+            type: "step_completed",
+            persona: "sage",
+            stage: "ANALYZING",
+            step: reviseStepId,
+            label: "Revised spec.draft.md",
+            cached: true,
+          },
+          secretValues
+        );
         updatedDraftMarkdown = fs.readFileSync(path.join(questDir, draftRelPath), "utf8").replace(/\r\n/g, "\n");
       } else {
         const reviseDraftRes = await runMarkdownStep({
-          stepId: `sage-revise-rev${rev}`,
+          stepId: reviseStepId,
           role: "sage",
           templateRelPath: "prompts/egm/sage-revise.md",
           templateVars: {
@@ -672,6 +914,11 @@ export async function runSagePhase({
           },
           outputRelPaths: [draftRelPath],
           timeoutMs: sageTimeoutMs,
+          progressMeta: {
+            label: "Revising spec draft for re-audit",
+            detail: `rev ${rev}`,
+            completedLabel: "Revised spec.draft.md",
+          },
           onSuccess: async ([draftWritten], _markdown, adapterRes) => {
             const record = { path: draftWritten.path, sha256: draftWritten.sha256 };
             state.substeps[rev].revise = record;

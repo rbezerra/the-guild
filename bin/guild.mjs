@@ -24,6 +24,7 @@ export const CLI_PARSE_OPTIONS = {
     force: { type: "boolean" },
     "to-base": { type: "boolean" },
     verbose: { type: "boolean" },
+    "no-anim": { type: "boolean" },
     help: { type: "boolean", short: "h" },
     repo: { type: "string" },
     config: { type: "string" },
@@ -55,14 +56,14 @@ export function formatHelpText() {
     "The Guild — Agent-Agnostic Software Factory",
     "",
     "Usage:",
-    "  guild doctor [--repo <path-or-name> | --config <path>] [--verbose]",
-    "  guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--verbose]",
-    "  guild quest revise <quest-id> [--re-audit] [--no-comments] [--verbose]",
-    "  guild quest approve <quest-id> [--with-paladin] [--no-comments] [--allow-open-checkpoints] [--force] [--verbose]",
-    "  guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--no-comments] [--verbose]",
+    "  guild doctor [--repo <path-or-name> | --config <path>] [--no-anim] [--verbose]",
+    "  guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]",
+    "  guild quest revise <quest-id> [--re-audit] [--no-comments] [--no-anim] [--verbose]",
+    "  guild quest approve <quest-id> [--with-paladin] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]",
+    "  guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]",
     "  guild quest status [<quest-id>]",
     "  guild quest abort <quest-id> [--to-base]",
-    "  guild bard <quest-id> [--lang pt-BR|en] [--verbose]",
+    "  guild bard <quest-id> [--lang pt-BR|en] [--no-anim] [--verbose]",
     "  guild ui [--port <N>] [--host <addr>] [--quest <quest-id>] [--repo <name>] [--poll-ms <N>] [--open]",
     "",
     "Exit Codes:",
@@ -92,6 +93,14 @@ export function createSignalHandler(signalContext, {
     }
     handling = true;
 
+    if (typeof signalContext?.onCleanup === "function") {
+      try {
+        signalContext.onCleanup();
+      } catch {
+        // Best-effort immediate UI/cursor cleanup on interrupt
+      }
+    }
+
     try {
       const pids = signalContext?.activePids ? [...signalContext.activePids] : [];
       if (pids.length > 0) {
@@ -116,6 +125,13 @@ export function createSignalHandler(signalContext, {
         }
       }
     } finally {
+      if (typeof signalContext?.onCleanup === "function") {
+        try {
+          signalContext.onCleanup();
+        } catch {
+          // Best-effort safety-net UI/cursor cleanup
+        }
+      }
       exitFn(130);
     }
   };
@@ -174,6 +190,7 @@ export async function runGuildCli(argv = process.argv.slice(2), {
     activeQuestDir: null,
     activeState: null,
     releaseLock: null,
+    onCleanup: null,
   };
 
   const onSignal = createSignalHandler(signalContext);
@@ -182,7 +199,7 @@ export async function runGuildCli(argv = process.argv.slice(2), {
 
   try {
     if (command === "doctor") {
-      const res = await runDoctorCommand({ guildRoot, values, stdout, stderr });
+      const res = await runDoctorCommand({ guildRoot, values, stdout, stderr, signalContext });
       return res.exitCode;
     }
     if (command === "quest") {
@@ -204,6 +221,7 @@ export async function runGuildCli(argv = process.argv.slice(2), {
         values,
         stdout,
         stderr,
+        signalContext,
       });
       return res.exitCode;
     }
