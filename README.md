@@ -34,15 +34,22 @@
 
 ## CLI Subcommands
 
-* `guild doctor [--repo <path-or-name> | --config <path>] [--verbose]`
-* `guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--adapter <name>] [--model <name>] [--effort <level>] [--verbose]`
-* `guild quest revise <quest-id> [--re-audit] [--verbose]`
-* `guild quest approve <quest-id> [--with-paladin] [--allow-open-checkpoints] [--force] [--verbose]`
-* `guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--verbose]`
+* `guild doctor [--repo <path-or-name> | --config <path>] [--no-anim] [--verbose]`
+* `guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]`
+* `guild quest revise <quest-id> [--re-audit] [--no-comments] [--no-anim] [--verbose]`
+* `guild quest approve <quest-id> [--with-paladin] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]`
+* `guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]`
 * `guild quest status [<quest-id>]`
 * `guild quest abort <quest-id> [--to-base]`
-* `guild bard <quest-id> [--lang pt-BR|en] [--verbose]`
+* `guild bard <quest-id> [--lang pt-BR|en] [--no-anim] [--verbose]`
 * `guild ui [--port 4173] [--host 127.0.0.1] [--quest <quest-id>] [--repo <name>] [--poll-ms 1000] [--open]`
+
+### Built-In CLI Persona Animations
+
+When `stderr` is an interactive TTY, active CLI commands (`guild doctor`, `guild quest start|revise|approve|resume`, and `guild bard`) lazily render a zero-dependency animated RPG stage card on `stderr`—animating **Sage**, **Goldfish**, **Illusionist**, **Artificer**, **Gauntlet**, **Paladin**, **Bard**, and the **Guild** hearth alongside Encounter HP, live elapsed time, rate-limit campfire cooldowns, and persistent one-line milestones while keeping `stdout` 100% ANSI-free:
+
+* **Opt-Out & Environment Controls:** Pass `--no-anim` per command or set `GUILD_NO_ANIM=1` to disable animations globally. Set `NO_COLOR=1` to keep monochrome animations with zero ANSI SGR color codes.
+* **Automatic Safe Fallback:** Animations automatically disable in non-TTY/piped output, CI (`CI=true` or `CI=1`), and `TERM=dumb`, degrade to 7-bit ASCII on legacy Windows `conhost.exe`, collapse to a single line on narrow terminals (`columns < 64`), and restore the cursor immediately on completion, error, or `Ctrl+C` (`SIGINT`/`SIGTERM`).
 
 ### Exit Codes
 

@@ -8,6 +8,7 @@ import {
   getHeadSha,
   snapshotIgnoredFiles,
 } from "../core/git.mjs";
+import { safeNotify } from "../core/progress.mjs";
 import { redact } from "../core/redactor.mjs";
 import {
   appendEvent,
@@ -148,6 +149,7 @@ export async function runIllusionistDesign({
   secretValues = [],
   persistState,
   recordEvent,
+  onProgress = null,
 }) {
   if (typeof invokeAdapter !== "function") {
     throw new TypeError("runIllusionistDesign requires an invokeAdapter callback.");
@@ -179,6 +181,7 @@ export async function runIllusionistDesign({
     };
   }
 
+  const stepId = rev === "1" ? "illusionist" : `illusionist-rev${rev}`;
   const designPath = path.join(questDir, "design.md");
   const baselinePath = path.join(questDir, "design.baseline.md");
   if (
@@ -186,6 +189,19 @@ export async function runIllusionistDesign({
     fs.existsSync(designPath) &&
     fs.existsSync(baselinePath)
   ) {
+    safeNotify(
+      onProgress,
+      {
+        type: "step_completed",
+        persona: "illusionist",
+        stage: "DESIGNING",
+        step: stepId,
+        label: "Conjured design.md",
+        detail: `rev ${rev}`,
+        cached: true,
+      },
+      secretValues
+    );
     const existingDesign = fs.readFileSync(designPath, "utf8").replace(/\r\n/g, "\n");
     return {
       ok: true,
@@ -219,8 +235,20 @@ export async function runIllusionistDesign({
     (manifest?.retryLimits?.illusionist ?? DEFAULT_RETRY_LIMITS.illusionist) +
     (state.grantedRetries?.illusionist ?? 0);
 
-  const stepId = rev === "1" ? "illusionist" : `illusionist-rev${rev}`;
   const templatePath = path.join(guildRoot, "prompts", "roles", "illusionist.md");
+  const startLabel = Number(rev) > 1 ? "Revising design.md" : "Conjuring design.md";
+  safeNotify(
+    onProgress,
+    {
+      type: "step_started",
+      persona: "illusionist",
+      stage: "DESIGNING",
+      step: stepId,
+      label: startLabel,
+      detail: `rev ${rev}`,
+    },
+    secretValues
+  );
   let validationFeedback = "";
 
   while (true) {
@@ -265,6 +293,18 @@ export async function runIllusionistDesign({
       } catch {
         // Best-effort rollback if repo mutation check failed
       }
+      safeNotify(
+        onProgress,
+        {
+          type: "step_failed",
+          persona: "illusionist",
+          stage: "DESIGNING",
+          step: stepId,
+          label: startLabel,
+          summary: mutationErr.message,
+        },
+        secretValues
+      );
       return {
         ok: false,
         pauseOrBlock: "BLOCKED_DM",
@@ -275,10 +315,23 @@ export async function runIllusionistDesign({
     }
 
     if (adapterErr) {
+      const reason = `illusionist adapter invocation threw an error during ${stepId}: ${adapterErr?.message || String(adapterErr)}`;
+      safeNotify(
+        onProgress,
+        {
+          type: "step_failed",
+          persona: "illusionist",
+          stage: "DESIGNING",
+          step: stepId,
+          label: startLabel,
+          summary: reason,
+        },
+        secretValues
+      );
       return {
         ok: false,
         pauseOrBlock: "BLOCKED_DM",
-        reason: `illusionist adapter invocation threw an error during ${stepId}: ${adapterErr?.message || String(adapterErr)}`,
+        reason,
         state,
       };
     }
@@ -286,10 +339,24 @@ export async function runIllusionistDesign({
     if (!adapterRes || adapterRes.status !== "ok") {
       const status = adapterRes?.status ?? "crash";
       const detail = adapterRes?.error ? `: ${adapterRes.error}` : "";
+      const reason = `illusionist step "${stepId}" failed with adapter status "${status}"${detail}`;
+      safeNotify(
+        onProgress,
+        {
+          type: "step_failed",
+          persona: "illusionist",
+          stage: "DESIGNING",
+          step: stepId,
+          label: startLabel,
+          summary: reason,
+          durationMs: adapterRes?.durationMs,
+        },
+        secretValues
+      );
       return {
         ok: false,
         pauseOrBlock: mapAdapterFailureToPauseOrBlock(status),
-        reason: `illusionist step "${stepId}" failed with adapter status "${status}"${detail}`,
+        reason,
         state,
       };
     }
@@ -323,6 +390,20 @@ export async function runIllusionistDesign({
         artifactRefs: [{ name: "design", path: designWritten.path, sha256: designWritten.sha256 }],
       });
 
+      safeNotify(
+        onProgress,
+        {
+          type: "step_completed",
+          persona: "illusionist",
+          stage: "DESIGNING",
+          step: stepId,
+          label: "Conjured design.md",
+          detail: `rev ${rev}`,
+          durationMs: adapterRes.durationMs ?? 0,
+        },
+        secretValues
+      );
+
       return {
         ok: true,
         state,
@@ -353,13 +434,42 @@ export async function runIllusionistDesign({
 
     const errorSummary = validation.errors.join("; ");
     if (nextRetryCount >= retryLimit) {
+      const reason = `Markdown validation failed in "${stepId}" (${errorSummary}); illusionist retry limit (${retryLimit}) reached.`;
+      safeNotify(
+        onProgress,
+        {
+          type: "step_failed",
+          persona: "illusionist",
+          stage: "DESIGNING",
+          step: stepId,
+          label: startLabel,
+          summary: reason,
+          durationMs: adapterRes.durationMs ?? 0,
+        },
+        secretValues
+      );
       return {
         ok: false,
         pauseOrBlock: "BLOCKED_DM",
-        reason: `Markdown validation failed in "${stepId}" (${errorSummary}); illusionist retry limit (${retryLimit}) reached.`,
+        reason,
         state,
       };
     }
+
+    safeNotify(
+      onProgress,
+      {
+        type: "step_retry",
+        persona: "illusionist",
+        stage: "DESIGNING",
+        step: stepId,
+        label: startLabel,
+        detail: `Markdown retry ${nextRetryCount}/${retryLimit}`,
+        retryAttempt: nextRetryCount,
+        retryMax: retryLimit,
+      },
+      secretValues
+    );
 
     validationFeedback = [
       "## Previous Output Validation Failure",

@@ -1,0 +1,560 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { describe, it } from "node:test";
+
+import {
+  charDisplayWidth,
+  clampVisibleWidth,
+  createCliAnimator,
+  detectTerminalCapabilities,
+  sanitizeTerminalText,
+  stripAnsi,
+  visibleWidth,
+} from "../src/cli/animator.mjs";
+import { PERSONAS } from "../src/cli/personas.mjs";
+
+function createMockTtyStream({ isTTY = true, columns = 80, hasColors = true } = {}) {
+  const emitter = new EventEmitter();
+  emitter.isTTY = isTTY;
+  emitter.columns = columns;
+  emitter.chunks = [];
+  emitter.hasColors = () => hasColors;
+  emitter.write = (chunk) => {
+    emitter.chunks.push(String(chunk));
+    return true;
+  };
+  emitter.allOutput = () => emitter.chunks.join("");
+  emitter.clearChunks = () => {
+    emitter.chunks.length = 0;
+  };
+  return emitter;
+}
+
+function createFakeTimers() {
+  const active = new Map();
+  let nextId = 1;
+  let createdCount = 0;
+
+  return {
+    setIntervalFn(fn, ms) {
+      const id = nextId++;
+      createdCount += 1;
+      let unrefCalled = false;
+      const handle = {
+        id,
+        fn,
+        ms,
+        unref() {
+          unrefCalled = true;
+        },
+        get unrefCalled() {
+          return unrefCalled;
+        },
+      };
+      active.set(id, handle);
+      return handle;
+    },
+    clearIntervalFn(handle) {
+      if (handle && active.has(handle.id)) {
+        active.delete(handle.id);
+      }
+    },
+    get activeCount() {
+      return active.size;
+    },
+    get createdCount() {
+      return createdCount;
+    },
+    getHandles() {
+      return [...active.values()];
+    },
+  };
+}
+
+describe("Terminal capability detection & sanitization helpers", () => {
+  it("disables animations automatically on non-TTY, CI, TERM=dumb, GUILD_NO_ANIM=1, and noAnim", () => {
+    const tty = createMockTtyStream({ isTTY: true, columns: 80 });
+    const nonTty = createMockTtyStream({ isTTY: false, columns: 80 });
+
+    assert.equal(detectTerminalCapabilities({ stream: nonTty, env: {} }).animated, false);
+    assert.equal(detectTerminalCapabilities({ stream: tty, env: { CI: "true" } }).animated, false);
+    assert.equal(detectTerminalCapabilities({ stream: tty, env: { CI: "1" } }).animated, false);
+    assert.equal(detectTerminalCapabilities({ stream: tty, env: { TERM: "dumb" } }).animated, false);
+    assert.equal(
+      detectTerminalCapabilities({ stream: tty, env: { GUILD_NO_ANIM: "1" } }).animated,
+      false
+    );
+    assert.equal(
+      detectTerminalCapabilities({ stream: tty, env: {}, noAnim: true }).animated,
+      false
+    );
+    assert.equal(
+      detectTerminalCapabilities({ stream: tty, env: { TERM: "xterm-256color" } }).animated,
+      true
+    );
+  });
+
+  it("selects ASCII on legacy win32 conhost and Unicode when WT_SESSION or vscode is set", () => {
+    const tty = createMockTtyStream({ isTTY: true, columns: 80 });
+
+    assert.equal(
+      detectTerminalCapabilities({ stream: tty, env: {}, platform: "win32" }).unicode,
+      false
+    );
+    assert.equal(
+      detectTerminalCapabilities({
+        stream: tty,
+        env: { WT_SESSION: "abc-123" },
+        platform: "win32",
+      }).unicode,
+      true
+    );
+    assert.equal(
+      detectTerminalCapabilities({
+        stream: tty,
+        env: { TERM_PROGRAM: "vscode" },
+        platform: "win32",
+      }).unicode,
+      true
+    );
+    assert.equal(
+      detectTerminalCapabilities({
+        stream: tty,
+        env: { ConEmuPID: "1234" },
+        platform: "win32",
+      }).unicode,
+      true
+    );
+  });
+
+  it("honors NO_COLOR=1 by stripping all SGR color sequences while still animating", () => {
+    const stream = createMockTtyStream({ isTTY: true, columns: 80 });
+    const timers = createFakeTimers();
+    let now = 1000;
+
+    const animator = createCliAnimator({
+      stream,
+      env: { NO_COLOR: "1", WT_SESSION: "1" },
+      platform: "win32",
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+      nowFn: () => now,
+    });
+
+    assert.equal(animator.isAnimated(), true);
+    assert.equal(animator.getCapabilities().color, false);
+
+    animator.handleProgress({
+      type: "step_started",
+      persona: "sage",
+      stage: "ANALYZING",
+      step: "sage-draft",
+      label: "Drafting spec.draft.md",
+    });
+    animator.tick();
+    animator.handleProgress({
+      type: "step_completed",
+      persona: "sage",
+      stage: "ANALYZING",
+      step: "sage-draft",
+      label: "Drafted spec.draft.md",
+      durationMs: 1200,
+    });
+    animator.stop();
+
+    const output = stream.allOutput();
+    assert.ok(output.includes("Sage"));
+    assert.equal(/\x1b\[[0-9;]*m/.test(output), false, "NO_COLOR=1 must strip all SGR color codes");
+  });
+
+  it("strips ANSI escapes, control chars, and computes accurate Unicode display widths", () => {
+    assert.equal(stripAnsi("\x1b[31mred\x1b[0m \x1b]0;title\x07ok"), "red ok");
+    assert.equal(
+      sanitizeTerminalText("\x1b[2JHello\r\n\tWorld\x07\u200d\ufe0f"),
+      "Hello World"
+    );
+
+    // Single-width sprite chrome symbols vs double-width emojis & CJK
+    assert.equal(charDisplayWidth("✓".codePointAt(0)), 1);
+    assert.equal(charDisplayWidth("✗".codePointAt(0)), 1);
+    assert.equal(charDisplayWidth("✦".codePointAt(0)), 1);
+    assert.equal(charDisplayWidth("♪".codePointAt(0)), 1);
+    assert.equal(charDisplayWidth("✨".codePointAt(0)), 2);
+    assert.equal(charDisplayWidth("⚡".codePointAt(0)), 2);
+    assert.equal(charDisplayWidth("🔥".codePointAt(0)), 2);
+    assert.equal(charDisplayWidth("日".codePointAt(0)), 2);
+
+    const wideTitle = "\x1b[31m✨⚡日本語タイトル🔥\r\nInjected\x1b[2J";
+    const clamped = clampVisibleWidth(wideTitle, 14);
+    assert.ok(visibleWidth(clamped) <= 14, `Expected width <= 14, got ${visibleWidth(clamped)}`);
+    assert.equal(/\x1b/.test(clamped), false);
+    assert.equal(/[\r\n\t]/.test(clamped), false);
+  });
+});
+
+describe("CliAnimator lifecycle, frame progression, resize, and cursor hygiene", () => {
+  it("activates lazily: quest_init emits 0 bytes, starts 0 timers, and attaches 0 process listeners", () => {
+    const stream = createMockTtyStream({ isTTY: true, columns: 80 });
+    const timers = createFakeTimers();
+    const initialExitListeners = process.listenerCount("exit");
+
+    const animator = createCliAnimator({
+      stream,
+      env: { WT_SESSION: "1" },
+      platform: "win32",
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+    });
+
+    animator.handleProgress({
+      type: "quest_init",
+      persona: "guild",
+      stage: "INIT",
+      questMeta: { questId: "q1", issueNumber: 19, issueTitle: "CLI interface" },
+    });
+
+    assert.equal(stream.chunks.length, 0);
+    assert.equal(timers.createdCount, 0);
+    assert.equal(stream.listenerCount("resize"), 0);
+    assert.equal(process.listenerCount("exit"), initialExitListeners);
+
+    animator.stop();
+    assert.equal(stream.chunks.length, 0);
+  });
+
+  it("steps deterministically across all 8 personas and handles rate_limit_wait -> step_retry recovery", () => {
+    const stream = createMockTtyStream({ isTTY: true, columns: 80 });
+    const timers = createFakeTimers();
+    const fakeProcess = new EventEmitter();
+    let now = 10_000;
+
+    const animator = createCliAnimator({
+      stream,
+      env: { WT_SESSION: "1" },
+      platform: "win32",
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+      nowFn: () => now,
+      processTarget: fakeProcess,
+    });
+
+    animator.handleProgress({
+      type: "quest_init",
+      persona: "guild",
+      stage: "ANALYZING",
+      questMeta: {
+        questId: "the-guild-issue-19",
+        issueNumber: 19,
+        issueTitle: "CLI interface",
+        isBoss: true,
+        illusionistEnabled: true,
+        paladinEnabled: true,
+      },
+    });
+
+    const personaStages = [
+      ["sage", "ANALYZING", "sage-draft"],
+      ["goldfish", "ANALYZING", "goldfish-design"],
+      ["illusionist", "DESIGNING", "illusionist"],
+      ["artificer", "IMPLEMENTING", "artificer-1"],
+      ["gauntlet", "GAUNTLET", "gauntlet:test"],
+      ["paladin", "PALADIN", "paladin-1"],
+      ["guild", "PR_PUBLISHING", "pr_open"],
+      ["bard", undefined, "bard-en"],
+    ];
+
+    for (const [persona, stage, step] of personaStages) {
+      stream.clearChunks();
+      animator.handleProgress({
+        type: "step_started",
+        persona,
+        stage,
+        step,
+        label: `Running ${persona}`,
+      });
+      assert.equal(timers.activeCount, 1);
+      assert.equal(timers.getHandles()[0].unrefCalled, true);
+
+      const frame0 = stripAnsi(stream.allOutput());
+      assert.ok(frame0.includes(PERSONAS[persona].name), `Frame should show ${persona}`);
+
+      stream.clearChunks();
+      now += 1000;
+      animator.tick();
+      const frame1 = stripAnsi(stream.allOutput());
+      assert.notEqual(frame1, frame0, `Persona ${persona} should animate between ticks`);
+    }
+
+    // Rate-limit campfire overlay and recovery on step_retry
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "rate_limit_wait",
+      persona: "artificer",
+      step: "artificer-1",
+      label: "Rate limit hit — cooling down",
+      retryAttempt: 1,
+      retryMax: 3,
+      delayMs: 15_000,
+    });
+    const cooldownFrame = stripAnsi(stream.allOutput());
+    assert.ok(cooldownFrame.includes("Zzz"), "rate_limit_wait should display campfire Zzz sprite");
+    assert.ok(cooldownFrame.includes("Retry 1/3"), "rate_limit_wait should display retry progress");
+
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_retry",
+      persona: "artificer",
+      step: "artificer-1",
+      label: "Retrying after rate-limit cooldown",
+      retryAttempt: 1,
+      retryMax: 3,
+    });
+    const recoveredFrame = stripAnsi(stream.allOutput());
+    assert.equal(recoveredFrame.includes("Zzz"), false, "step_retry must clear campfire overlay");
+    assert.ok(recoveredFrame.includes("Artificer"));
+
+    // Escalation & victory overlays
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "quest_blocked",
+      persona: "guild",
+      stage: "IMPLEMENTING",
+      summary: "Halted for DM",
+    });
+    assert.ok(stripAnsi(stream.allOutput()).includes("Halted for DM"));
+
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "quest_completed",
+      persona: "guild",
+      stage: "COMPLETED",
+      summary: "PR merged",
+    });
+    assert.ok(stripAnsi(stream.allOutput()).includes("PR merged"));
+
+    // Listener attached on fakeProcess and removed on stop()
+    assert.equal(fakeProcess.listenerCount("exit"), 1);
+    animator.stop();
+    assert.equal(fakeProcess.listenerCount("exit"), 0);
+    assert.equal(stream.listenerCount("resize"), 0);
+    assert.equal(timers.activeCount, 0);
+  });
+
+  it("never emits \\x1b[0A, fits all 6 stage badges at columns=64, clamps untrusted text, and accounts for shrink resize", () => {
+    const stream = createMockTtyStream({ isTTY: true, columns: 64 });
+    const timers = createFakeTimers();
+
+    const animator = createCliAnimator({
+      stream,
+      env: { WT_SESSION: "1" },
+      platform: "win32",
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+    });
+
+    animator.handleProgress({
+      type: "quest_init",
+      persona: "guild",
+      stage: "IMPLEMENTING",
+      questMeta: {
+        questId: "q19",
+        issueNumber: 19,
+        issueTitle: "\x1b[31m✨⚡日本語のタイトル\r\nInjected\x1b[2J",
+        isBoss: true,
+        illusionistEnabled: true,
+        paladinEnabled: true,
+      },
+    });
+
+    animator.handleProgress({
+      type: "step_started",
+      persona: "artificer",
+      stage: "IMPLEMENTING",
+      step: "artificer-1",
+      label: "Forging \x1b[32mattempt #1\x1b[0m ✨⚡",
+      detail: "日本語 detail\twith\nnewlines",
+    });
+
+    const rendered64 = stream.allOutput();
+    assert.equal(rendered64.includes("\x1b[0A"), false, "Must never emit \\x1b[0A");
+
+    // Verify every rendered line at columns=64 fits strictly within columns - 1 = 63
+    const lines64 = stripAnsi(rendered64).split("\n");
+    assert.equal(lines64.length, 6);
+    for (const line of lines64) {
+      assert.ok(
+        visibleWidth(line) <= 63,
+        `Line exceeded columns-1 (63): width=${visibleWidth(line)} line=${JSON.stringify(line)}`
+      );
+    }
+
+    // All 6 compact stage badges must appear intact at columns === 64
+    const plain64 = lines64.join("\n");
+    for (const badge of ["ANL✓", "DES✓", "IMP►", "GNT·", "PAL·", "PUB·"]) {
+      assert.ok(plain64.includes(badge), `Expected stage badge ${badge} at columns=64`);
+    }
+
+    // Grow to 80 cols, then shrink to 40 cols (each 79-col line wraps into 2 physical rows -> 12 rows -> \x1b[11A)
+    stream.columns = 80;
+    stream.emit("resize");
+    stream.clearChunks();
+
+    stream.columns = 40;
+    stream.emit("resize");
+    const shrinkOut = stream.allOutput();
+    assert.ok(
+      shrinkOut.includes("\x1b[11A"),
+      `Expected wrapped physical row clear \\x1b[11A on 80->40 shrink, got ${JSON.stringify(shrinkOut)}`
+    );
+    assert.equal(shrinkOut.includes("\x1b[0A"), false);
+
+    // Compact 1-line mode at columns=40: verify width <= 39 and tick never emits \x1b[0A
+    const compactAfterShrink = stripAnsi(shrinkOut.slice(shrinkOut.indexOf("\x1b[0J") + 4));
+    assert.equal(compactAfterShrink.split("\n").length, 1);
+    assert.ok(visibleWidth(compactAfterShrink) <= 39);
+
+    stream.clearChunks();
+    animator.tick();
+    const compactTick = stream.allOutput();
+    assert.equal(compactTick.includes("\x1b[0A"), false, "Compact mode must never emit \\x1b[0A");
+    assert.ok(compactTick.includes("\r\x1b[0J"));
+
+    animator.stop();
+  });
+
+  it("coordinates milestones, optional soft-failures, writeLogLine, pause/resume, and idempotent stop", () => {
+    const stream = createMockTtyStream({ isTTY: true, columns: 80 });
+    const timers = createFakeTimers();
+
+    const animator = createCliAnimator({
+      stream,
+      env: { WT_SESSION: "1" },
+      platform: "win32",
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+    });
+
+    animator.handleProgress({
+      type: "step_started",
+      persona: "gauntlet",
+      stage: "GAUNTLET",
+      step: "gauntlet:lint",
+      label: "Running lint",
+    });
+
+    // Optional soft failure clears live block, writes warning milestone, redraws live block underneath
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_failed",
+      persona: "gauntlet",
+      stage: "GAUNTLET",
+      step: "gauntlet:lint",
+      label: "lint",
+      required: false,
+      exitCode: 1,
+      durationMs: 800,
+    });
+    const optFailOut = stream.allOutput();
+    assert.ok(optFailOut.includes("\x1b[0J"), "Should clear live block before milestone");
+    assert.ok(
+      stripAnsi(optFailOut).includes("! Gauntlet — lint (optional) failed (exit 1, 0.8s, continuing)")
+    );
+    assert.ok(stripAnsi(optFailOut).includes("Ctrl+C to interrupt"), "Should redraw card underneath");
+
+    // Required failure milestone
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_failed",
+      persona: "gauntlet",
+      stage: "GAUNTLET",
+      step: "gauntlet:test",
+      label: "test",
+      required: true,
+      exitCode: 1,
+      durationMs: 2100,
+    });
+    assert.ok(stripAnsi(stream.allOutput()).includes("✗ Gauntlet — test failed (exit 1, 2.1s)"));
+
+    // Cached step milestone
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_completed",
+      persona: "goldfish",
+      stage: "ANALYZING",
+      step: "goldfish-zoom-out",
+      label: "lens 1/3: zoom-out",
+      cached: true,
+    });
+    assert.ok(stripAnsi(stream.allOutput()).includes("✓ Goldfish — lens 1/3: zoom-out (cached)"));
+
+    // writeLogLine clears, writes sanitized log line, redraws card
+    stream.clearChunks();
+    animator.writeLogLine("[guild:stdout] \x1b[31mHello log\x1b[0m");
+    const logOut = stream.allOutput();
+    assert.ok(logOut.includes("\x1b[0J"));
+    assert.ok(stripAnsi(logOut).includes("[guild:stdout] Hello log\n"));
+    assert.ok(stripAnsi(logOut).includes("Ctrl+C to interrupt"));
+
+    // pause() clears live block, stops timer, restores cursor, retains resize listener
+    stream.clearChunks();
+    animator.pause();
+    assert.equal(timers.activeCount, 0);
+    assert.equal(stream.listenerCount("resize"), 1);
+    assert.ok(stream.allOutput().includes("\x1b[?25h"));
+
+    // resume() + next step_started restarts timer & rendering cleanly
+    stream.clearChunks();
+    animator.resume();
+    assert.equal(stream.chunks.length, 0, "resume() must not flash an empty frame");
+
+    animator.handleProgress({
+      type: "step_started",
+      persona: "sage",
+      stage: "ANALYZING",
+      step: "sage-draft",
+      label: "Drafting spec.draft.md",
+    });
+    assert.equal(timers.activeCount, 1);
+    assert.ok(stream.allOutput().includes("\x1b[?25l"));
+
+    // stop() restores cursor exactly once even when called repeatedly
+    stream.clearChunks();
+    animator.stop();
+    animator.stop();
+    animator.stop();
+    const stopOut = stream.allOutput();
+    const showMatches = stopOut.match(/\x1b\[\?25h/g) ?? [];
+    assert.equal(showMatches.length, 1, "stop() must emit \\x1b[?25h exactly once");
+    assert.equal(timers.activeCount, 0);
+    assert.equal(stream.listenerCount("resize"), 0);
+  });
+
+  it("writes zero ANSI escapes and starts zero timers in non-animated mode", () => {
+    const stream = createMockTtyStream({ isTTY: false, columns: 80 });
+    const timers = createFakeTimers();
+
+    const animator = createCliAnimator({
+      stream,
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+    });
+
+    assert.equal(animator.isAnimated(), false);
+    animator.handleProgress({
+      type: "step_started",
+      persona: "sage",
+      stage: "ANALYZING",
+      step: "sage-draft",
+      label: "Drafting",
+    });
+    animator.tick();
+    animator.writeLogLine("plain \x1b[31mlog\x1b[0m line");
+    animator.pause();
+    animator.resume();
+    animator.stop();
+
+    assert.equal(timers.createdCount, 0);
+    assert.equal(stream.allOutput(), "plain log line\n");
+    assert.equal(/\x1b/.test(stream.allOutput()), false);
+  });
+});

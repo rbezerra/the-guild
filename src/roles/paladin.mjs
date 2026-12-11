@@ -7,6 +7,7 @@ import {
   getHeadSha,
   snapshotIgnoredFiles,
 } from "../core/git.mjs";
+import { safeNotify } from "../core/progress.mjs";
 import { redact } from "../core/redactor.mjs";
 import { appendEvent, writeArtifact } from "../core/store.mjs";
 import { DEFAULT_TIMEOUTS_SEC, validateReviewReport } from "../core/validators.mjs";
@@ -67,6 +68,7 @@ export async function runPaladinReview({
   invokeAdapter,
   secretValues = [],
   recordEvent,
+  onProgress = null,
 }) {
   if (typeof invokeAdapter !== "function") {
     throw new TypeError("runPaladinReview requires an invokeAdapter callback.");
@@ -79,6 +81,20 @@ export async function runPaladinReview({
   const gitOpts = { guildRoot, gitGlobalArgs, secretValues };
   const expectedHeadSha = state.lastCheckpointSha || (await getHeadSha(repoPath, gitOpts));
   const preIgnoredSet = await snapshotIgnoredFiles(repoPath, gitOpts);
+
+  safeNotify(
+    onProgress,
+    {
+      type: "step_started",
+      persona: "paladin",
+      stage: "PALADIN",
+      step: `paladin-${attempt}`,
+      label: `Reviewing diff (attempt #${attempt})`,
+      detail: `attempt #${attempt}`,
+      attempt,
+    },
+    secretValues
+  );
 
   const rawDiff = await getDiff(repoPath, state.baseSha, expectedHeadSha, gitOpts);
   const redactedDiff = redact(rawDiff.replace(/\r\n/g, "\n"), secretValues);
@@ -123,10 +139,24 @@ export async function runPaladinReview({
       step: `paladin-${attempt}`,
     });
   } catch (err) {
+    const reason = `Paladin adapter threw an error: ${err?.message || String(err)}`;
+    safeNotify(
+      onProgress,
+      {
+        type: "step_failed",
+        persona: "paladin",
+        stage: "PALADIN",
+        step: `paladin-${attempt}`,
+        label: `Review attempt #${attempt}`,
+        summary: reason,
+        attempt,
+      },
+      secretValues
+    );
     return {
       ok: false,
       pauseOrBlock: "BLOCKED_DM",
-      reason: `Paladin adapter threw an error: ${err?.message || String(err)}`,
+      reason,
     };
   }
 
@@ -139,6 +169,19 @@ export async function runPaladinReview({
     } catch {
       // Best-effort rollback if read-only check failed
     }
+    safeNotify(
+      onProgress,
+      {
+        type: "step_failed",
+        persona: "paladin",
+        stage: "PALADIN",
+        step: `paladin-${attempt}`,
+        label: `Review attempt #${attempt}`,
+        summary: mutationErr.message,
+        attempt,
+      },
+      secretValues
+    );
     return {
       ok: false,
       pauseOrBlock: "BLOCKED_DM",
@@ -149,10 +192,25 @@ export async function runPaladinReview({
 
   if (!adapterRes || adapterRes.status !== "ok") {
     const status = adapterRes?.status ?? "crash";
+    const reason = `Paladin review attempt ${attempt} failed with adapter status "${status}"${adapterRes?.error ? `: ${adapterRes.error}` : ""}`;
+    safeNotify(
+      onProgress,
+      {
+        type: "step_failed",
+        persona: "paladin",
+        stage: "PALADIN",
+        step: `paladin-${attempt}`,
+        label: `Review attempt #${attempt}`,
+        summary: reason,
+        durationMs: adapterRes?.durationMs,
+        attempt,
+      },
+      secretValues
+    );
     return {
       ok: false,
       pauseOrBlock: mapAdapterFailureToPauseOrBlock(status),
-      reason: `Paladin review attempt ${attempt} failed with adapter status "${status}"${adapterRes?.error ? `: ${adapterRes.error}` : ""}`,
+      reason,
     };
   }
 
@@ -161,11 +219,26 @@ export async function runPaladinReview({
     const errorDetail = validation.errors
       .map((e) => `${e.path}: ${e.message}`)
       .join("; ");
+    const reason = `Paladin output violated review-report schema: ${errorDetail}`;
+    safeNotify(
+      onProgress,
+      {
+        type: "step_failed",
+        persona: "paladin",
+        stage: "PALADIN",
+        step: `paladin-${attempt}`,
+        label: `Review attempt #${attempt}`,
+        summary: reason,
+        durationMs: adapterRes.durationMs ?? 0,
+        attempt,
+      },
+      secretValues
+    );
     return {
       ok: false,
       pauseOrBlock: "BLOCKED_DM",
       invalidSchema: true,
-      reason: `Paladin output violated review-report schema: ${errorDetail}`,
+      reason,
     };
   }
 
@@ -198,6 +271,30 @@ export async function runPaladinReview({
       },
     ],
   });
+
+  const counts = { BLOCKER: 0, MAJOR: 0, NIT: 0 };
+  for (const finding of sanitizedReport.findings ?? []) {
+    const sev = String(finding?.severity || "").toUpperCase();
+    if (Object.hasOwn(counts, sev)) {
+      counts[sev] += 1;
+    }
+  }
+
+  safeNotify(
+    onProgress,
+    {
+      type: "step_completed",
+      persona: "paladin",
+      stage: "PALADIN",
+      step: `paladin-${attempt}`,
+      label: `Reviewed attempt #${attempt}`,
+      verdict: sanitizedReport.verdict,
+      counts,
+      durationMs: adapterRes.durationMs ?? 0,
+      attempt,
+    },
+    secretValues
+  );
 
   return {
     ok: true,

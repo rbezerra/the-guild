@@ -35,6 +35,7 @@ import {
   createAdapterExec,
   ensureRuntimeDirs,
 } from "../core/process.mjs";
+import { normalizePersona, safeNotify } from "../core/progress.mjs";
 import { collectSecretValues, redact } from "../core/redactor.mjs";
 import {
   acquireCheckoutLease,
@@ -95,6 +96,20 @@ function createCodeError(message, code, extra = {}) {
   err.code = code;
   Object.assign(err, extra);
   return err;
+}
+
+function buildQuestMeta(state) {
+  const labels = Array.isArray(state?.issueSnapshot?.labels) ? state.issueSnapshot.labels : [];
+  const isBoss = labels.some((l) => String(l).toLowerCase() === "boss");
+  return {
+    questId: state?.questId ?? null,
+    issueNumber: state?.issueSnapshot?.number ?? null,
+    issueTitle: state?.issueSnapshot?.title ?? "",
+    isBoss,
+    illusionistEnabled: Boolean(state?.illusionistEnabled),
+    paladinEnabled: Boolean(state?.paladinEnabled),
+    lenses: Array.isArray(state?.lenses) ? [...state.lenses] : [],
+  };
 }
 
 function hasRetryBudget(state, manifest, key) {
@@ -284,6 +299,7 @@ export function createRateLimitedRunner({
   verbose = false,
   sleepFn = defaultSleep,
   onVerboseLine = null,
+  onProgress = null,
 }) {
   const resolvedAdapter = adapterName ?? state?.adapter ?? localConfig?.defaultAdapter ?? "agy";
   const resolvedModel = model !== undefined ? model : (state?.model ?? localConfig?.model ?? null);
@@ -302,6 +318,7 @@ export function createRateLimitedRunner({
 
   return async function invokeAdapter(request = {}) {
     const role = request.role || "agent";
+    const persona = normalizePersona(role);
     const timeoutSec = manifest?.timeoutsSec?.[role];
     const timeoutMs = request.timeoutMs ?? (timeoutSec ? timeoutSec * 1000 : 240_000);
     const exec = createAdapterExec({
@@ -341,7 +358,32 @@ export function createRateLimitedRunner({
       const jitter = Math.floor(Math.random() * (maxJitter + 1));
       const delayMs = Math.min(remainingBudgetMs, baseDelay + jitter);
       remainingBudgetMs = Math.max(0, remainingBudgetMs - delayMs);
+      safeNotify(
+        onProgress,
+        {
+          type: "rate_limit_wait",
+          persona,
+          step: request.step,
+          label: "Rate limit hit — cooling down",
+          retryAttempt: retryIdx + 1,
+          retryMax: RATE_LIMIT_MAX_RETRIES,
+          delayMs,
+        },
+        mergedSecrets
+      );
       await sleepFn(delayMs);
+      safeNotify(
+        onProgress,
+        {
+          type: "step_retry",
+          persona,
+          step: request.step,
+          label: "Retrying after rate-limit cooldown",
+          retryAttempt: retryIdx + 1,
+          retryMax: RATE_LIMIT_MAX_RETRIES,
+        },
+        mergedSecrets
+      );
     }
 
     return {
@@ -393,10 +435,13 @@ async function runExecutionLoop({
   initialFeedback = "",
   verbose = false,
   onVerboseLine = null,
+  onProgress = null,
+  onWarning = null,
 }) {
   let feedback = initialFeedback;
   let lastGauntletReport = readLatestJsonArtifact(questDir, "gauntlet-report-");
   const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
+  const warningCb = onWarning ?? verboseCb;
 
   while (true) {
     if (state.state === "IMPLEMENTING") {
@@ -425,6 +470,16 @@ async function runExecutionLoop({
           gitShaAfter: state.lastCheckpointSha,
           summary: reason,
         });
+        safeNotify(
+          onProgress,
+          {
+            type: "quest_blocked",
+            persona: "guild",
+            stage: "IMPLEMENTING",
+            summary: reason,
+          },
+          secretValues
+        );
         return { ok: false, questId: state.questId, questDir, state, pauseOrBlock: "BLOCKED_DM", reason };
       }
 
@@ -442,6 +497,8 @@ async function runExecutionLoop({
         secretValues,
         persistState,
         recordEvent,
+        onProgress,
+        onWarning: warningCb,
       });
 
       if (artRes.ok) {
@@ -475,7 +532,7 @@ async function runExecutionLoop({
           secretValues,
           persistState,
           enabled: commentsEnabled,
-          onWarning: verboseCb,
+          onWarning: warningCb,
         });
 
         feedback = "";
@@ -515,6 +572,16 @@ async function runExecutionLoop({
           gitShaAfter: state.lastCheckpointSha,
           summary: reason,
         });
+        safeNotify(
+          onProgress,
+          {
+            type: "quest_blocked",
+            persona: "guild",
+            stage: "IMPLEMENTING",
+            summary: reason,
+          },
+          secretValues
+        );
         return { ok: false, questId: state.questId, questDir, state, pauseOrBlock: "BLOCKED_DM", reason };
       }
 
@@ -542,6 +609,16 @@ async function runExecutionLoop({
         gitShaAfter: state.lastCheckpointSha,
         summary: state.escalation.reason,
       });
+      safeNotify(
+        onProgress,
+        {
+          type: targetState === "PAUSED_QUOTA" ? "quest_paused" : "quest_blocked",
+          persona: "guild",
+          stage: "IMPLEMENTING",
+          summary: state.escalation.reason,
+        },
+        secretValues
+      );
       return {
         ok: false,
         questId: state.questId,
@@ -572,6 +649,7 @@ async function runExecutionLoop({
         reportOutPath,
         secretValues,
         onVerboseLine: verboseCb,
+        onProgress,
       });
       const durationMs = Date.now() - startMs;
       lastGauntletReport = report;
@@ -643,8 +721,18 @@ async function runExecutionLoop({
           secretValues,
           persistState,
           enabled: commentsEnabled,
-          onWarning: verboseCb,
+          onWarning: warningCb,
         });
+        safeNotify(
+          onProgress,
+          {
+            type: "quest_blocked",
+            persona: "guild",
+            stage: "GAUNTLET",
+            summary: reason,
+          },
+          secretValues
+        );
         return { ok: false, questId: state.questId, questDir, state, pauseOrBlock: "BLOCKED_DM", reason };
       }
 
@@ -687,7 +775,7 @@ async function runExecutionLoop({
           secretValues,
           persistState,
           enabled: commentsEnabled,
-          onWarning: verboseCb,
+          onWarning: warningCb,
         });
         continue;
       }
@@ -735,7 +823,7 @@ async function runExecutionLoop({
           secretValues,
           persistState,
           enabled: commentsEnabled,
-          onWarning: verboseCb,
+          onWarning: warningCb,
         });
         feedback = report.excerpt || "Gauntlet verification failed.";
         continue;
@@ -800,8 +888,18 @@ async function runExecutionLoop({
         secretValues,
         persistState,
         enabled: commentsEnabled,
-        onWarning: verboseCb,
+        onWarning: warningCb,
       });
+      safeNotify(
+        onProgress,
+        {
+          type: "quest_blocked",
+          persona: "guild",
+          stage: "GAUNTLET",
+          summary: reason,
+        },
+        secretValues
+      );
       return { ok: false, questId: state.questId, questDir, state, pauseOrBlock: "BLOCKED_DM", reason };
     }
 
@@ -822,6 +920,7 @@ async function runExecutionLoop({
         invokeAdapter,
         secretValues,
         recordEvent,
+        onProgress,
       });
 
       if (!palRes.ok) {
@@ -849,6 +948,16 @@ async function runExecutionLoop({
           gitShaAfter: state.lastCheckpointSha,
           summary: state.escalation.reason,
         });
+        safeNotify(
+          onProgress,
+          {
+            type: targetState === "PAUSED_QUOTA" ? "quest_paused" : "quest_blocked",
+            persona: "guild",
+            stage: "PALADIN",
+            summary: state.escalation.reason,
+          },
+          secretValues
+        );
         return {
           ok: false,
           questId: state.questId,
@@ -882,7 +991,7 @@ async function runExecutionLoop({
           secretValues,
           persistState,
           enabled: commentsEnabled,
-          onWarning: verboseCb,
+          onWarning: warningCb,
         });
         continue;
       }
@@ -915,7 +1024,7 @@ async function runExecutionLoop({
           secretValues,
           persistState,
           enabled: commentsEnabled,
-          onWarning: verboseCb,
+          onWarning: warningCb,
         });
         feedback = formatPaladinFeedback(palRes.report);
         continue;
@@ -965,8 +1074,18 @@ async function runExecutionLoop({
         secretValues,
         persistState,
         enabled: commentsEnabled,
-        onWarning: verboseCb,
+        onWarning: warningCb,
       });
+      safeNotify(
+        onProgress,
+        {
+          type: "quest_blocked",
+          persona: "guild",
+          stage: "PALADIN",
+          summary: reason,
+        },
+        secretValues
+      );
       return { ok: false, questId: state.questId, questDir, state, pauseOrBlock: "BLOCKED_DM", reason };
     }
 
@@ -1019,6 +1138,19 @@ async function runExecutionLoop({
       }
 
       if (!state.publishing.squashedSha) {
+        const squashStart = Date.now();
+        safeNotify(
+          onProgress,
+          {
+            type: "step_started",
+            persona: "guild",
+            stage: "PR_PUBLISHING",
+            step: "pr_squash",
+            label: "Squashing checkpoint commits",
+            detail: state.branchName,
+          },
+          secretValues
+        );
         const commitMsg = formatCommitMessage(
           state.issueSnapshot.number,
           state.issueSnapshot.title
@@ -1044,9 +1176,34 @@ async function runExecutionLoop({
           gitShaAfter: squashedSha,
           summary: commitMsg,
         });
+        safeNotify(
+          onProgress,
+          {
+            type: "step_completed",
+            persona: "guild",
+            stage: "PR_PUBLISHING",
+            step: "pr_squash",
+            label: `Squashed commits (${squashedSha.slice(0, 7)})`,
+            durationMs: Date.now() - squashStart,
+          },
+          secretValues
+        );
       }
 
       if (state.publishing.pushedSha !== state.publishing.squashedSha) {
+        const pushStart = Date.now();
+        safeNotify(
+          onProgress,
+          {
+            type: "step_started",
+            persona: "guild",
+            stage: "PR_PUBLISHING",
+            step: "pr_push",
+            label: "Pushing branch to origin",
+            detail: state.branchName,
+          },
+          secretValues
+        );
         try {
           await pushBranch(
             repoPath,
@@ -1068,8 +1225,33 @@ async function runExecutionLoop({
             gitShaAfter: state.publishing.squashedSha,
             summary: `Pushed ${state.branchName} to origin`,
           });
+          safeNotify(
+            onProgress,
+            {
+              type: "step_completed",
+              persona: "guild",
+              stage: "PR_PUBLISHING",
+              step: "pr_push",
+              label: `Pushed ${state.branchName}`,
+              durationMs: Date.now() - pushStart,
+            },
+            secretValues
+          );
         } catch (err) {
           const reason = err?.message || "Failed to push feature branch";
+          safeNotify(
+            onProgress,
+            {
+              type: "step_failed",
+              persona: "guild",
+              stage: "PR_PUBLISHING",
+              step: "pr_push",
+              label: "Push branch",
+              summary: reason,
+              durationMs: Date.now() - pushStart,
+            },
+            secretValues
+          );
           state.interruptedState = "PR_PUBLISHING";
           state.state = "BLOCKED_DM";
           state.escalation = {
@@ -1092,11 +1274,34 @@ async function runExecutionLoop({
             gitShaAfter: state.publishing.squashedSha,
             summary: reason,
           });
+          safeNotify(
+            onProgress,
+            {
+              type: "quest_blocked",
+              persona: "guild",
+              stage: "PR_PUBLISHING",
+              summary: reason,
+            },
+            secretValues
+          );
           return { ok: false, questId: state.questId, questDir, state, pauseOrBlock: "BLOCKED_DM", reason };
         }
       }
 
       if (!state.publishing.prNumber || !state.publishing.prUrl) {
+        const prStart = Date.now();
+        safeNotify(
+          onProgress,
+          {
+            type: "step_started",
+            persona: "guild",
+            stage: "PR_PUBLISHING",
+            step: "pr_open",
+            label: "Opening Pull Request",
+            detail: `${state.branchName} -> ${state.baseBranch}`,
+          },
+          secretValues
+        );
         try {
           let pr = await gh.findOpenPullRequest(repoPath, state.branchName, ghOpts);
           if (!pr) {
@@ -1132,8 +1337,33 @@ async function runExecutionLoop({
           state.publishing.prNumber = pr.number;
           state.publishing.prUrl = pr.url;
           persistState(state);
+          safeNotify(
+            onProgress,
+            {
+              type: "step_completed",
+              persona: "guild",
+              stage: "PR_PUBLISHING",
+              step: "pr_open",
+              label: `Opened PR #${pr.number}`,
+              durationMs: Date.now() - prStart,
+            },
+            secretValues
+          );
         } catch (err) {
           const reason = err?.message || "Failed to create or adopt GitHub Pull Request";
+          safeNotify(
+            onProgress,
+            {
+              type: "step_failed",
+              persona: "guild",
+              stage: "PR_PUBLISHING",
+              step: "pr_open",
+              label: "Open Pull Request",
+              summary: reason,
+              durationMs: Date.now() - prStart,
+            },
+            secretValues
+          );
           state.interruptedState = "PR_PUBLISHING";
           state.state = "BLOCKED_DM";
           state.escalation = {
@@ -1156,6 +1386,16 @@ async function runExecutionLoop({
             gitShaAfter: state.publishing.squashedSha,
             summary: reason,
           });
+          safeNotify(
+            onProgress,
+            {
+              type: "quest_blocked",
+              persona: "guild",
+              stage: "PR_PUBLISHING",
+              summary: reason,
+            },
+            secretValues
+          );
           return { ok: false, questId: state.questId, questDir, state, pauseOrBlock: "BLOCKED_DM", reason };
         }
       }
@@ -1181,6 +1421,16 @@ async function runExecutionLoop({
         gitShaAfter: state.publishing.squashedSha,
         summary: `PR #${state.pr.number} opened: ${state.pr.url}`,
       });
+      safeNotify(
+        onProgress,
+        {
+          type: "quest_checkpoint",
+          persona: "guild",
+          stage: "AWAITING_PR_APPROVAL",
+          summary: `Checkpoint 2 ready — PR #${state.pr.number} awaiting review`,
+        },
+        secretValues
+      );
       return { ok: true, questId: state.questId, questDir, state, pr: state.pr };
     }
 
@@ -1207,8 +1457,11 @@ async function runDesigningAndHandleOutcome({
   sleepFn,
   verbose,
   onVerboseLine,
+  onProgress = null,
+  onWarning = null,
 }) {
   const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
+  const warningCb = onWarning ?? verboseCb;
   const invokeAdapter = createRateLimitedRunner({
     guildRoot,
     questDir,
@@ -1222,6 +1475,7 @@ async function runDesigningAndHandleOutcome({
     verbose,
     sleepFn,
     onVerboseLine,
+    onProgress,
   });
 
   const headSha = await getHeadSha(repoPath, gitOpts);
@@ -1237,6 +1491,7 @@ async function runDesigningAndHandleOutcome({
     secretValues,
     persistState,
     recordEvent,
+    onProgress,
   });
 
   if (designRes.ok) {
@@ -1273,8 +1528,19 @@ async function runDesigningAndHandleOutcome({
       secretValues,
       persistState,
       enabled: commentsEnabled,
-      onWarning: verboseCb,
+      onWarning: warningCb,
     });
+
+    safeNotify(
+      onProgress,
+      {
+        type: "quest_checkpoint",
+        persona: "guild",
+        stage: "AWAITING_SPEC_APPROVAL",
+        summary: "Checkpoint 1 ready (spec.md & design.md)",
+      },
+      secretValues
+    );
 
     return {
       ok: true,
@@ -1312,6 +1578,16 @@ async function runDesigningAndHandleOutcome({
     gitShaAfter: headSha,
     summary: state.escalation.reason,
   });
+  safeNotify(
+    onProgress,
+    {
+      type: targetState === "PAUSED_QUOTA" ? "quest_paused" : "quest_blocked",
+      persona: "guild",
+      stage: "DESIGNING",
+      summary: state.escalation.reason,
+    },
+    secretValues
+  );
   return {
     ok: false,
     questId: state.questId,
@@ -1343,8 +1619,11 @@ async function runAnalyzingAndHandleOutcome({
   sleepFn,
   verbose,
   onVerboseLine,
+  onProgress = null,
+  onWarning = null,
 }) {
   const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
+  const warningCb = onWarning ?? verboseCb;
   const invokeAdapter = createRateLimitedRunner({
     guildRoot,
     questDir,
@@ -1358,6 +1637,7 @@ async function runAnalyzingAndHandleOutcome({
     verbose,
     sleepFn,
     onVerboseLine,
+    onProgress,
   });
 
   const revKey = String(state.specRevision ?? 1);
@@ -1397,7 +1677,7 @@ async function runAnalyzingAndHandleOutcome({
       secretValues,
       persistState,
       enabled: commentsEnabled,
-      onWarning: verboseCb,
+      onWarning: warningCb,
     });
   };
 
@@ -1416,6 +1696,7 @@ async function runAnalyzingAndHandleOutcome({
     persistState,
     recordEvent,
     onPersonaComplete,
+    onProgress,
   });
 
   if (sageRes.ok) {
@@ -1447,7 +1728,7 @@ async function runAnalyzingAndHandleOutcome({
         secretValues,
         persistState,
         enabled: commentsEnabled,
-        onWarning: verboseCb,
+        onWarning: warningCb,
       });
 
       return await runDesigningAndHandleOutcome({
@@ -1469,6 +1750,8 @@ async function runAnalyzingAndHandleOutcome({
         sleepFn,
         verbose,
         onVerboseLine,
+        onProgress,
+        onWarning,
       });
     }
 
@@ -1498,8 +1781,19 @@ async function runAnalyzingAndHandleOutcome({
       secretValues,
       persistState,
       enabled: commentsEnabled,
-      onWarning: verboseCb,
+      onWarning: warningCb,
     });
+
+    safeNotify(
+      onProgress,
+      {
+        type: "quest_checkpoint",
+        persona: "guild",
+        stage: "AWAITING_SPEC_APPROVAL",
+        summary: "Checkpoint 1 ready (spec.md)",
+      },
+      secretValues
+    );
 
     return {
       ok: true,
@@ -1535,6 +1829,16 @@ async function runAnalyzingAndHandleOutcome({
     gitShaAfter: headSha,
     summary: state.escalation.reason,
   });
+  safeNotify(
+    onProgress,
+    {
+      type: targetState === "PAUSED_QUOTA" ? "quest_paused" : "quest_blocked",
+      persona: "guild",
+      stage: "ANALYZING",
+      summary: state.escalation.reason,
+    },
+    secretValues
+  );
   return {
     ok: false,
     questId: state.questId,
@@ -1565,6 +1869,8 @@ export async function startQuest({
   offline = false,
   sleepFn,
   onVerboseLine = null,
+  onProgress = null,
+  onWarning = null,
   github,
   ghExec,
   signalContext = null,
@@ -1676,8 +1982,44 @@ export async function startQuest({
       signalContext.activeState = state;
     }
 
+    safeNotify(
+      onProgress,
+      {
+        type: "quest_init",
+        persona: "guild",
+        stage: "INIT",
+        questMeta: buildQuestMeta(state),
+      },
+      secretValues
+    );
+
     try {
+      const packStart = Date.now();
+      safeNotify(
+        onProgress,
+        {
+          type: "step_started",
+          persona: "guild",
+          stage: "INIT",
+          step: "context_pack",
+          label: "Packing repository context",
+          detail: repoSlug,
+        },
+        secretValues
+      );
       await ensureFreshContextPack(questDir, repoPath, manifest, issueSnapshot, secretValues);
+      safeNotify(
+        onProgress,
+        {
+          type: "step_completed",
+          persona: "guild",
+          stage: "INIT",
+          step: "context_pack",
+          label: "Packed repository context",
+          durationMs: Date.now() - packStart,
+        },
+        secretValues
+      );
       const headSha = await getHeadSha(repoPath, gitOpts);
 
       state.substeps["1"] = {
@@ -1721,6 +2063,8 @@ export async function startQuest({
         sleepFn,
         verbose,
         onVerboseLine,
+        onProgress,
+        onWarning,
       });
     } catch (err) {
       if (state.state === "INIT") {
@@ -1766,6 +2110,8 @@ export async function reviseSpec({
   repoPath: repoPathOverride,
   sleepFn,
   onVerboseLine = null,
+  onProgress = null,
+  onWarning = null,
   github,
   ghExec,
   signalContext = null,
@@ -1879,7 +2225,43 @@ export async function reviseSpec({
       state.substeps = {};
     }
 
+    safeNotify(
+      onProgress,
+      {
+        type: "quest_init",
+        persona: "guild",
+        stage: !hasSpecDiff && hasDesignDiff ? "DESIGNING" : "ANALYZING",
+        questMeta: buildQuestMeta(state),
+      },
+      secretValues
+    );
+
+    const packStart = Date.now();
+    safeNotify(
+      onProgress,
+      {
+        type: "step_started",
+        persona: "guild",
+        stage: !hasSpecDiff && hasDesignDiff ? "DESIGNING" : "ANALYZING",
+        step: "context_pack",
+        label: "Refreshing repository context",
+        detail: `rev ${state.specRevision}`,
+      },
+      secretValues
+    );
     await ensureFreshContextPack(questDir, repoPath, manifest, state.issueSnapshot, secretValues);
+    safeNotify(
+      onProgress,
+      {
+        type: "step_completed",
+        persona: "guild",
+        stage: !hasSpecDiff && hasDesignDiff ? "DESIGNING" : "ANALYZING",
+        step: "context_pack",
+        label: "Refreshed repository context",
+        durationMs: Date.now() - packStart,
+      },
+      secretValues
+    );
     const headSha = await getHeadSha(repoPath, gitOpts);
 
     if (!hasSpecDiff && hasDesignDiff) {
@@ -1925,6 +2307,8 @@ export async function reviseSpec({
         sleepFn,
         verbose,
         onVerboseLine,
+        onProgress,
+        onWarning,
       });
 
       if (!outcome.ok) {
@@ -1987,6 +2371,8 @@ export async function reviseSpec({
       sleepFn,
       verbose,
       onVerboseLine,
+      onProgress,
+      onWarning,
     });
 
     if (!outcome.ok) {
@@ -2028,6 +2414,8 @@ export async function approveSpec({
   repoPath: repoPathOverride,
   sleepFn,
   onVerboseLine = null,
+  onProgress = null,
+  onWarning = null,
   github,
   ghExec,
   signalContext = null,
@@ -2172,6 +2560,17 @@ export async function approveSpec({
       }
     }
 
+    safeNotify(
+      onProgress,
+      {
+        type: "quest_init",
+        persona: "guild",
+        stage: "IMPLEMENTING",
+        questMeta: buildQuestMeta(state),
+      },
+      secretValues
+    );
+
     acquireCheckoutLease(guildRoot, repoSlug, {
       questId,
       repoSlug,
@@ -2179,13 +2578,51 @@ export async function approveSpec({
     });
 
     let baseSha;
+    const checkoutStart = Date.now();
+    safeNotify(
+      onProgress,
+      {
+        type: "step_started",
+        persona: "guild",
+        stage: "IMPLEMENTING",
+        step: "git_checkout",
+        label: `Checking out ${state.branchName}`,
+        detail: state.baseBranch,
+      },
+      secretValues
+    );
     try {
       const checkout = await checkoutFeatureBranch(repoPath, state.baseBranch, state.branchName, {
         ...gitOpts,
         offline,
       });
       baseSha = checkout.baseSha;
+      safeNotify(
+        onProgress,
+        {
+          type: "step_completed",
+          persona: "guild",
+          stage: "IMPLEMENTING",
+          step: "git_checkout",
+          label: `Checked out ${state.branchName}`,
+          durationMs: Date.now() - checkoutStart,
+        },
+        secretValues
+      );
     } catch (err) {
+      safeNotify(
+        onProgress,
+        {
+          type: "step_failed",
+          persona: "guild",
+          stage: "IMPLEMENTING",
+          step: "git_checkout",
+          label: `Checkout ${state.branchName}`,
+          summary: err?.message || String(err),
+          durationMs: Date.now() - checkoutStart,
+        },
+        secretValues
+      );
       releaseCheckoutLease(guildRoot, repoSlug, questId);
       throw err;
     }
@@ -2232,6 +2669,7 @@ export async function approveSpec({
       verbose,
       sleepFn,
       onVerboseLine,
+      onProgress,
     });
 
     const commentsEnabled = !offline && effective.issueComments !== false;
@@ -2253,6 +2691,8 @@ export async function approveSpec({
       commentsEnabled,
       verbose,
       onVerboseLine,
+      onProgress,
+      onWarning,
     });
   } finally {
     procLock.release();
@@ -2277,6 +2717,8 @@ export async function resumeQuest({
   repoPath: repoPathOverride,
   sleepFn,
   onVerboseLine = null,
+  onProgress = null,
+  onWarning = null,
   github,
   ghExec,
   signalContext = null,
@@ -2341,8 +2783,43 @@ export async function resumeQuest({
       if (!state.pr?.number) {
         throw createCodeError("Quest is in AWAITING_PR_APPROVAL without state.pr.number.", "INVALID_STATE");
       }
+      safeNotify(
+        onProgress,
+        {
+          type: "quest_init",
+          persona: "guild",
+          stage: "AWAITING_PR_APPROVAL",
+          questMeta: buildQuestMeta(state),
+        },
+        secretValues
+      );
+      const syncStart = Date.now();
+      safeNotify(
+        onProgress,
+        {
+          type: "step_started",
+          persona: "guild",
+          stage: "AWAITING_PR_APPROVAL",
+          step: "pr_sync",
+          label: `Syncing PR #${state.pr.number} status`,
+          detail: state.branchName,
+        },
+        secretValues
+      );
       const prStatus = await gh.viewPullRequestState(repoPath, state.pr.number, ghOpts);
       state.pr.state = prStatus.state;
+      safeNotify(
+        onProgress,
+        {
+          type: "step_completed",
+          persona: "guild",
+          stage: "AWAITING_PR_APPROVAL",
+          step: "pr_sync",
+          label: `PR #${state.pr.number} is ${prStatus.state}`,
+          durationMs: Date.now() - syncStart,
+        },
+        secretValues
+      );
       if (prStatus.state === "MERGED") {
         state.state = "COMPLETED";
         releaseCheckoutLease(guildRoot, repoSlug, questId);
@@ -2356,6 +2833,16 @@ export async function resumeQuest({
           status: "ok",
           summary: `PR #${state.pr.number} merged`,
         });
+        safeNotify(
+          onProgress,
+          {
+            type: "quest_completed",
+            persona: "guild",
+            stage: "COMPLETED",
+            summary: `PR #${state.pr.number} merged — Quest COMPLETED`,
+          },
+          secretValues
+        );
       } else if (prStatus.state === "CLOSED") {
         state.state = "ABORTED";
         releaseCheckoutLease(guildRoot, repoSlug, questId);
@@ -2369,6 +2856,16 @@ export async function resumeQuest({
           status: "closed",
           summary: `PR #${state.pr.number} closed without merge`,
         });
+        safeNotify(
+          onProgress,
+          {
+            type: "quest_aborted",
+            persona: "guild",
+            stage: "AWAITING_PR_APPROVAL",
+            summary: `PR #${state.pr.number} closed without merge — Quest ABORTED`,
+          },
+          secretValues
+        );
       } else {
         persistState(state);
       }
@@ -2469,9 +2966,45 @@ export async function resumeQuest({
     }
     persistState(state);
 
+    safeNotify(
+      onProgress,
+      {
+        type: "quest_init",
+        persona: "guild",
+        stage: resumeTarget,
+        questMeta: buildQuestMeta(state),
+      },
+      secretValues
+    );
+
     if (resumeTarget === "ANALYZING") {
       await assertCleanWorkingTree(repoPath, gitOpts);
+      const packStart = Date.now();
+      safeNotify(
+        onProgress,
+        {
+          type: "step_started",
+          persona: "guild",
+          stage: "ANALYZING",
+          step: "context_pack",
+          label: "Refreshing repository context",
+          detail: repoSlug,
+        },
+        secretValues
+      );
       await ensureFreshContextPack(questDir, repoPath, manifest, state.issueSnapshot, secretValues);
+      safeNotify(
+        onProgress,
+        {
+          type: "step_completed",
+          persona: "guild",
+          stage: "ANALYZING",
+          step: "context_pack",
+          label: "Refreshed repository context",
+          durationMs: Date.now() - packStart,
+        },
+        secretValues
+      );
       const revKey = String(state.specRevision);
       const mode =
         state.substeps?.[revKey]?.mode || (state.specRevision > 1 ? "revise" : "initial");
@@ -2498,12 +3031,39 @@ export async function resumeQuest({
         sleepFn,
         verbose,
         onVerboseLine,
+        onProgress,
+        onWarning,
       });
     }
 
     if (resumeTarget === "DESIGNING") {
       await assertCleanWorkingTree(repoPath, gitOpts);
+      const packStart = Date.now();
+      safeNotify(
+        onProgress,
+        {
+          type: "step_started",
+          persona: "guild",
+          stage: "DESIGNING",
+          step: "context_pack",
+          label: "Refreshing repository context",
+          detail: repoSlug,
+        },
+        secretValues
+      );
       await ensureFreshContextPack(questDir, repoPath, manifest, state.issueSnapshot, secretValues);
+      safeNotify(
+        onProgress,
+        {
+          type: "step_completed",
+          persona: "guild",
+          stage: "DESIGNING",
+          step: "context_pack",
+          label: "Refreshed repository context",
+          durationMs: Date.now() - packStart,
+        },
+        secretValues
+      );
       return await runDesigningAndHandleOutcome({
         guildRoot,
         questDir,
@@ -2522,6 +3082,8 @@ export async function resumeQuest({
         sleepFn,
         verbose,
         onVerboseLine,
+        onProgress,
+        onWarning,
       });
     }
 
@@ -2625,6 +3187,7 @@ export async function resumeQuest({
       verbose,
       sleepFn,
       onVerboseLine,
+      onProgress,
     });
 
     return await runExecutionLoop({
@@ -2646,6 +3209,8 @@ export async function resumeQuest({
       initialFeedback,
       verbose,
       onVerboseLine,
+      onProgress,
+      onWarning,
     });
   } finally {
     procLock.release();
