@@ -449,6 +449,177 @@ describe("observer/server: HTTP security, static assets, and REST API", () => {
     assert.equal(fs.statSync(qMeasured.statePath).mtimeMs, stateMtimeBefore);
     assert.equal(fs.readFileSync(qMeasured.eventsPath, "utf8"), eventsBefore);
   });
+
+  it("returns structured redacted artifactRefs over REST & SSE, serves spec-rev previews, enforces strict allowlist casing, and stays read-only", async () => {
+    const guildRoot = makeTempDir();
+    const secretToken = "ghp_secret1234567890abcdefghij1234567890";
+    const q = createSampleQuest(guildRoot, {
+      repoSlug: "the-guild",
+      issueNumber: 20,
+      questId: "the-guild-issue-20-chronicle-refs",
+      title: "Live Chronicle structured artifactRefs test",
+    });
+
+    writeArtifact(q.questDir, "artifacts/spec-rev-1.md", `# Spec Rev 1\nSecret: ${secretToken}\n`);
+    writeArtifact(q.questDir, "artifacts/spec.draft.md", "# Spec Draft\n");
+    fs.writeFileSync(path.join(q.questDir, "spec.baseline.md"), "# Baseline\n", "utf8");
+
+    // Write raw event with structured artifactRefs containing a leaked secret inside name
+    fs.writeFileSync(
+      q.eventsPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        seq: 1,
+        ts: "2026-12-14T15:00:00.000Z",
+        eventType: "spec_revised",
+        actor: "sage",
+        summary: "Archived spec revision 1",
+        artifactRefs: [
+          {
+            name: `archived_spec_${secretToken}`,
+            path: "artifacts/spec-rev-1.md",
+            sha256: "1234567890abcdef1234567890abcdef",
+          },
+        ],
+      }) + "\n",
+      "utf8"
+    );
+
+    const stateMtimeBefore = fs.statSync(q.statePath).mtimeMs;
+    const eventsBefore = fs.readFileSync(q.eventsPath, "utf8");
+
+    const srv = createObserverServer({
+      guildRoot,
+      host: "127.0.0.1",
+      port: 0,
+      pollIntervalMs: 50,
+      secretValues: [secretToken],
+    });
+    activeServers.push(srv);
+    const { port } = await srv.start();
+
+    // 1. REST /api/quests/:questId preserves structured artifactRefs with defense-in-depth redaction
+    const detailRes = await rawHttpRequest({
+      port,
+      path: `/api/quests/${q.state.questId}`,
+    });
+    assert.equal(detailRes.status, 200);
+    assert.ok(!detailRes.body.includes(secretToken), "REST response must redact secrets inside artifactRefs");
+    const detailBody = JSON.parse(detailRes.body);
+    assert.equal(detailBody.events.length, 1);
+    assert.deepEqual(detailBody.events[0].artifactRefs, [
+      {
+        name: "archived_spec_[REDACTED]",
+        path: "artifacts/spec-rev-1.md",
+        sha256: "1234567890abcdef1234567890abcdef",
+      },
+    ]);
+
+    // 2. Artifact preview allows artifacts/spec-rev-1.md (redacted) and rejects uppercase dir & spec.baseline.md with 403
+    const specRevRes = await rawHttpRequest({
+      port,
+      path: `/api/quests/${q.state.questId}/artifact?path=${encodeURIComponent("artifacts/spec-rev-1.md")}`,
+    });
+    assert.equal(specRevRes.status, 200);
+    const specRevBody = JSON.parse(specRevRes.body);
+    assert.ok(specRevBody.content.includes("Spec Rev 1"));
+    assert.ok(specRevBody.content.includes("[REDACTED]"));
+    assert.ok(!specRevBody.content.includes(secretToken));
+
+    const upperDirRes = await rawHttpRequest({
+      port,
+      path: `/api/quests/${q.state.questId}/artifact?path=${encodeURIComponent("ARTIFACTS/spec.draft.md")}`,
+    });
+    assert.equal(upperDirRes.status, 403);
+
+    const baselineRes = await rawHttpRequest({
+      port,
+      path: `/api/quests/${q.state.questId}/artifact?path=${encodeURIComponent("spec.baseline.md")}`,
+    });
+    assert.equal(baselineRes.status, 403);
+
+    // 3. Static JS assets serve cleanly with updated chronicle helpers
+    const appJsRes = await rawHttpRequest({ port, path: "/assets/app.js" });
+    assert.equal(appJsRes.status, 200);
+    assert.ok(appJsRes.body.includes("normalizeArtifactRefs"));
+    assert.ok(!appJsRes.body.includes("ALLOWLISTED_REF_PATTERNS"));
+
+    const vmJsRes = await rawHttpRequest({ port, path: "/assets/viewmodel.js" });
+    assert.equal(vmJsRes.status, 200);
+    assert.ok(vmJsRes.body.includes("export function normalizeArtifactRefs"));
+    assert.ok(vmJsRes.body.includes("export function validateArtifactRelPath"));
+
+    // Verify strictly read-only invariant before mutating for SSE test
+    assert.equal(fs.statSync(q.statePath).mtimeMs, stateMtimeBefore);
+    assert.equal(fs.readFileSync(q.eventsPath, "utf8"), eventsBefore);
+
+    // 4. Live SSE snapshot & chronicle frames return structured redacted artifactRefs
+    const sse = openSseClient({
+      port,
+      reqPath: `/api/stream?questId=${encodeURIComponent(q.state.questId)}`,
+    });
+    try {
+      const init = await sse.ready;
+      assert.equal(init.status, 200);
+      await sse.waitFor((fsList) => fsList.some((f) => f.event === "snapshot"));
+
+      const snapFrame = sse.frames.find((f) => f.event === "snapshot");
+      assert.ok(!JSON.stringify(snapFrame.data).includes(secretToken));
+      assert.deepEqual(snapFrame.data.events[0].artifactRefs, [
+        {
+          name: "archived_spec_[REDACTED]",
+          path: "artifacts/spec-rev-1.md",
+          sha256: "1234567890abcdef1234567890abcdef",
+        },
+      ]);
+
+      // Append a live structured chronicle event containing a secret in artifactRefs
+      fs.appendFileSync(
+        q.eventsPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          seq: 2,
+          ts: "2026-12-14T15:01:00.000Z",
+          eventType: "gauntlet_passed",
+          actor: "gauntlet",
+          summary: "All checks passed",
+          artifactRefs: [
+            {
+              name: `gauntlet_report_${secretToken}`,
+              path: "artifacts/gauntlet-report-1.json",
+              sha256: "fedcba9876543210fedcba9876543210",
+            },
+            {
+              name: "gauntlet_log_1",
+              path: "logs/gauntlet-1.log",
+              sha256: "00112233445566778899aabbccddeeff",
+            },
+          ],
+        }) + "\n",
+        "utf8"
+      );
+
+      await sse.waitFor((fsList) => fsList.some((f) => f.event === "chronicle" && f.data?.seq === 2));
+      const chronicleFrame = sse.frames.find((f) => f.event === "chronicle" && f.data?.seq === 2);
+      assert.ok(!JSON.stringify(chronicleFrame.data).includes(secretToken));
+      assert.deepEqual(chronicleFrame.data.artifactRefs, [
+        {
+          name: "gauntlet_report_[REDACTED]",
+          path: "artifacts/gauntlet-report-1.json",
+          sha256: "fedcba9876543210fedcba9876543210",
+        },
+        {
+          name: "gauntlet_log_1",
+          path: "logs/gauntlet-1.log",
+          sha256: "00112233445566778899aabbccddeeff",
+        },
+      ]);
+    } finally {
+      sse.close();
+    }
+
+    assert.equal(fs.statSync(q.statePath).mtimeMs, stateMtimeBefore);
+  });
 });
 
 describe("observer/server & watcher: live SSE streaming, Last-Event-ID, lazy watch, and removal", () => {

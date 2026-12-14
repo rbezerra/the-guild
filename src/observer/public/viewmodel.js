@@ -59,6 +59,36 @@ const ROLE_METADATA = Object.freeze({
 
 const BARD_DRAFT_RE = /^drafts\/article-([A-Za-z0-9_-]+)\.md$/i;
 const BARD_ELIGIBLE_STATES = new Set(["COMPLETED", "AWAITING_PR_APPROVAL", "ABORTED"]);
+
+const ROOT_ALLOWED_FILES = new Set(["spec.md", "design.md", "events.jsonl"]);
+const FORBIDDEN_ROOT_FILES = new Set(["state.json", "spec.baseline.md", "design.baseline.md"]);
+
+const ARTIFACT_EXACT_FILES = new Set([
+  "spec.draft.md",
+  "goldfish-summary.md",
+  "spec-diff.patch",
+  "design-diff.patch",
+  "handoff-hooks.patch",
+  "pr-body.md",
+  "context-pack.md",
+]);
+
+const ARTIFACT_FILE_PATTERNS = Object.freeze([
+  /^goldfish-[A-Za-z0-9._-]+\.md$/,
+  /^gauntlet-report-\d+\.json$/,
+  /^review-report-\d+\.json$/,
+  /^attempt-\d+\.patch$/,
+  /^attempt-\d+-wave-\d+\.patch$/i,
+  /^artificer-attempt-\d+\.md$/,
+  /^artificer-attempt-\d+-w\d+-[A-Za-z0-9_-]+\.md$/i,
+  /^wave-plan-\d+\.json$/i,
+  /^review-diff-\d+\.patch$/,
+  /^spec-rev-\d+\.md$/,
+  /^design-rev-\d+\.md$/,
+]);
+
+const DRAFT_FILE_RE = /^article-([A-Za-z0-9_-]+)\.md$/;
+const LOG_FILE_RE = /^[A-Za-z0-9._-]+\.(?:log|txt|md|json)$/i;
 const GOLD_PERSONA_ORDER = Object.freeze([
   "sage",
   "goldfish",
@@ -672,6 +702,253 @@ export function truncateText(str, maxChars = 2048) {
     }
   }
   return `${str.slice(0, cut)}…`;
+}
+
+/**
+ * Validates and normalizes a quest-relative artifact path lexically BEFORE any filesystem call.
+ * Returns `{ ok: true, normalizedRel }` or `{ ok: false, status: 403, code: "FORBIDDEN_PATH", error }`.
+ */
+export function validateArtifactRelPath(relPath) {
+  const forbidden = (error = "Artifact path is forbidden by the read-only allowlist.") => ({
+    ok: false,
+    status: 403,
+    code: "FORBIDDEN_PATH",
+    error,
+  });
+
+  if (typeof relPath !== "string" || relPath.length === 0) {
+    return forbidden("Artifact path must be a non-empty relative path.");
+  }
+  if (relPath.includes("\0")) {
+    return forbidden("Artifact path contains NUL bytes.");
+  }
+  if (relPath.startsWith("/") || relPath.startsWith("\\")) {
+    return forbidden("Absolute paths are not permitted.");
+  }
+  if (/^[A-Za-z]:/.test(relPath)) {
+    return forbidden("Windows drive prefixes are not permitted.");
+  }
+
+  const normalizedRel = relPath.replace(/\\/g, "/");
+  const segments = normalizedRel.split("/");
+  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+    return forbidden("Path traversal or non-canonical segments are not permitted.");
+  }
+
+  if (FORBIDDEN_ROOT_FILES.has(normalizedRel.toLowerCase())) {
+    return forbidden("Access to internal quest store files is forbidden.");
+  }
+  if (/^artifacts\/aborted-/i.test(normalizedRel)) {
+    return forbidden("Rollback archive directories are forbidden.");
+  }
+
+  if (segments.length === 1) {
+    if (ROOT_ALLOWED_FILES.has(segments[0])) {
+      return { ok: true, normalizedRel };
+    }
+    return forbidden();
+  }
+
+  if (segments.length === 2) {
+    const [dir, file] = segments;
+    if (dir === "artifacts") {
+      if (ARTIFACT_EXACT_FILES.has(file) || ARTIFACT_FILE_PATTERNS.some((re) => re.test(file))) {
+        return { ok: true, normalizedRel };
+      }
+      return forbidden();
+    }
+    if (dir === "drafts") {
+      if (DRAFT_FILE_RE.test(file)) {
+        return { ok: true, normalizedRel };
+      }
+      return forbidden();
+    }
+    if (dir === "logs") {
+      if (LOG_FILE_RE.test(file)) {
+        return { ok: true, normalizedRel };
+      }
+      return forbidden();
+    }
+    return forbidden();
+  }
+
+  return forbidden("Nested artifact subdirectories are not permitted.");
+}
+
+export function isAllowedArtifactRelPath(relPath) {
+  return validateArtifactRelPath(relPath).ok;
+}
+
+export function isPreviewableArtifactRef(relPath) {
+  return validateArtifactRelPath(relPath).ok;
+}
+
+/**
+ * Safely formats any chronicle display field so plain objects or arrays never stringify
+ * to `"[object Object]"`, while keeping plain strings untruncated when `maxChars <= 0`.
+ */
+export function formatChronicleText(value, maxChars = 0) {
+  if (value === null || value === undefined) {
+    return "";
+  }
+  const hasExplicitLimit = Number.isInteger(maxChars) && maxChars > 0;
+  if (typeof value === "string") {
+    return hasExplicitLimit ? truncateText(value, maxChars) : value;
+  }
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    const str = String(value);
+    return hasExplicitLimit ? truncateText(str, maxChars) : str;
+  }
+  if (typeof value === "object") {
+    try {
+      const serialized = JSON.stringify(value);
+      if (typeof serialized !== "string") {
+        return "";
+      }
+      return truncateText(serialized, hasExplicitLimit ? maxChars : 1024);
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+/**
+ * Normalizes a single `artifactRefs` entry (structured `{ name, path, sha256 }` object,
+ * `{ relPath }` alias, plain string path, or partial/unexpected object) into a canonical
+ * render descriptor with deterministic tooltip text and allowlist previewability.
+ */
+export function normalizeArtifactRef(rawRef) {
+  if (typeof rawRef === "string") {
+    if (rawRef.trim().length === 0) {
+      return null;
+    }
+    const path = rawRef.replace(/\\/g, "/");
+    const previewable = isPreviewableArtifactRef(path);
+    const tooltip = previewable
+      ? `Preview ${path}`
+      : `${path} — Not previewable (read-only allowlist)`;
+    return {
+      path,
+      name: null,
+      sha256: null,
+      label: path,
+      tooltip,
+      previewable,
+    };
+  }
+
+  if (isPlainObject(rawRef)) {
+    const rawPathProp = getOwnProp(rawRef, "path");
+    const rawRelPathProp = getOwnProp(rawRef, "relPath");
+    const rawPath =
+      typeof rawPathProp === "string" && rawPathProp.trim().length > 0
+        ? rawPathProp
+        : typeof rawRelPathProp === "string" && rawRelPathProp.trim().length > 0
+          ? rawRelPathProp
+          : null;
+    const path = rawPath !== null ? rawPath.replace(/\\/g, "/") : null;
+
+    const rawName = getOwnProp(rawRef, "name");
+    const name = typeof rawName === "string" && rawName.trim().length > 0 ? rawName.trim() : null;
+
+    const rawSha = getOwnProp(rawRef, "sha256");
+    const sha256 = typeof rawSha === "string" && rawSha.trim().length > 0 ? rawSha.trim() : null;
+    const shaMeta = sha256 ? `sha256 ${sha256.slice(0, 12)}` : "";
+
+    if (path !== null) {
+      const previewable = isPreviewableArtifactRef(path);
+      const label = path;
+      const header = name ? `${name} (${path})` : path;
+      const detail = [header, shaMeta].filter(Boolean).join(" · ");
+      const tooltip = previewable
+        ? `Preview ${detail}`
+        : `${detail} — Not previewable (read-only allowlist)`;
+      return {
+        path,
+        name,
+        sha256,
+        label,
+        tooltip,
+        previewable,
+      };
+    }
+
+    if (name !== null) {
+      const label = name;
+      const detail = [name, shaMeta].filter(Boolean).join(" · ");
+      const tooltip = `${detail} — Not previewable (no file path)`;
+      return {
+        path: null,
+        name,
+        sha256,
+        label,
+        tooltip,
+        previewable: false,
+      };
+    }
+
+    if (Object.keys(rawRef).length === 0) {
+      return null;
+    }
+
+    const label = formatChronicleText(rawRef, 120);
+    if (!label) {
+      return null;
+    }
+    const tooltip = `${label} — Not previewable (unrecognized artifact reference)`;
+    return {
+      path: null,
+      name: null,
+      sha256,
+      label,
+      tooltip,
+      previewable: false,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Normalizes an event's `artifactRefs` array, dropping empty/unusable entries.
+ */
+export function normalizeArtifactRefs(rawRefs) {
+  if (!Array.isArray(rawRefs)) {
+    return [];
+  }
+  const normalized = [];
+  for (const rawRef of rawRefs) {
+    const item = normalizeArtifactRef(rawRef);
+    if (item !== null) {
+      normalized.push(item);
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Resolves the display commit SHA for a chronicle event: prefers `ev.gitSha`,
+ * falling back to `ev.gitShaAfter` when non-empty and distinct from `ev.gitShaBefore`.
+ */
+export function resolveEventCommitSha(ev) {
+  if (!isPlainObject(ev)) {
+    return "";
+  }
+  const gitSha = getOwnProp(ev, "gitSha");
+  if (typeof gitSha === "string" && gitSha.trim().length > 0) {
+    return gitSha.trim();
+  }
+  const gitShaAfter = getOwnProp(ev, "gitShaAfter");
+  if (typeof gitShaAfter === "string" && gitShaAfter.trim().length > 0) {
+    const afterTrimmed = gitShaAfter.trim();
+    const gitShaBefore = getOwnProp(ev, "gitShaBefore");
+    const beforeTrimmed = typeof gitShaBefore === "string" ? gitShaBefore.trim() : "";
+    if (afterTrimmed !== beforeTrimmed) {
+      return afterTrimmed;
+    }
+  }
+  return "";
 }
 
 function isRequestChangesEvent(ev) {
@@ -1551,7 +1828,7 @@ export function buildQuestViewModel({
     live,
     hasBardDraft: bardLanguages.length > 0,
     bardLanguages,
-    lastEventSummary: lastEvent?.summary ? String(lastEvent.summary) : "",
+    lastEventSummary: formatChronicleText(lastEvent?.summary),
     eventCount: safeEvents.length,
   };
 }
@@ -2002,12 +2279,10 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
         if (typeof ev.lang === "string" && ev.lang.trim().length > 0) {
           replayBardLanguages.add(ev.lang.trim());
         }
-        if (Array.isArray(ev.artifactRefs)) {
-          for (const ref of ev.artifactRefs) {
-            const m = String(ref ?? "").replace(/\\/g, "/").match(BARD_DRAFT_RE);
-            if (m) {
-              replayBardLanguages.add(m[1]);
-            }
+        for (const ref of normalizeArtifactRefs(ev.artifactRefs)) {
+          const m = (ref.path ?? "").match(BARD_DRAFT_RE);
+          if (m) {
+            replayBardLanguages.add(m[1]);
           }
         }
         break;

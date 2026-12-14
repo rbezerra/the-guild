@@ -7,7 +7,14 @@ import {
   validateLocalConfig,
   validateManifest,
 } from "../core/validators.mjs";
-import { buildQuestViewModel, sanitizeHttpUrl } from "./public/viewmodel.js";
+import {
+  buildQuestViewModel,
+  isAllowedArtifactRelPath,
+  sanitizeHttpUrl,
+  validateArtifactRelPath,
+} from "./public/viewmodel.js";
+
+export { isAllowedArtifactRelPath, validateArtifactRelPath };
 
 export const QUEST_ID_RE = /^[A-Za-z0-9._-]+$/;
 export const REPO_SLUG_RE = /^[A-Za-z0-9._-]+$/;
@@ -17,34 +24,7 @@ const DEFAULT_STATE_RETRY_ATTEMPTS = 3;
 const DEFAULT_STATE_RETRY_DELAY_MS = 20;
 const DEFAULT_MAX_PREVIEW_BYTES = 262144; // 256 KB
 
-const ROOT_ALLOWED_FILES = new Set(["spec.md", "design.md", "events.jsonl"]);
-const FORBIDDEN_ROOT_FILES = new Set(["state.json", "spec.baseline.md", "design.baseline.md"]);
-
-const ARTIFACT_EXACT_FILES = new Set([
-  "spec.draft.md",
-  "goldfish-summary.md",
-  "spec-diff.patch",
-  "design-diff.patch",
-  "handoff-hooks.patch",
-  "pr-body.md",
-  "context-pack.md",
-]);
-
-const ARTIFACT_FILE_PATTERNS = [
-  /^goldfish-[A-Za-z0-9._-]+\.md$/,
-  /^gauntlet-report-\d+\.json$/,
-  /^review-report-\d+\.json$/,
-  /^attempt-\d+\.patch$/,
-  /^attempt-\d+-wave-\d+\.patch$/i,
-  /^artificer-attempt-\d+\.md$/,
-  /^artificer-attempt-\d+-w\d+-[A-Za-z0-9_-]+\.md$/i,
-  /^wave-plan-\d+\.json$/i,
-  /^review-diff-\d+\.patch$/,
-  /^design-rev-\d+\.md$/,
-];
-
 const DRAFT_FILE_RE = /^article-([A-Za-z0-9_-]+)\.md$/;
-const LOG_FILE_RE = /^[A-Za-z0-9._-]+\.(?:log|txt|md|json)$/i;
 const GAUNTLET_REPORT_RE = /^gauntlet-report-(\d+)\.json$/i;
 const REVIEW_REPORT_RE = /^review-report-(\d+)\.json$/i;
 const ATTEMPT_PATCH_RE = /^attempt-(\d+)\.patch$/i;
@@ -53,6 +33,7 @@ const WAVE_PATCH_RE = /^attempt-(\d+)-wave-(\d+)\.patch$/i;
 const ARTIFICER_NOTES_RE = /^artificer-attempt-(\d+)\.md$/i;
 const WORKER_NOTES_RE = /^artificer-attempt-(\d+)-w(\d+)-([A-Za-z0-9_-]+)\.md$/i;
 const REVIEW_DIFF_RE = /^review-diff-(\d+)\.patch$/i;
+const SPEC_REV_RE = /^spec-rev-(\d+)\.md$/i;
 const DESIGN_REV_RE = /^design-rev-(\d+)\.md$/i;
 
 function sleepAsync(ms) {
@@ -683,82 +664,6 @@ export function createEventTailer(eventsPath, { secretValues = [] } = {}) {
   };
 }
 
-/**
- * Validates and normalizes a quest-relative artifact path lexically BEFORE any filesystem call.
- * Returns `{ ok: true, normalizedRel }` or `{ ok: false, status: 403, code: "FORBIDDEN_PATH", error }`.
- */
-export function validateArtifactRelPath(relPath) {
-  const forbidden = (error = "Artifact path is forbidden by the read-only allowlist.") => ({
-    ok: false,
-    status: 403,
-    code: "FORBIDDEN_PATH",
-    error,
-  });
-
-  if (typeof relPath !== "string" || relPath.length === 0) {
-    return forbidden("Artifact path must be a non-empty relative path.");
-  }
-  if (relPath.includes("\0")) {
-    return forbidden("Artifact path contains NUL bytes.");
-  }
-  if (relPath.startsWith("/") || relPath.startsWith("\\")) {
-    return forbidden("Absolute paths are not permitted.");
-  }
-  if (/^[A-Za-z]:/.test(relPath)) {
-    return forbidden("Windows drive prefixes are not permitted.");
-  }
-
-  const normalizedRel = relPath.replace(/\\/g, "/");
-  const segments = normalizedRel.split("/");
-  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
-    return forbidden("Path traversal or non-canonical segments are not permitted.");
-  }
-
-  if (FORBIDDEN_ROOT_FILES.has(normalizedRel.toLowerCase())) {
-    return forbidden("Access to internal quest store files is forbidden.");
-  }
-  if (/^artifacts\/aborted-/i.test(normalizedRel)) {
-    return forbidden("Rollback archive directories are forbidden.");
-  }
-
-  if (segments.length === 1) {
-    if (ROOT_ALLOWED_FILES.has(segments[0])) {
-      return { ok: true, normalizedRel };
-    }
-    return forbidden();
-  }
-
-  if (segments.length === 2) {
-    const [dir, file] = segments;
-    if (dir === "artifacts") {
-      if (ARTIFACT_EXACT_FILES.has(file) || ARTIFACT_FILE_PATTERNS.some((re) => re.test(file))) {
-        return { ok: true, normalizedRel };
-      }
-      return forbidden();
-    }
-    if (dir === "drafts") {
-      if (DRAFT_FILE_RE.test(file)) {
-        return { ok: true, normalizedRel };
-      }
-      return forbidden();
-    }
-    if (dir === "logs") {
-      if (LOG_FILE_RE.test(file)) {
-        return { ok: true, normalizedRel };
-      }
-      return forbidden();
-    }
-    return forbidden();
-  }
-
-  // Reject any nested path deeper than 1 level under artifacts/, drafts/, logs/
-  return forbidden("Nested artifact subdirectories are not permitted.");
-}
-
-export function isAllowedArtifactRelPath(relPath) {
-  return validateArtifactRelPath(relPath).ok;
-}
-
 function trimIncompleteTrailingUtf8(buf) {
   const len = buf.length;
   if (len === 0) {
@@ -1131,6 +1036,14 @@ export function discoverQuestArtifacts(questDir, state = {}, secretValues = []) 
     const nB = ARTIFICER_NOTES_RE.test(b);
     if (nA && nB) return numericSuffix(a, ARTIFICER_NOTES_RE) - numericSuffix(b, ARTIFICER_NOTES_RE);
 
+    const srA = SPEC_REV_RE.test(a);
+    const srB = SPEC_REV_RE.test(b);
+    if (srA && srB) return numericSuffix(a, SPEC_REV_RE) - numericSuffix(b, SPEC_REV_RE);
+
+    const drA = DESIGN_REV_RE.test(a);
+    const drB = DESIGN_REV_RE.test(b);
+    if (drA && drB) return numericSuffix(a, DESIGN_REV_RE) - numericSuffix(b, DESIGN_REV_RE);
+
     return a.localeCompare(b);
   });
 
@@ -1233,6 +1146,11 @@ export function discoverQuestArtifacts(questDir, state = {}, secretValues = []) 
       const num = numericSuffix(name, REVIEW_DIFF_RE);
       label = `Review Diff #${num}`;
       meta = { attempt: num };
+    } else if (SPEC_REV_RE.test(name)) {
+      category = "spec";
+      const num = numericSuffix(name, SPEC_REV_RE);
+      label = `Spec Revision #${num}`;
+      meta = { revision: num };
     } else if (DESIGN_REV_RE.test(name)) {
       category = "spec";
       const num = numericSuffix(name, DESIGN_REV_RE);
@@ -1279,7 +1197,7 @@ export function discoverQuestArtifacts(questDir, state = {}, secretValues = []) 
   const draftFiles = draftEntries
     .filter((entry) => entry.isFile() || entry.isSymbolicLink())
     .map((entry) => entry.name)
-    .filter((name) => DRAFT_FILE_RE.test(name))
+    .filter((name) => isAllowedArtifactRelPath(`drafts/${name}`))
     .sort((a, b) => a.localeCompare(b));
 
   for (const name of draftFiles) {
@@ -1314,7 +1232,7 @@ export function discoverQuestArtifacts(questDir, state = {}, secretValues = []) 
   const logFiles = logEntries
     .filter((entry) => entry.isFile() || entry.isSymbolicLink())
     .map((entry) => entry.name)
-    .filter((name) => LOG_FILE_RE.test(name))
+    .filter((name) => isAllowedArtifactRelPath(`logs/${name}`))
     .sort((a, b) => a.localeCompare(b));
 
   for (const name of logFiles) {

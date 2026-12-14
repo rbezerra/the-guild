@@ -16,15 +16,23 @@ import { DEFAULT_RETRY_LIMITS } from "../src/core/validators.mjs";
 import {
   buildGoldLedger,
   buildQuestViewModel,
+  formatChronicleText,
   formatGoldCompact,
+  isAllowedArtifactRelPath as isAllowedArtifactRelPathVm,
+  isPreviewableArtifactRef,
+  normalizeArtifactRef,
+  normalizeArtifactRefs,
   normalizeEventUsage,
   projectReplayViewModel,
+  resolveEventCommitSha,
   sanitizeHttpUrl,
   truncateText,
+  validateArtifactRelPath as validateArtifactRelPathVm,
 } from "../src/observer/public/viewmodel.js";
 import {
   createEventTailer,
   discoverQuestArtifacts,
+  isAllowedArtifactRelPath,
   isValidQuestId,
   listQuestsEnriched,
   loadObserverSecrets,
@@ -1449,5 +1457,349 @@ describe("observer/gold: listQuestsEnriched, Gold Ledger ViewModel, prototype sa
     assert.equal(atPrBard.hasBardDraft, true);
     assert.deepEqual(atPrBard.bardLanguages, ["en"]);
     assert.equal(atPrBard.gold.total, 700);
+  });
+});
+
+describe("observer/chronicle: artifactRefs deserialization, allowlist parity, safe text formatting, spec-rev discovery, and Replay", () => {
+  it("normalizes structured { name, path, sha256 } refs from every Guild emitter without [object Object]", () => {
+    const sha = "abcdef0123456789fedcba9876543210";
+    const emitterRefs = [
+      { name: "spec", path: "spec.md", sha256: sha },
+      { name: "design", path: "design.md", sha256: sha },
+      { name: "spec_draft", path: "artifacts/spec.draft.md", sha256: sha },
+      { name: "goldfish_combined", path: "artifacts/goldfish-combined.md", sha256: sha },
+      { name: "goldfish_summary", path: "artifacts/goldfish-summary.md", sha256: sha },
+      { name: "archived_spec", path: "artifacts/spec-rev-1.md", sha256: sha },
+      { name: "archived_design", path: "artifacts/design-rev-1.md", sha256: sha },
+      { name: "wave_plan_1", path: "artifacts/wave-plan-1.json", sha256: sha },
+      { name: "worker_notes_1", path: "artifacts/artificer-attempt-1-w1-core.md", sha256: sha },
+      { name: "wave_patch_1", path: "artifacts/attempt-1-wave-1.patch", sha256: sha },
+      { name: "attempt_patch_1", path: "artifacts/attempt-1.patch", sha256: sha },
+      { name: "gauntlet_report_1", path: "artifacts/gauntlet-report-1.json", sha256: sha },
+      { name: "gauntlet_log_1", path: "logs/gauntlet-1.log", sha256: sha },
+      { name: "review_report_1", path: "artifacts/review-report-1.json", sha256: sha },
+      { name: "handoff_hooks_patch", path: "artifacts/handoff-hooks.patch", sha256: sha },
+    ];
+
+    const normalized = normalizeArtifactRefs(emitterRefs);
+    assert.equal(normalized.length, emitterRefs.length);
+
+    for (let i = 0; i < emitterRefs.length; i += 1) {
+      const raw = emitterRefs[i];
+      const ref = normalized[i];
+      assert.equal(ref.path, raw.path);
+      assert.equal(ref.name, raw.name);
+      assert.equal(ref.sha256, sha);
+      assert.equal(ref.label, raw.path);
+      assert.equal(ref.previewable, true, `Expected ${raw.path} to be previewable`);
+      assert.equal(validateArtifactRelPath(ref.path).ok, true, `Expected ${raw.path} to pass server allowlist`);
+      assert.equal(ref.tooltip, `Preview ${raw.name} (${raw.path}) · sha256 ${sha.slice(0, 12)}`);
+      assert.ok(!ref.label.includes("[object Object]"));
+      assert.ok(!ref.tooltip.includes("[object Object]"));
+    }
+  });
+
+  it("normalizes plain strings, Windows slashes, relPath alias, partial/unknown objects, and skips invalid entries", () => {
+    assert.deepEqual(normalizeArtifactRef("drafts/article-pt-BR.md"), {
+      path: "drafts/article-pt-BR.md",
+      name: null,
+      sha256: null,
+      label: "drafts/article-pt-BR.md",
+      tooltip: "Preview drafts/article-pt-BR.md",
+      previewable: true,
+    });
+
+    assert.deepEqual(normalizeArtifactRef("artifacts\\gauntlet-report-1.json"), {
+      path: "artifacts/gauntlet-report-1.json",
+      name: null,
+      sha256: null,
+      label: "artifacts/gauntlet-report-1.json",
+      tooltip: "Preview artifacts/gauntlet-report-1.json",
+      previewable: true,
+    });
+
+    assert.deepEqual(normalizeArtifactRef("state.json"), {
+      path: "state.json",
+      name: null,
+      sha256: null,
+      label: "state.json",
+      tooltip: "state.json — Not previewable (read-only allowlist)",
+      previewable: false,
+    });
+
+    assert.deepEqual(normalizeArtifactRef(" spec.md "), {
+      path: " spec.md ",
+      name: null,
+      sha256: null,
+      label: " spec.md ",
+      tooltip: " spec.md  — Not previewable (read-only allowlist)",
+      previewable: false,
+    });
+
+    assert.deepEqual(normalizeArtifactRef({ name: "internal", path: "state.json" }), {
+      path: "state.json",
+      name: "internal",
+      sha256: null,
+      label: "state.json",
+      tooltip: "internal (state.json) — Not previewable (read-only allowlist)",
+      previewable: false,
+    });
+
+    assert.deepEqual(normalizeArtifactRef({ relPath: "spec.md" }), {
+      path: "spec.md",
+      name: null,
+      sha256: null,
+      label: "spec.md",
+      tooltip: "Preview spec.md",
+      previewable: true,
+    });
+
+    assert.deepEqual(normalizeArtifactRef({ name: "note_ref", sha256: "abcdef0123456789" }), {
+      path: null,
+      name: "note_ref",
+      sha256: "abcdef0123456789",
+      label: "note_ref",
+      tooltip: "note_ref · sha256 abcdef012345 — Not previewable (no file path)",
+      previewable: false,
+    });
+
+    assert.deepEqual(normalizeArtifactRef({ code: 42 }), {
+      path: null,
+      name: null,
+      sha256: null,
+      label: '{"code":42}',
+      tooltip: '{"code":42} — Not previewable (unrecognized artifact reference)',
+      previewable: false,
+    });
+
+    for (const invalid of [null, undefined, "", "   ", {}, 123, true, []]) {
+      assert.equal(normalizeArtifactRef(invalid), null);
+    }
+
+    assert.deepEqual(normalizeArtifactRefs(null), []);
+    assert.deepEqual(normalizeArtifactRefs(undefined), []);
+    assert.deepEqual(normalizeArtifactRefs("spec.md"), []);
+
+    const mixed = normalizeArtifactRefs([
+      { name: "spec", path: "spec.md", sha256: "1111222233334444" },
+      null,
+      "",
+      "   ",
+      {},
+      123,
+      [],
+      "drafts/article-pt-BR.md",
+      { code: 42 },
+    ]);
+    assert.deepEqual(
+      mixed.map((r) => ({ label: r.label, previewable: r.previewable })),
+      [
+        { label: "spec.md", previewable: true },
+        { label: "drafts/article-pt-BR.md", previewable: true },
+        { label: '{"code":42}', previewable: false },
+      ]
+    );
+  });
+
+  it("enforces exact client/server allowlist parity between viewmodel.js and reader.mjs", () => {
+    assert.equal(validateArtifactRelPath, validateArtifactRelPathVm);
+    assert.equal(isAllowedArtifactRelPath, isAllowedArtifactRelPathVm);
+
+    const cases = [
+      ["spec.md", true],
+      ["design.md", true],
+      ["events.jsonl", true],
+      ["artifacts/spec.draft.md", true],
+      ["artifacts/goldfish-combined.md", true],
+      ["artifacts/spec-rev-1.md", true],
+      ["artifacts/design-rev-1.md", true],
+      ["artifacts/gauntlet-report-1.json", true],
+      ["artifacts\\gauntlet-report-1.json", true],
+      ["drafts/article-pt-BR.md", true],
+      ["logs/gauntlet-1.log", true],
+      // Forbidden & traversal paths
+      ["state.json", false],
+      ["spec.baseline.md", false],
+      ["design.baseline.md", false],
+      ["artifacts/aborted-IMPLEMENTING-1/files/.env", false],
+      ["../outside.txt", false],
+      ["C:\\secret.txt", false],
+      ["artifacts/nested/pr-body.md", false],
+      // Case-sensitivity & whitespace edge cases
+      ["ARTIFACTS/spec.draft.md", false],
+      ["LOGS/run.log", false],
+      ["artifacts/Goldfish-combined.md", false],
+      [" spec.md ", false],
+    ];
+
+    for (const [candidate, expected] of cases) {
+      assert.equal(
+        validateArtifactRelPath(candidate).ok,
+        expected,
+        `Unexpected validateArtifactRelPath result for "${candidate}"`
+      );
+      assert.equal(
+        isPreviewableArtifactRef(candidate),
+        validateArtifactRelPath(candidate).ok,
+        `Client/server parity mismatch for "${candidate}"`
+      );
+      assert.equal(
+        isAllowedArtifactRelPath(candidate),
+        validateArtifactRelPath(candidate).ok,
+        `isAllowedArtifactRelPath mismatch for "${candidate}"`
+      );
+    }
+  });
+
+  it("formats chronicle text safely without truncating long plain strings by default and handles empty/long lastEventSummary", () => {
+    assert.equal(formatChronicleText(null), "");
+    assert.equal(formatChronicleText(undefined), "");
+
+    const longSummary = "S".repeat(3000);
+    assert.equal(formatChronicleText(longSummary), longSummary);
+    assert.equal(formatChronicleText(longSummary, 16), `${"S".repeat(15)}…`);
+    assert.equal(formatChronicleText(42), "42");
+    assert.equal(formatChronicleText(false), "false");
+    assert.equal(formatChronicleText({ status: "ok", count: 2 }), '{"status":"ok","count":2}');
+    assert.equal(formatChronicleText(["a", "b"]), '["a","b"]');
+
+    const largeObj = { payload: "x".repeat(2000) };
+    const formattedObj = formatChronicleText(largeObj);
+    assert.ok(!formattedObj.includes("[object Object]"));
+    assert.equal(formattedObj.length, 1024);
+    assert.ok(formattedObj.endsWith("…"));
+
+    const circular = {};
+    circular.self = circular;
+    assert.equal(formatChronicleText(circular), "");
+
+    // buildQuestViewModel with empty events returns lastEventSummary: "" without throwing
+    const emptyVm = buildQuestViewModel({
+      state: { questId: "q-empty", repoSlug: "the-guild", state: "INIT" },
+      events: [],
+    });
+    assert.equal(emptyVm.lastEventSummary, "");
+
+    // buildQuestViewModel preserves full long plain-string lastEvent.summary
+    const longVm = buildQuestViewModel({
+      state: { questId: "q-long", repoSlug: "the-guild", state: "ANALYZING" },
+      events: [{ seq: 1, eventType: "spec_ready", actor: "sage", summary: longSummary }],
+    });
+    assert.equal(longVm.lastEventSummary, longSummary);
+
+    // Unexpected object summary does not render [object Object]
+    const objVm = buildQuestViewModel({
+      state: { questId: "q-obj", repoSlug: "the-guild", state: "ANALYZING" },
+      events: [{ seq: 1, eventType: "spec_ready", actor: "sage", summary: { step: "synth" } }],
+    });
+    assert.equal(objVm.lastEventSummary, '{"step":"synth"}');
+  });
+
+  it("resolves event commit SHAs from gitSha or changed gitShaAfter only", () => {
+    assert.equal(
+      resolveEventCommitSha({ gitSha: "  abc1234567  ", gitShaBefore: "0000", gitShaAfter: "ffff" }),
+      "abc1234567"
+    );
+    assert.equal(
+      resolveEventCommitSha({ gitShaBefore: "1111111", gitShaAfter: "2222222" }),
+      "2222222"
+    );
+    assert.equal(resolveEventCommitSha({ gitShaAfter: "3333333" }), "3333333");
+    assert.equal(
+      resolveEventCommitSha({ gitShaBefore: "1111111", gitShaAfter: "1111111" }),
+      ""
+    );
+    assert.equal(
+      resolveEventCommitSha({ gitShaBefore: " 1111111 ", gitShaAfter: "1111111" }),
+      ""
+    );
+    assert.equal(resolveEventCommitSha({}), "");
+    assert.equal(resolveEventCommitSha(null), "");
+    assert.equal(resolveEventCommitSha([]), "");
+  });
+
+  it("allowlists, discovers, numerically sorts, and previews artifacts/spec-rev-<N>.md while keeping spec.baseline.md 403", () => {
+    const guildRoot = makeTempDir();
+    const { questDir } = createSampleQuest(guildRoot);
+
+    for (const rel of [
+      "artifacts/spec-rev-1.md",
+      "artifacts/spec-rev-2.md",
+      "artifacts/spec-rev-10.md",
+    ]) {
+      const v = validateArtifactRelPath(rel);
+      assert.equal(v.ok, true, `Expected ${rel} to be allowlisted`);
+      assert.equal(v.normalizedRel, rel);
+    }
+
+    writeArtifact(questDir, "artifacts/spec-rev-10.md", "# Spec Rev 10\n");
+    writeArtifact(questDir, "artifacts/spec-rev-2.md", "# Spec Rev 2\n");
+    writeArtifact(questDir, "artifacts/spec-rev-1.md", "# Spec Rev 1\n");
+    writeArtifact(questDir, "artifacts/design-rev-10.md", "# Design Rev 10\n");
+    writeArtifact(questDir, "artifacts/design-rev-2.md", "# Design Rev 2\n");
+    fs.writeFileSync(path.join(questDir, "spec.baseline.md"), "# Baseline\n", "utf8");
+
+    const discovered = discoverQuestArtifacts(questDir);
+    const specRevs = discovered.filter((a) => /^artifacts\/spec-rev-\d+\.md$/.test(a.relPath));
+    assert.deepEqual(
+      specRevs.map((a) => ({ relPath: a.relPath, category: a.category, label: a.label, meta: a.meta })),
+      [
+        { relPath: "artifacts/spec-rev-1.md", category: "spec", label: "Spec Revision #1", meta: { revision: 1 } },
+        { relPath: "artifacts/spec-rev-2.md", category: "spec", label: "Spec Revision #2", meta: { revision: 2 } },
+        { relPath: "artifacts/spec-rev-10.md", category: "spec", label: "Spec Revision #10", meta: { revision: 10 } },
+      ]
+    );
+
+    const designRevs = discovered.filter((a) => /^artifacts\/design-rev-\d+\.md$/.test(a.relPath));
+    assert.deepEqual(
+      designRevs.map((a) => a.relPath),
+      ["artifacts/design-rev-2.md", "artifacts/design-rev-10.md"]
+    );
+
+    const revPreview = readQuestArtifactPreview(questDir, "artifacts/spec-rev-1.md");
+    assert.equal(revPreview.ok, true);
+    assert.ok(revPreview.content.includes("Spec Rev 1"));
+
+    const baselineBlocked = readQuestArtifactPreview(questDir, "spec.baseline.md");
+    assert.equal(baselineBlocked.ok, false);
+    assert.equal(baselineBlocked.status, 403);
+  });
+
+  it("extracts Bard draft language in projectReplayViewModel from structured artifactRefs without ev.lang", () => {
+    const baseVm = buildQuestViewModel({
+      state: {
+        questId: "q-replay-structured-bard",
+        repoSlug: "the-guild",
+        state: "COMPLETED",
+        illusionistEnabled: false,
+        paladinEnabled: false,
+      },
+      artifacts: [],
+    });
+
+    const events = [
+      { seq: 1, ts: "2026-12-14T12:00:00Z", eventType: "quest_started", actor: "guild" },
+      { seq: 2, ts: "2026-12-14T12:01:00Z", eventType: "quest_terminal", actor: "guild", terminalState: "COMPLETED" },
+      {
+        seq: 3,
+        ts: "2026-12-14T12:02:00Z",
+        eventType: "bard_completed",
+        actor: "bard",
+        step: "bard-en",
+        artifactRefs: [
+          { name: "bard_draft_en", path: "drafts/article-en.md", sha256: "abcdef0123456789" },
+        ],
+      },
+    ];
+
+    const projected = projectReplayViewModel({
+      baseViewModel: baseVm,
+      events,
+      upToIndex: 2,
+    });
+    assert.equal(projected.state, "COMPLETED");
+    assert.equal(projected.hasBardDraft, true);
+    assert.deepEqual(projected.bardLanguages, ["en"]);
+    assert.equal(projected.party.bard.status, "done");
   });
 });
