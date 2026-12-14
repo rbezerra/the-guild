@@ -47,7 +47,7 @@ const ARTIFACT_CATEGORIES = [
 
 const ALLOWLISTED_REF_PATTERNS = [
   /^(?:spec\.md|design\.md|events\.jsonl)$/,
-  /^artifacts\/(?:spec\.draft\.md|goldfish-summary\.md|goldfish-[A-Za-z0-9._-]+\.md|gauntlet-report-\d+\.json|review-report-\d+\.json|attempt-\d+\.patch|artificer-attempt-\d+\.md|review-diff-\d+\.patch|spec-diff\.patch|design-diff\.patch|design-rev-\d+\.md|pr-body\.md|context-pack\.md)$/,
+  /^artifacts\/(?:spec\.draft\.md|goldfish-summary\.md|goldfish-[A-Za-z0-9._-]+\.md|gauntlet-report-\d+\.json|review-report-\d+\.json|wave-plan-\d+\.json|attempt-\d+(?:-wave-\d+)?\.patch|artificer-attempt-\d+(?:-w\d+-[A-Za-z0-9_-]+)?\.md|review-diff-\d+\.patch|spec-diff\.patch|design-diff\.patch|design-rev-\d+\.md|pr-body\.md|context-pack\.md)$/i,
   /^drafts\/article-[A-Za-z0-9_-]+\.md$/,
   /^logs\/[A-Za-z0-9._-]+\.(?:log|txt|md|json)$/i,
 ];

@@ -156,10 +156,12 @@ export function ensureRuntimeDirs(guildRoot) {
   const emptyGitConfigDir = path.join(runtimeRoot, "empty-gitconfig-dir");
   const emptyHooksDir = path.join(runtimeRoot, "empty-hooks");
   const emptyGitConfigFile = path.join(runtimeRoot, "empty-gitconfig");
+  const worktreesRoot = path.join(runtimeRoot, "wt");
 
   fs.mkdirSync(emptyGhConfig, { recursive: true });
   fs.mkdirSync(emptyGitConfigDir, { recursive: true });
   fs.mkdirSync(emptyHooksDir, { recursive: true });
+  fs.mkdirSync(worktreesRoot, { recursive: true });
 
   let needsCreateOrTruncate = true;
   try {
@@ -179,6 +181,7 @@ export function ensureRuntimeDirs(guildRoot) {
     emptyGitConfigDir,
     emptyGitConfigFile,
     emptyHooksDir,
+    worktreesRoot,
   };
 }
 
@@ -342,7 +345,20 @@ export async function spawnProcess({
   stderrFile = null,
   secretValues = [],
   onVerboseLine = null,
+  activePids = null,
+  signal = null,
 }) {
+  if (signal?.aborted) {
+    return {
+      exitCode: null,
+      durationMs: 0,
+      timedOut: false,
+      aborted: true,
+      stdoutText: "",
+      stderrText: "",
+    };
+  }
+
   const resolvedCommand = resolveCommand(command, env);
   const startMs = Date.now();
 
@@ -386,14 +402,47 @@ export async function spawnProcess({
     throw err;
   }
 
+  if (child.pid && activePids && typeof activePids.add === "function") {
+    activePids.add(child.pid);
+  }
+
   return await new Promise((resolve, reject) => {
     const stdoutChunks = [];
     let stdoutBytes = 0;
     const stderrChunks = [];
     let stderrBytes = 0;
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     let timer = null;
+
+    const onAbort = () => {
+      aborted = true;
+      if (child.pid) {
+        killProcessTree(child.pid).catch(() => {});
+      }
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    function cleanupTracking() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      if (child.pid && activePids && typeof activePids.delete === "function") {
+        activePids.delete(child.pid);
+      }
+    }
 
     if (typeof timeoutMs === "number" && timeoutMs > 0) {
       timer = setTimeout(() => {
@@ -437,9 +486,7 @@ export async function spawnProcess({
         return;
       }
       settled = true;
-      if (timer) {
-        clearTimeout(timer);
-      }
+      cleanupTracking();
       stdoutTransform?.flush();
       stderrTransform?.flush();
       await Promise.all([closeWriteStream(stdoutLog), closeWriteStream(stderrLog)]);
@@ -451,9 +498,7 @@ export async function spawnProcess({
         return;
       }
       settled = true;
-      if (timer) {
-        clearTimeout(timer);
-      }
+      cleanupTracking();
       stdoutTransform?.flush();
       stderrTransform?.flush();
       await Promise.all([closeWriteStream(stdoutLog), closeWriteStream(stderrLog)]);
@@ -462,6 +507,7 @@ export async function spawnProcess({
         exitCode: typeof code === "number" ? code : null,
         durationMs: Date.now() - startMs,
         timedOut,
+        aborted,
         stdoutText: Buffer.concat(stdoutChunks).toString("utf8"),
         stderrText: Buffer.concat(stderrChunks).toString("utf8"),
       });
@@ -484,10 +530,19 @@ export function createAdapterExec({
   logDir = null,
   logPrefix = "cmd",
   onVerboseLine = null,
+  activePids = null,
+  signal = null,
 }) {
   let callCount = 0;
 
-  return async function exec({ command, args = [], stdinText = null, timeoutMs, logName = null }) {
+  return async function exec({
+    command,
+    args = [],
+    stdinText = null,
+    timeoutMs,
+    logName = null,
+    signal: callSignal = null,
+  }) {
     callCount += 1;
     let stdoutFile = null;
     let stderrFile = null;
@@ -511,6 +566,8 @@ export function createAdapterExec({
       stderrFile,
       secretValues,
       onVerboseLine,
+      activePids,
+      signal: callSignal ?? signal,
     });
   };
 }

@@ -372,6 +372,11 @@ export function createCliAnimator({
   let detail = "";
   let lensIndex = null;
   let lensTotal = null;
+  let waveIndex = null;
+  let waveTotal = null;
+  let workersDone = null;
+  let workersTotal = null;
+  let rateLimitWaitCount = 0;
   let attempt = 1;
   let retryAttempt = null;
   let retryMax = null;
@@ -479,6 +484,8 @@ export function createCliAnimator({
         issueNumber: questMeta?.issueNumber,
         lensIndex,
         lensTotal,
+        waveIndex,
+        waveTotal,
         attempt,
         unicode,
       }).formatted;
@@ -886,6 +893,7 @@ export function createCliAnimator({
     active = false;
     paused = false;
     hasActiveStep = false;
+    rateLimitWaitCount = 0;
 
     if (payload) {
       writeRaw(payload);
@@ -964,6 +972,7 @@ export function createCliAnimator({
         }
         activePersona = event.persona || "guild";
         activeOverlay = null;
+        rateLimitWaitCount = 0;
         cooldownStartedAt = null;
         cooldownDelayMs = 0;
         retryAttempt = null;
@@ -980,6 +989,17 @@ export function createCliAnimator({
         if (Number.isFinite(event.lensTotal)) {
           lensTotal = event.lensTotal;
         }
+        if (Number.isFinite(event.waveIndex) || Number.isFinite(event.waveTotal)) {
+          if (Number.isFinite(event.waveIndex)) waveIndex = event.waveIndex;
+          if (Number.isFinite(event.waveTotal)) waveTotal = event.waveTotal;
+          workersDone = Number.isFinite(event.workersDone) ? event.workersDone : 0;
+          workersTotal = Number.isFinite(event.workersTotal) ? event.workersTotal : null;
+        } else {
+          waveIndex = null;
+          waveTotal = null;
+          workersDone = null;
+          workersTotal = null;
+        }
         if (Number.isFinite(event.attempt)) {
           attempt = event.attempt;
         }
@@ -991,9 +1011,14 @@ export function createCliAnimator({
 
       case "step_progress":
       case "step_retry": {
-        activeOverlay = null;
-        cooldownStartedAt = null;
-        cooldownDelayMs = 0;
+        if (event.type === "step_retry" && rateLimitWaitCount > 0) {
+          rateLimitWaitCount = Math.max(0, rateLimitWaitCount - 1);
+        }
+        if (rateLimitWaitCount === 0) {
+          activeOverlay = null;
+          cooldownStartedAt = null;
+          cooldownDelayMs = 0;
+        }
         if (event.persona) {
           activePersona = event.persona;
         }
@@ -1005,6 +1030,18 @@ export function createCliAnimator({
         }
         if (event.label) {
           label = event.label;
+        }
+        if (Number.isFinite(event.waveIndex)) {
+          waveIndex = event.waveIndex;
+        }
+        if (Number.isFinite(event.waveTotal)) {
+          waveTotal = event.waveTotal;
+        }
+        if (Number.isFinite(event.workersDone)) {
+          workersDone = event.workersDone;
+        }
+        if (Number.isFinite(event.workersTotal)) {
+          workersTotal = event.workersTotal;
         }
         if (event.detail !== undefined) {
           detail = event.detail;
@@ -1019,6 +1056,7 @@ export function createCliAnimator({
 
       case "rate_limit_wait": {
         activePersona = event.persona || activePersona || "guild";
+        rateLimitWaitCount += 1;
         activeOverlay = "campfire";
         if (event.step) {
           step = event.step;
@@ -1037,13 +1075,50 @@ export function createCliAnimator({
       }
 
       case "step_completed": {
-        hasActiveStep = false;
+        if (rateLimitWaitCount > 0) {
+          rateLimitWaitCount = Math.max(0, rateLimitWaitCount - 1);
+          if (rateLimitWaitCount === 0 && activeOverlay === "campfire") {
+            activeOverlay = null;
+            cooldownStartedAt = null;
+            cooldownDelayMs = 0;
+          }
+        }
+        if (event.keepActive === true) {
+          if (Number.isFinite(event.waveIndex)) waveIndex = event.waveIndex;
+          if (Number.isFinite(event.waveTotal)) waveTotal = event.waveTotal;
+          if (Number.isFinite(event.workersDone)) workersDone = event.workersDone;
+          if (Number.isFinite(event.workersTotal)) workersTotal = event.workersTotal;
+          if (event.detail !== undefined) {
+            detail = event.detail;
+          } else if (Number.isFinite(workersDone) && Number.isFinite(workersTotal)) {
+            detail = `${workersDone}/${workersTotal} workers done`;
+          }
+        } else {
+          hasActiveStep = false;
+          rateLimitWaitCount = 0;
+        }
         emitPersistentLine(formatMilestoneLine(event));
         return;
       }
 
       case "step_failed": {
-        hasActiveStep = false;
+        if (rateLimitWaitCount > 0) {
+          rateLimitWaitCount = Math.max(0, rateLimitWaitCount - 1);
+          if (rateLimitWaitCount === 0 && activeOverlay === "campfire") {
+            activeOverlay = null;
+            cooldownStartedAt = null;
+            cooldownDelayMs = 0;
+          }
+        }
+        if (event.keepActive === true) {
+          if (Number.isFinite(event.waveIndex)) waveIndex = event.waveIndex;
+          if (Number.isFinite(event.waveTotal)) waveTotal = event.waveTotal;
+          if (Number.isFinite(event.workersDone)) workersDone = event.workersDone;
+          if (Number.isFinite(event.workersTotal)) workersTotal = event.workersTotal;
+        } else {
+          hasActiveStep = false;
+          rateLimitWaitCount = 0;
+        }
         emitPersistentLine(formatMilestoneLine(event));
         return;
       }

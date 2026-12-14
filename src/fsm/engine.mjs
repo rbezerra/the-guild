@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getAdapter } from "../adapters/index.mjs";
-import { resolveBranchName, resolveConfig, canonicalizePath } from "../config/manifest.mjs";
+import {
+  resolveBranchName,
+  resolveConfig,
+  resolveRoleModelEffort,
+  canonicalizePath,
+} from "../config/manifest.mjs";
 import {
   formatArtificerComment,
   formatGauntletComment,
@@ -21,13 +26,19 @@ import {
   checkoutFeatureBranch,
   createSquashedCommit,
   detectUnpersistedSquash,
+  detectUnpersistedWaveCheckpoint,
   diffFilesNoIndex,
   getCurrentBranch,
   getHeadSha,
+  listChangedFiles,
   listModifiedPreexistingTests,
+  listWorktrees,
+  pruneWorktrees,
   pushBranch,
+  removeWorktree,
   snapshotIgnoredFiles,
   switchBranch,
+  writeRangePatch,
 } from "../core/git.mjs";
 import * as defaultGithub from "../core/github.mjs";
 import {
@@ -40,7 +51,7 @@ import { collectSecretValues, redact } from "../core/redactor.mjs";
 import {
   acquireCheckoutLease,
   acquireProcessLock,
-  appendEvent,
+  appendEventSerialized,
   computeSha256,
   computeStringSha256,
   createInitialState,
@@ -51,7 +62,7 @@ import {
   readState,
   releaseCheckoutLease,
   writeArtifact,
-  writeState,
+  writeStateSerialized,
 } from "../core/store.mjs";
 import { extractFirstH1Heading, findUnresolvedCheckpoints } from "../core/validators.mjs";
 import { runArtificerAttempt } from "../roles/artificer.mjs";
@@ -74,8 +85,23 @@ const ACTIVE_STATES = new Set([
 
 const TERMINAL_STATES = new Set(["COMPLETED", "ABORTED", "FAILED"]);
 
-function defaultSleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function defaultSleep(ms, signal = null) {
+  if (signal?.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
 }
 
 function createVerbosePrinter(verbose, onVerboseLine) {
@@ -131,19 +157,31 @@ function getGithubApi(opts = {}) {
 }
 
 function makePersister(questDir, secretValues, signalContext) {
-  const persistState = (nextState) => {
-    nextState.updatedAt = new Date().toISOString();
-    writeState(questDir, nextState);
+  const persistState = async (stateOrUpdater) => {
+    let arg;
+    if (typeof stateOrUpdater === "function") {
+      arg = async (current) => {
+        const updated = await stateOrUpdater(current);
+        const next = updated !== undefined ? updated : current;
+        next.updatedAt = new Date().toISOString();
+        return next;
+      };
+    } else {
+      stateOrUpdater.updatedAt = new Date().toISOString();
+      arg = stateOrUpdater;
+    }
+    const saved = await writeStateSerialized(questDir, arg);
     if (signalContext) {
       signalContext.activeQuestDir = questDir;
-      signalContext.activeQuestId = nextState.questId;
-      signalContext.activeState = nextState;
+      signalContext.activeQuestId = saved.questId;
+      signalContext.activeState = saved;
     }
-    return nextState;
+    return saved;
   };
+  persistState.supportsUpdater = true;
 
-  const recordEvent = (ev) => {
-    return appendEvent(
+  const recordEvent = async (ev) => {
+    return await appendEventSerialized(
       questDir,
       {
         questId: ev.questId ?? signalContext?.activeQuestId ?? undefined,
@@ -154,6 +192,69 @@ function makePersister(questDir, secretValues, signalContext) {
   };
 
   return { persistState, recordEvent };
+}
+
+/**
+ * Cleans up any orphaned ephemeral worktrees belonging to `questId` from both
+ * `git worktree list` and `<guildRoot>/.runtime/wt/`, then runs `git worktree prune`.
+ */
+export async function cleanupQuestWorktrees(guildRoot, repoPath, questId, gitOpts = {}) {
+  if (!guildRoot || !repoPath || !questId) {
+    return { removed: [] };
+  }
+  const questHash8 = computeStringSha256(questId).slice(0, 8);
+  const prefix = `${questHash8}-`;
+  const canonRepo = canonicalizePath(repoPath);
+  const candidateMap = new Map();
+
+  try {
+    const worktrees = await listWorktrees(repoPath, gitOpts);
+    for (const wt of worktrees) {
+      if (!wt?.path) continue;
+      const canonWt = canonicalizePath(wt.path);
+      if (canonWt === canonRepo) continue;
+      if (path.basename(wt.path).startsWith(prefix)) {
+        candidateMap.set(canonWt, wt.path);
+      }
+    }
+  } catch {
+    // Best-effort scan if git worktree list fails
+  }
+
+  const wtRoot = path.join(guildRoot, ".runtime", "wt");
+  if (fs.existsSync(wtRoot)) {
+    try {
+      for (const entry of fs.readdirSync(wtRoot, { withFileTypes: true })) {
+        if (!entry.name.startsWith(prefix)) continue;
+        const fullPath = path.join(wtRoot, entry.name);
+        candidateMap.set(canonicalizePath(fullPath), fullPath);
+      }
+    } catch {
+      // Best-effort filesystem scan
+    }
+  }
+
+  const removed = [];
+  for (const wtPath of candidateMap.values()) {
+    try {
+      const res = await removeWorktree(repoPath, wtPath, gitOpts);
+      if (res.removed) {
+        removed.push(wtPath);
+      }
+    } catch {
+      // Best-effort removal
+    }
+  }
+
+  if (candidateMap.size > 0) {
+    try {
+      await pruneWorktrees(repoPath, gitOpts);
+    } catch {
+      // Best-effort prune
+    }
+  }
+
+  return { removed };
 }
 
 function formatCommitMessage(issueNumber, issueTitle) {
@@ -206,26 +307,40 @@ function formatPaladinFeedback(report) {
   return lines.join("\n");
 }
 
-function reconstructFeedback(questDir, state) {
-  if (state.escalation?.summary) {
-    return state.escalation.summary;
-  }
+function reconstructFeedback(questDir, state, { prevState = null } = {}) {
+  const effectivePrev = prevState ?? state?.state ?? null;
   const attempt = state.retryCounts?.artificerAttempts ?? 0;
-  if (attempt <= 0) {
-    return "";
+
+  if (attempt > 0) {
+    const review = readLatestJsonArtifact(questDir, "review-report-");
+    if (review && review.attempt === attempt && review.verdict === "REQUEST_CHANGES") {
+      return { feedback: formatPaladinFeedback(review), hasCodeFeedback: true };
+    }
+    const gauntlet = readLatestJsonArtifact(questDir, "gauntlet-report-");
+    if (gauntlet && gauntlet.verdict === "FAIL" && gauntlet.excerpt) {
+      return { feedback: gauntlet.excerpt, hasCodeFeedback: true };
+    }
+    if (review && review.verdict === "REQUEST_CHANGES") {
+      return { feedback: formatPaladinFeedback(review), hasCodeFeedback: true };
+    }
   }
-  const review = readLatestJsonArtifact(questDir, "review-report-");
-  if (review && review.attempt === attempt && review.verdict === "REQUEST_CHANGES") {
-    return formatPaladinFeedback(review);
+
+  if (effectivePrev === "PAUSED_QUOTA") {
+    return { feedback: "", hasCodeFeedback: false };
   }
-  const gauntlet = readLatestJsonArtifact(questDir, "gauntlet-report-");
-  if (gauntlet && gauntlet.verdict === "FAIL" && gauntlet.excerpt) {
-    return gauntlet.excerpt;
+
+  if (state.escalation?.summary) {
+    const failed = state.escalation.failedState;
+    if (failed === "GAUNTLET" || failed === "PALADIN") {
+      return { feedback: state.escalation.summary, hasCodeFeedback: true };
+    }
+    if (state.artificer?.activeAttempt) {
+      return { feedback: "", hasCodeFeedback: false };
+    }
+    return { feedback: state.escalation.summary, hasCodeFeedback: false };
   }
-  if (review && review.verdict === "REQUEST_CHANGES") {
-    return formatPaladinFeedback(review);
-  }
-  return "";
+
+  return { feedback: "", hasCodeFeedback: false };
 }
 
 function extractSpecOverview(specContent) {
@@ -295,15 +410,30 @@ export function createRateLimitedRunner({
   adapterName,
   model,
   effort,
+  cliModel = undefined,
+  cliEffort = undefined,
+  workerModel = undefined,
+  workerEffort = undefined,
   secretValues = [],
   verbose = false,
   sleepFn = defaultSleep,
   onVerboseLine = null,
   onProgress = null,
+  signalContext = null,
 }) {
   const resolvedAdapter = adapterName ?? state?.adapter ?? localConfig?.defaultAdapter ?? "agy";
-  const resolvedModel = model !== undefined ? model : (state?.model ?? localConfig?.model ?? null);
-  const resolvedEffort = effort !== undefined ? effort : (state?.effort ?? localConfig?.effort ?? null);
+  const effectiveCliModel =
+    cliModel !== undefined
+      ? cliModel
+      : model !== undefined
+        ? (model !== localConfig?.model ? model : null)
+        : undefined;
+  const effectiveCliEffort =
+    cliEffort !== undefined
+      ? cliEffort
+      : effort !== undefined
+        ? (effort !== localConfig?.effort ? effort : null)
+        : undefined;
 
   const adapter = getAdapter(resolvedAdapter, localConfig ?? {});
   const runtimeDirs = ensureRuntimeDirs(guildRoot);
@@ -317,10 +447,32 @@ export function createRateLimitedRunner({
   const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
 
   return async function invokeAdapter(request = {}) {
+    const signal = request.signal ?? null;
+    if (signal?.aborted) {
+      return {
+        status: "aborted",
+        exitCode: null,
+        durationMs: 0,
+        resultText: "",
+        error: "Invocation aborted by control plane",
+      };
+    }
+
     const role = request.role || "agent";
+    const profile = request.modelProfile ?? "default";
     const persona = normalizePersona(role);
     const timeoutSec = manifest?.timeoutsSec?.[role];
     const timeoutMs = request.timeoutMs ?? (timeoutSec ? timeoutSec * 1000 : 240_000);
+    const roleResolved = resolveRoleModelEffort({
+      role,
+      profile,
+      state,
+      localConfig,
+      cliModel: effectiveCliModel,
+      cliEffort: effectiveCliEffort,
+      workerModel,
+      workerEffort,
+    });
     const exec = createAdapterExec({
       cwd: request.cwd ?? questDir,
       env,
@@ -328,17 +480,30 @@ export function createRateLimitedRunner({
       logDir: questDir ? path.join(questDir, "logs") : null,
       logPrefix: request.logPrefix || role,
       onVerboseLine: verboseCb,
+      activePids: signalContext?.activePids ?? null,
+      signal,
     });
 
     let remainingBudgetMs = RATE_LIMIT_MAX_TOTAL_MS;
 
     for (let retryIdx = 0; retryIdx <= RATE_LIMIT_MAX_RETRIES; retryIdx += 1) {
+      if (signal?.aborted) {
+        return {
+          status: "aborted",
+          exitCode: null,
+          durationMs: 0,
+          resultText: "",
+          error: "Invocation aborted by control plane",
+        };
+      }
+
       const result = await adapter.run({
         ...request,
-        model: request.model ?? resolvedModel ?? undefined,
-        effort: request.effort ?? resolvedEffort ?? undefined,
+        model: request.model ?? roleResolved.model ?? undefined,
+        effort: request.effort ?? roleResolved.effort ?? undefined,
         timeoutMs,
         exec,
+        signal,
       });
 
       if (result.status !== "rate_limited") {
@@ -371,7 +536,16 @@ export function createRateLimitedRunner({
         },
         mergedSecrets
       );
-      await sleepFn(delayMs);
+      await sleepFn(delayMs, signal);
+      if (signal?.aborted) {
+        return {
+          status: "aborted",
+          exitCode: null,
+          durationMs: 0,
+          resultText: "",
+          error: "Invocation aborted by control plane",
+        };
+      }
       safeNotify(
         onProgress,
         {
@@ -433,12 +607,15 @@ async function runExecutionLoop({
   gh,
   commentsEnabled = true,
   initialFeedback = "",
+  initialHasCodeFeedback = false,
   verbose = false,
   onVerboseLine = null,
   onProgress = null,
   onWarning = null,
+  signalContext = null,
 }) {
   let feedback = initialFeedback;
+  let hasCodeFeedback = Boolean(initialHasCodeFeedback);
   let lastGauntletReport = readLatestJsonArtifact(questDir, "gauntlet-report-");
   const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
   const warningCb = onWarning ?? verboseCb;
@@ -456,8 +633,8 @@ async function runExecutionLoop({
           archiveDir: null,
           occurredAt: new Date().toISOString(),
         };
-        persistState(state);
-        recordEvent({
+        await persistState(state);
+        await recordEvent({
           questId: state.questId,
           eventType: "quest_blocked",
           fromState: "IMPLEMENTING",
@@ -490,15 +667,19 @@ async function runExecutionLoop({
         questDir,
         state,
         manifest,
+        effective,
+        localConfig,
         repoPath,
         gitGlobalArgs: effective.gitGlobalArgs,
         feedback,
+        hasCodeFeedback,
         invokeAdapter,
         secretValues,
         persistState,
         recordEvent,
         onProgress,
         onWarning: warningCb,
+        signalContext,
       });
 
       if (artRes.ok) {
@@ -506,7 +687,7 @@ async function runExecutionLoop({
           state.lastCheckpointSha = artRes.checkpointSha;
         }
         state.state = "GAUNTLET";
-        persistState(state);
+        await persistState(state);
 
         const commentKey = `artificer-attempt-${artRes.attempt}`;
         const body = formatArtificerComment({
@@ -519,6 +700,7 @@ async function runExecutionLoop({
           modifiedPreexistingTests: artRes.modifiedPreexistingTests ?? [],
           summaryText: artRes.summaryText ?? "",
           durationMs: artRes.durationMs,
+          waveSummary: artRes.waveSummary,
         });
         await postPersonaComment({
           questDir,
@@ -536,6 +718,7 @@ async function runExecutionLoop({
         });
 
         feedback = "";
+        hasCodeFeedback = false;
         continue;
       }
 
@@ -544,6 +727,7 @@ async function runExecutionLoop({
           feedback =
             artRes.reason ||
             "Previous Artificer attempt produced zero working-tree changes. Apply the required edits in the target repository.";
+          hasCodeFeedback = false;
           continue;
         }
         const reason =
@@ -558,8 +742,8 @@ async function runExecutionLoop({
           archiveDir: artRes.archivedDir ?? null,
           occurredAt: new Date().toISOString(),
         };
-        persistState(state);
-        recordEvent({
+        await persistState(state);
+        await recordEvent({
           questId: state.questId,
           eventType: "quest_blocked",
           fromState: "IMPLEMENTING",
@@ -595,8 +779,8 @@ async function runExecutionLoop({
         archiveDir: artRes.archivedDir ?? null,
         occurredAt: new Date().toISOString(),
       };
-      persistState(state);
-      recordEvent({
+      await persistState(state);
+      await recordEvent({
         questId: state.questId,
         eventType: targetState === "PAUSED_QUOTA" ? "quest_paused" : "quest_blocked",
         fromState: "IMPLEMENTING",
@@ -672,8 +856,8 @@ async function runExecutionLoop({
           archiveDir: null,
           occurredAt: new Date().toISOString(),
         };
-        persistState(state);
-        recordEvent({
+        await persistState(state);
+        await recordEvent({
           questId: state.questId,
           eventType: "gauntlet_failed",
           fromState: "GAUNTLET",
@@ -688,7 +872,7 @@ async function runExecutionLoop({
           summary: reason,
           artifactRefs,
         });
-        recordEvent({
+        await recordEvent({
           questId: state.questId,
           eventType: "quest_blocked",
           fromState: "GAUNTLET",
@@ -739,8 +923,8 @@ async function runExecutionLoop({
       if (report.verdict === "PASS") {
         const nextState = state.paladinEnabled ? "PALADIN" : "PR_PUBLISHING";
         state.state = nextState;
-        persistState(state);
-        recordEvent({
+        await persistState(state);
+        await recordEvent({
           questId: state.questId,
           eventType: "gauntlet_passed",
           fromState: "GAUNTLET",
@@ -787,8 +971,8 @@ async function runExecutionLoop({
 
       if (canRetry) {
         state.state = "IMPLEMENTING";
-        persistState(state);
-        recordEvent({
+        await persistState(state);
+        await recordEvent({
           questId: state.questId,
           eventType: "gauntlet_failed",
           fromState: "GAUNTLET",
@@ -826,6 +1010,7 @@ async function runExecutionLoop({
           onWarning: warningCb,
         });
         feedback = report.excerpt || "Gauntlet verification failed.";
+        hasCodeFeedback = true;
         continue;
       }
 
@@ -839,8 +1024,8 @@ async function runExecutionLoop({
         archiveDir: null,
         occurredAt: new Date().toISOString(),
       };
-      persistState(state);
-      recordEvent({
+      await persistState(state);
+      await recordEvent({
         questId: state.questId,
         eventType: "gauntlet_failed",
         fromState: "GAUNTLET",
@@ -855,7 +1040,7 @@ async function runExecutionLoop({
         summary: report.excerpt || reason,
         artifactRefs,
       });
-      recordEvent({
+      await recordEvent({
         questId: state.questId,
         eventType: "quest_blocked",
         fromState: "GAUNTLET",
@@ -934,8 +1119,8 @@ async function runExecutionLoop({
           archiveDir: null,
           occurredAt: new Date().toISOString(),
         };
-        persistState(state);
-        recordEvent({
+        await persistState(state);
+        await recordEvent({
           questId: state.questId,
           eventType: targetState === "PAUSED_QUOTA" ? "quest_paused" : "quest_blocked",
           fromState: "PALADIN",
@@ -970,7 +1155,7 @@ async function runExecutionLoop({
 
       if (palRes.report.verdict === "APPROVE") {
         state.state = "PR_PUBLISHING";
-        persistState(state);
+        await persistState(state);
         const palApproveKey = `paladin-attempt-${attempt}`;
         await postPersonaComment({
           questDir,
@@ -1003,7 +1188,7 @@ async function runExecutionLoop({
 
       if (canRetry) {
         state.state = "IMPLEMENTING";
-        persistState(state);
+        await persistState(state);
         const palRetryKey = `paladin-attempt-${attempt}`;
         await postPersonaComment({
           questDir,
@@ -1027,6 +1212,7 @@ async function runExecutionLoop({
           onWarning: warningCb,
         });
         feedback = formatPaladinFeedback(palRes.report);
+        hasCodeFeedback = true;
         continue;
       }
 
@@ -1040,8 +1226,8 @@ async function runExecutionLoop({
         archiveDir: null,
         occurredAt: new Date().toISOString(),
       };
-      persistState(state);
-      recordEvent({
+      await persistState(state);
+      await recordEvent({
         questId: state.questId,
         eventType: "quest_blocked",
         fromState: "PALADIN",
@@ -1115,8 +1301,8 @@ async function runExecutionLoop({
         );
         if (adopted) {
           state.publishing.squashedSha = adopted;
-          persistState(state);
-          recordEvent({
+          await persistState(state);
+          await recordEvent({
             questId: state.questId,
             eventType: "pr_squashed",
             fromState: "PR_PUBLISHING",
@@ -1163,8 +1349,8 @@ async function runExecutionLoop({
           gitOpts
         );
         state.publishing.squashedSha = squashedSha;
-        persistState(state);
-        recordEvent({
+        await persistState(state);
+        await recordEvent({
           questId: state.questId,
           eventType: "pr_squashed",
           fromState: "PR_PUBLISHING",
@@ -1212,8 +1398,8 @@ async function runExecutionLoop({
             gitOpts
           );
           state.publishing.pushedSha = state.publishing.squashedSha;
-          persistState(state);
-          recordEvent({
+          await persistState(state);
+          await recordEvent({
             questId: state.questId,
             eventType: "pr_pushed",
             fromState: "PR_PUBLISHING",
@@ -1261,8 +1447,8 @@ async function runExecutionLoop({
             archiveDir: null,
             occurredAt: new Date().toISOString(),
           };
-          persistState(state);
-          recordEvent({
+          await persistState(state);
+          await recordEvent({
             questId: state.questId,
             eventType: "quest_blocked",
             fromState: "PR_PUBLISHING",
@@ -1336,7 +1522,7 @@ async function runExecutionLoop({
           }
           state.publishing.prNumber = pr.number;
           state.publishing.prUrl = pr.url;
-          persistState(state);
+          await persistState(state);
           safeNotify(
             onProgress,
             {
@@ -1373,8 +1559,8 @@ async function runExecutionLoop({
             archiveDir: null,
             occurredAt: new Date().toISOString(),
           };
-          persistState(state);
-          recordEvent({
+          await persistState(state);
+          await recordEvent({
             questId: state.questId,
             eventType: "quest_blocked",
             fromState: "PR_PUBLISHING",
@@ -1408,8 +1594,8 @@ async function runExecutionLoop({
       releaseCheckoutLease(guildRoot, state.repoSlug, state.questId);
       state.state = "AWAITING_PR_APPROVAL";
       state.interruptedState = null;
-      persistState(state);
-      recordEvent({
+      await persistState(state);
+      await recordEvent({
         questId: state.questId,
         eventType: "pr_opened",
         fromState: "PR_PUBLISHING",
@@ -1459,6 +1645,7 @@ async function runDesigningAndHandleOutcome({
   onVerboseLine,
   onProgress = null,
   onWarning = null,
+  signalContext = null,
 }) {
   const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
   const warningCb = onWarning ?? verboseCb;
@@ -1469,13 +1656,14 @@ async function runDesigningAndHandleOutcome({
     manifest,
     localConfig,
     adapterName: state.adapter,
-    model: state.model,
-    effort: state.effort,
+    cliModel: effective?.cliModel ?? state.cliModel,
+    cliEffort: effective?.cliEffort ?? state.cliEffort,
     secretValues,
     verbose,
     sleepFn,
     onVerboseLine,
     onProgress,
+    signalContext,
   });
 
   const headSha = await getHeadSha(repoPath, gitOpts);
@@ -1506,7 +1694,7 @@ async function runDesigningAndHandleOutcome({
 
     state.state = "AWAITING_SPEC_APPROVAL";
     state.interruptedState = null;
-    persistState(state);
+    await persistState(state);
 
     const illusionistCommentKey = `illusionist-rev${state.specRevision}`;
     await postPersonaComment({
@@ -1565,8 +1753,8 @@ async function runDesigningAndHandleOutcome({
     archiveDir: designRes.archivedDir ?? null,
     occurredAt: new Date().toISOString(),
   };
-  persistState(state);
-  recordEvent({
+  await persistState(state);
+  await recordEvent({
     questId: state.questId,
     eventType: targetState === "PAUSED_QUOTA" ? "quest_paused" : "quest_blocked",
     fromState: "DESIGNING",
@@ -1621,6 +1809,7 @@ async function runAnalyzingAndHandleOutcome({
   onVerboseLine,
   onProgress = null,
   onWarning = null,
+  signalContext = null,
 }) {
   const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
   const warningCb = onWarning ?? verboseCb;
@@ -1631,13 +1820,14 @@ async function runAnalyzingAndHandleOutcome({
     manifest,
     localConfig,
     adapterName: state.adapter,
-    model: state.model,
-    effort: state.effort,
+    cliModel: effective?.cliModel ?? state.cliModel,
+    cliEffort: effective?.cliEffort ?? state.cliEffort,
     secretValues,
     verbose,
     sleepFn,
     onVerboseLine,
     onProgress,
+    signalContext,
   });
 
   const revKey = String(state.specRevision ?? 1);
@@ -1651,7 +1841,7 @@ async function runAnalyzingAndHandleOutcome({
     state.substeps[revKey].runIllusionist ?? (runIllusionist ?? state.illusionistEnabled)
   );
   state.substeps[revKey].runIllusionist = shouldRunIllusionist;
-  persistState(state);
+  await persistState(state);
 
   const onPersonaComplete = async (payload) => {
     if (payload?.role !== "goldfish") {
@@ -1703,7 +1893,7 @@ async function runAnalyzingAndHandleOutcome({
     if (shouldRunIllusionist) {
       state.state = "DESIGNING";
       state.interruptedState = null;
-      persistState(state);
+      await persistState(state);
 
       const sageCommentKey = `sage-rev${state.specRevision}`;
       await postPersonaComment({
@@ -1752,12 +1942,13 @@ async function runAnalyzingAndHandleOutcome({
         onVerboseLine,
         onProgress,
         onWarning,
+        signalContext,
       });
     }
 
     state.state = "AWAITING_SPEC_APPROVAL";
     state.interruptedState = null;
-    persistState(state);
+    await persistState(state);
 
     const sageCommentKey = `sage-rev${state.specRevision}`;
     await postPersonaComment({
@@ -1816,8 +2007,8 @@ async function runAnalyzingAndHandleOutcome({
     archiveDir: sageRes.archivedDir ?? null,
     occurredAt: new Date().toISOString(),
   };
-  persistState(state);
-  recordEvent({
+  await persistState(state);
+  await recordEvent({
     questId: state.questId,
     eventType: targetState === "PAUSED_QUOTA" ? "quest_paused" : "quest_blocked",
     fromState: "ANALYZING",
@@ -1861,6 +2052,10 @@ export async function startQuest({
   branch,
   withPaladin,
   withIllusionist,
+  parallel,
+  maxWorkers,
+  workerModel,
+  workerEffort,
   comments,
   adapter,
   model,
@@ -1887,6 +2082,10 @@ export async function startQuest({
     branch,
     ...(withPaladin !== undefined ? { withPaladin } : {}),
     ...(withIllusionist !== undefined ? { withIllusionist } : {}),
+    ...(parallel !== undefined ? { parallel } : {}),
+    ...(maxWorkers !== undefined ? { maxWorkers } : {}),
+    ...(workerModel !== undefined ? { workerModel } : {}),
+    ...(workerEffort !== undefined ? { workerEffort } : {}),
     ...(comments !== undefined ? { issueComments: comments } : {}),
     ...(lenses !== undefined ? { lenses } : {}),
   };
@@ -1965,6 +2164,9 @@ export async function startQuest({
       adapter: effective.adapter,
       model: effective.model,
       effort: effective.effort,
+      cliModel: effective.cliModel,
+      cliEffort: effective.cliEffort,
+      artificerParallel: effective.artificerParallel,
       paladinEnabled: effective.paladinEnabled,
       illusionistEnabled: effective.illusionistEnabled,
       lenses: selectedLenses,
@@ -2028,8 +2230,8 @@ export async function startQuest({
         lenses: {},
       };
       state.state = "ANALYZING";
-      persistState(state);
-      recordEvent({
+      await persistState(state);
+      await recordEvent({
         questId,
         eventType: "quest_started",
         fromState: "INIT",
@@ -2065,6 +2267,7 @@ export async function startQuest({
         onVerboseLine,
         onProgress,
         onWarning,
+        signalContext,
       });
     } catch (err) {
       if (state.state === "INIT") {
@@ -2076,8 +2279,8 @@ export async function startQuest({
           archiveDir: null,
           occurredAt: new Date().toISOString(),
         };
-        persistState(state);
-        recordEvent({
+        await persistState(state);
+        await recordEvent({
           questId,
           eventType: "quest_terminal",
           fromState: "INIT",
@@ -2124,8 +2327,8 @@ export async function reviseSpec({
     configArg,
     cliOverrides: {
       adapter: state.adapter,
-      model: state.model,
-      effort: state.effort,
+      ...(state.cliModel ? { model: state.cliModel } : {}),
+      ...(state.cliEffort ? { effort: state.cliEffort } : {}),
       withPaladin: state.paladinEnabled,
       withIllusionist: Boolean(state.illusionistEnabled),
       ...(comments !== undefined ? { issueComments: comments } : {}),
@@ -2272,8 +2475,8 @@ export async function reviseSpec({
         lenses: {},
       };
       state.state = "DESIGNING";
-      persistState(state);
-      recordEvent({
+      await persistState(state);
+      await recordEvent({
         questId,
         eventType: "spec_revised",
         fromState: "AWAITING_SPEC_APPROVAL",
@@ -2309,6 +2512,7 @@ export async function reviseSpec({
         onVerboseLine,
         onProgress,
         onWarning,
+        signalContext,
       });
 
       if (!outcome.ok) {
@@ -2331,8 +2535,8 @@ export async function reviseSpec({
       lenses: {},
     };
     state.state = "ANALYZING";
-    persistState(state);
-    recordEvent({
+    await persistState(state);
+    await recordEvent({
       questId,
       eventType: "spec_revised",
       fromState: "AWAITING_SPEC_APPROVAL",
@@ -2373,6 +2577,7 @@ export async function reviseSpec({
       onVerboseLine,
       onProgress,
       onWarning,
+      signalContext,
     });
 
     if (!outcome.ok) {
@@ -2404,6 +2609,10 @@ export async function approveSpec({
   guildRoot,
   questId,
   withPaladin,
+  parallel,
+  maxWorkers,
+  workerModel,
+  workerEffort,
   comments,
   allowOpenCheckpoints = false,
   force = false,
@@ -2426,16 +2635,37 @@ export async function approveSpec({
     state.paladinEnabled = true;
   }
 
+  const persistedParallel = state.artificerParallel ?? null;
   const resolved = resolveConfig({
     guildRoot,
     repoArg: repoArg ?? repoSlug,
     configArg,
     cliOverrides: {
       adapter: state.adapter,
-      model: state.model,
-      effort: state.effort,
+      ...(state.cliModel ? { model: state.cliModel } : {}),
+      ...(state.cliEffort ? { effort: state.cliEffort } : {}),
       withPaladin: state.paladinEnabled,
       withIllusionist: Boolean(state.illusionistEnabled),
+      ...(parallel !== undefined
+        ? { parallel }
+        : persistedParallel?.enabled !== undefined
+          ? { parallel: persistedParallel.enabled }
+          : {}),
+      ...(maxWorkers !== undefined
+        ? { maxWorkers }
+        : persistedParallel?.maxWorkers !== undefined
+          ? { maxWorkers: persistedParallel.maxWorkers }
+          : {}),
+      ...(workerModel !== undefined
+        ? { workerModel }
+        : persistedParallel?.workerModel
+          ? { workerModel: persistedParallel.workerModel }
+          : {}),
+      ...(workerEffort !== undefined
+        ? { workerEffort }
+        : persistedParallel?.workerEffort
+          ? { workerEffort: persistedParallel.workerEffort }
+          : {}),
       ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
     },
@@ -2630,6 +2860,7 @@ export async function approveSpec({
     const { persistState, recordEvent } = makePersister(questDir, secretValues, signalContext);
     state.baseSha = baseSha;
     state.lastCheckpointSha = baseSha;
+    state.artificerParallel = { ...effective.artificerParallel };
     state.checkpoint1 = {
       specSha256: specWritten.sha256,
       manualDiffPath,
@@ -2638,8 +2869,8 @@ export async function approveSpec({
       approvedAt: new Date().toISOString(),
     };
     state.state = "IMPLEMENTING";
-    persistState(state);
-    recordEvent({
+    await persistState(state);
+    await recordEvent({
       questId,
       eventType: "spec_approved",
       fromState: "AWAITING_SPEC_APPROVAL",
@@ -2663,13 +2894,16 @@ export async function approveSpec({
       manifest,
       localConfig,
       adapterName: state.adapter,
-      model: state.model,
-      effort: state.effort,
+      cliModel: effective.cliModel,
+      cliEffort: effective.cliEffort,
+      workerModel: effective.artificerParallel?.workerModel,
+      workerEffort: effective.artificerParallel?.workerEffort,
       secretValues,
       verbose,
       sleepFn,
       onVerboseLine,
       onProgress,
+      signalContext,
     });
 
     const commentsEnabled = !offline && effective.issueComments !== false;
@@ -2693,6 +2927,7 @@ export async function approveSpec({
       onVerboseLine,
       onProgress,
       onWarning,
+      signalContext,
     });
   } finally {
     procLock.release();
@@ -2708,6 +2943,10 @@ export async function resumeQuest({
   adapter,
   model,
   effort,
+  parallel,
+  maxWorkers,
+  workerModel,
+  workerEffort,
   grantRetries,
   comments,
   verbose = false,
@@ -2725,6 +2964,7 @@ export async function resumeQuest({
 }) {
   const { questDir, repoSlug } = findQuestDir(guildRoot, questId);
   const state = readState(questDir);
+  const persistedParallel = state.artificerParallel ?? null;
 
   const resolved = resolveConfig({
     guildRoot,
@@ -2732,10 +2972,30 @@ export async function resumeQuest({
     configArg,
     cliOverrides: {
       adapter: adapter !== undefined ? adapter : state.adapter,
-      model: model !== undefined ? model : state.model,
-      effort: effort !== undefined ? effort : state.effort,
+      ...(model !== undefined ? { model } : state.cliModel ? { model: state.cliModel } : {}),
+      ...(effort !== undefined ? { effort } : state.cliEffort ? { effort: state.cliEffort } : {}),
       withPaladin: state.paladinEnabled,
       withIllusionist: Boolean(state.illusionistEnabled),
+      ...(parallel !== undefined
+        ? { parallel }
+        : persistedParallel?.enabled !== undefined
+          ? { parallel: persistedParallel.enabled }
+          : {}),
+      ...(maxWorkers !== undefined
+        ? { maxWorkers }
+        : persistedParallel?.maxWorkers !== undefined
+          ? { maxWorkers: persistedParallel.maxWorkers }
+          : {}),
+      ...(workerModel !== undefined
+        ? { workerModel }
+        : persistedParallel?.workerModel
+          ? { workerModel: persistedParallel.workerModel }
+          : {}),
+      ...(workerEffort !== undefined
+        ? { workerEffort }
+        : persistedParallel?.workerEffort
+          ? { workerEffort: persistedParallel.workerEffort }
+          : {}),
       ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
     },
@@ -2767,15 +3027,30 @@ export async function resumeQuest({
     const { persistState, recordEvent } = makePersister(questDir, secretValues, signalContext);
 
     if (adapter !== undefined) state.adapter = effective.adapter;
-    if (model !== undefined) state.model = effective.model;
-    if (effort !== undefined) state.effort = effective.effort;
+    if (model !== undefined) {
+      state.model = effective.model;
+      state.cliModel = effective.cliModel;
+    }
+    if (effort !== undefined) {
+      state.effort = effective.effort;
+      state.cliEffort = effective.cliEffort;
+    }
+    if (
+      parallel !== undefined ||
+      maxWorkers !== undefined ||
+      workerModel !== undefined ||
+      workerEffort !== undefined ||
+      !state.artificerParallel
+    ) {
+      state.artificerParallel = { ...effective.artificerParallel };
+    }
 
     if (TERMINAL_STATES.has(state.state)) {
       return { ok: true, questId, questDir, state, terminal: true };
     }
 
     if (state.state === "AWAITING_SPEC_APPROVAL") {
-      persistState(state);
+      await persistState(state);
       return { ok: true, questId, questDir, state, awaiting: "checkpoint1" };
     }
 
@@ -2823,8 +3098,8 @@ export async function resumeQuest({
       if (prStatus.state === "MERGED") {
         state.state = "COMPLETED";
         releaseCheckoutLease(guildRoot, repoSlug, questId);
-        persistState(state);
-        recordEvent({
+        await persistState(state);
+        await recordEvent({
           questId,
           eventType: "quest_terminal",
           fromState: "AWAITING_PR_APPROVAL",
@@ -2846,8 +3121,8 @@ export async function resumeQuest({
       } else if (prStatus.state === "CLOSED") {
         state.state = "ABORTED";
         releaseCheckoutLease(guildRoot, repoSlug, questId);
-        persistState(state);
-        recordEvent({
+        await persistState(state);
+        await recordEvent({
           questId,
           eventType: "quest_terminal",
           fromState: "AWAITING_PR_APPROVAL",
@@ -2867,7 +3142,7 @@ export async function resumeQuest({
           secretValues
         );
       } else {
-        persistState(state);
+        await persistState(state);
       }
       return { ok: true, questId, questDir, state, pr: state.pr };
     }
@@ -2951,7 +3226,9 @@ export async function resumeQuest({
       throw createCodeError(`Cannot resume quest in state "${state.state}".`, "INVALID_STATE");
     }
 
-    const initialFeedback = reconstructFeedback(questDir, state);
+    const prevStateBeforeResume = state.state;
+    const { feedback: initialFeedback, hasCodeFeedback: initialHasCodeFeedback } =
+      reconstructFeedback(questDir, state, { prevState: prevStateBeforeResume });
 
     state.state = resumeTarget;
     state.interruptedState = null;
@@ -2964,7 +3241,7 @@ export async function resumeQuest({
         occurredAt: null,
       };
     }
-    persistState(state);
+    await persistState(state);
 
     safeNotify(
       onProgress,
@@ -3033,6 +3310,7 @@ export async function resumeQuest({
         onVerboseLine,
         onProgress,
         onWarning,
+        signalContext,
       });
     }
 
@@ -3084,6 +3362,7 @@ export async function resumeQuest({
         onVerboseLine,
         onProgress,
         onWarning,
+        signalContext,
       });
     }
 
@@ -3092,6 +3371,8 @@ export async function resumeQuest({
       repoSlug,
       branchName: state.branchName,
     });
+
+    await cleanupQuestWorktrees(guildRoot, repoPath, questId, gitOpts);
 
     const currentBranch = await getCurrentBranch(repoPath, gitOpts);
     if (currentBranch !== state.branchName) {
@@ -3127,8 +3408,8 @@ export async function resumeQuest({
         }
         state.publishing.squashedSha = adopted;
         rollbackTarget = adopted;
-        persistState(state);
-        recordEvent({
+        await persistState(state);
+        await recordEvent({
           questId,
           eventType: "pr_squashed",
           fromState: "PR_PUBLISHING",
@@ -3156,10 +3437,110 @@ export async function resumeQuest({
     } else {
       const headSha = await getHeadSha(repoPath, gitOpts);
       if (headSha !== state.lastCheckpointSha) {
-        throw createCodeError(
-          `Cannot resume ${resumeTarget}: expected HEAD ${state.lastCheckpointSha}, found ${headSha}.`,
-          "HEAD_MISMATCH"
-        );
+        let adoptedWaveSha = null;
+        if (resumeTarget === "IMPLEMENTING" && Number.isInteger(state.artificer?.activeAttempt)) {
+          const activeAttempt = state.artificer.activeAttempt;
+          const wavesObj = state.artificer.waves ?? {};
+          const totalWaves = Number.isInteger(state.artificer.totalWaves)
+            ? state.artificer.totalWaves
+            : Math.max(1, Object.keys(wavesObj).length);
+          let nextWaveIndex = 1;
+          for (let wIdx = 1; wIdx <= totalWaves; wIdx += 1) {
+            const rec = wavesObj[String(wIdx)];
+            if (!rec || (rec.status !== "completed" && rec.status !== "noop")) {
+              nextWaveIndex = wIdx;
+              break;
+            }
+          }
+
+          adoptedWaveSha = await detectUnpersistedWaveCheckpoint(
+            repoPath,
+            state.lastCheckpointSha,
+            activeAttempt,
+            nextWaveIndex,
+            gitOpts
+          );
+
+          if (adoptedWaveSha) {
+            const prevSha = state.lastCheckpointSha;
+            const waveKey = String(nextWaveIndex);
+            const existingRec = wavesObj[waveKey] ?? {};
+            let waveName = existingRec.name ?? `wave-${nextWaveIndex}`;
+            let waveKind = existingRec.kind ?? "parallel";
+            if (!existingRec.name && state.artificer.planPath) {
+              try {
+                const planObj = JSON.parse(
+                  fs.readFileSync(path.join(questDir, state.artificer.planPath), "utf8")
+                );
+                const planWave = planObj?.waves?.find((pw) => pw.index === nextWaveIndex);
+                if (planWave) {
+                  waveName = planWave.name ?? waveName;
+                  waveKind = planWave.kind ?? waveKind;
+                }
+              } catch {
+                // Best-effort plan lookup for adopted wave metadata
+              }
+            }
+
+            const wavePatchRel = `artifacts/attempt-${activeAttempt}-wave-${nextWaveIndex}.patch`;
+            const wavePatchAbs = path.join(questDir, wavePatchRel);
+            await writeRangePatch(repoPath, prevSha, adoptedWaveSha, wavePatchAbs, gitOpts);
+            const wavePatchSha256 = computeSha256(wavePatchAbs);
+            const filesChanged = await listChangedFiles(repoPath, prevSha, adoptedWaveSha, gitOpts);
+
+            state.lastCheckpointSha = adoptedWaveSha;
+            if (!state.artificer.waves || typeof state.artificer.waves !== "object") {
+              state.artificer.waves = {};
+            }
+            state.artificer.waves[waveKey] = {
+              index: nextWaveIndex,
+              name: waveName,
+              kind: waveKind,
+              status: "completed",
+              baseSha: prevSha,
+              checkpointSha: adoptedWaveSha,
+              patchPath: wavePatchRel,
+              patchSha256: wavePatchSha256,
+              filesChanged,
+              completedAt: new Date().toISOString(),
+              tasks: existingRec.tasks ?? {},
+            };
+            await persistState(state);
+            await recordEvent({
+              questId,
+              eventType: "wave_checkpointed",
+              fromState: "IMPLEMENTING",
+              toState: "IMPLEMENTING",
+              actor: "guild",
+              adapter: null,
+              attempt: activeAttempt,
+              waveIndex: nextWaveIndex,
+              waveTotal: totalWaves,
+              waveName,
+              waveKind,
+              status: "ok",
+              filesChanged,
+              durationMs: 0,
+              gitShaBefore: prevSha,
+              gitShaAfter: adoptedWaveSha,
+              summary: `Adopted unpersisted wave ${nextWaveIndex} checkpoint ${adoptedWaveSha.slice(0, 7)}`,
+              artifactRefs: [
+                {
+                  name: `attempt_${activeAttempt}_wave_${nextWaveIndex}_patch`,
+                  path: wavePatchRel,
+                  sha256: wavePatchSha256,
+                },
+              ],
+            });
+          }
+        }
+
+        if (!adoptedWaveSha) {
+          throw createCodeError(
+            `Cannot resume ${resumeTarget}: expected HEAD ${state.lastCheckpointSha}, found ${headSha}.`,
+            "HEAD_MISMATCH"
+          );
+        }
       }
       try {
         await assertCleanWorkingTree(repoPath, gitOpts);
@@ -3181,13 +3562,16 @@ export async function resumeQuest({
       manifest,
       localConfig,
       adapterName: state.adapter,
-      model: state.model,
-      effort: state.effort,
+      cliModel: effective.cliModel,
+      cliEffort: effective.cliEffort,
+      workerModel: effective.artificerParallel?.workerModel,
+      workerEffort: effective.artificerParallel?.workerEffort,
       secretValues,
       verbose,
       sleepFn,
       onVerboseLine,
       onProgress,
+      signalContext,
     });
 
     return await runExecutionLoop({
@@ -3207,10 +3591,12 @@ export async function resumeQuest({
       gh,
       commentsEnabled,
       initialFeedback,
+      initialHasCodeFeedback,
       verbose,
       onVerboseLine,
       onProgress,
       onWarning,
+      signalContext,
     });
   } finally {
     procLock.release();
@@ -3241,8 +3627,8 @@ export async function abortQuest({
     configArg,
     cliOverrides: {
       adapter: state.adapter,
-      model: state.model,
-      effort: state.effort,
+      ...(state.cliModel ? { model: state.cliModel } : {}),
+      ...(state.cliEffort ? { effort: state.cliEffort } : {}),
       withPaladin: state.paladinEnabled,
       withIllusionist: Boolean(state.illusionistEnabled),
       lenses: state.lenses,
@@ -3289,6 +3675,10 @@ export async function abortQuest({
 
     let gitShaAfter = state.lastCheckpointSha || state.baseSha || null;
 
+    if (repoPath && fs.existsSync(repoPath)) {
+      await cleanupQuestWorktrees(guildRoot, repoPath, questId, gitOpts);
+    }
+
     if (!skipGitStates.has(prevState) && activeCheckout?.questId === questId) {
       const targetSha = toBase
         ? (state.baseSha || state.lastCheckpointSha)
@@ -3311,8 +3701,8 @@ export async function abortQuest({
 
     state.state = "ABORTED";
     state.interruptedState = null;
-    persistState(state);
-    recordEvent({
+    await persistState(state);
+    await recordEvent({
       questId,
       eventType: "quest_terminal",
       fromState: prevState,

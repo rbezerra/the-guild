@@ -112,13 +112,14 @@ export async function runBardCommand({
       manifest,
       localConfig,
       adapterName: values.adapter ?? state.adapter,
-      model: values.model ?? state.model,
-      effort: values.effort ?? state.effort,
+      cliModel: values.model,
+      cliEffort: values.effort,
       secretValues,
       verbose: Boolean(values.verbose),
       sleepFn,
       onVerboseLine,
       onProgress: dispatchProgress,
+      signalContext,
     });
 
     const res = await runBard({

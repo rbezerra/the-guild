@@ -9,6 +9,7 @@ import {
   acquireCheckoutLease,
   acquireProcessLock,
   appendEvent,
+  appendEventSerialized,
   computeSha256,
   computeStringSha256,
   createInitialState,
@@ -22,8 +23,10 @@ import {
   readState,
   releaseCheckoutLease,
   repairChronicle,
+  withQuestStoreLock,
   writeArtifact,
   writeState,
+  writeStateSerialized,
 } from "../src/core/store.mjs";
 
 const tempDirs = [];
@@ -70,7 +73,7 @@ function sampleState(guildRoot, overrides = {}) {
 }
 
 describe("EVENT_TYPES", () => {
-  it("exports the exact 18 event type strings", () => {
+  it("exports the exact 22 event type strings", () => {
     assert.deepEqual(EVENT_TYPES, [
       "quest_started",
       "substep_completed",
@@ -80,6 +83,10 @@ describe("EVENT_TYPES", () => {
       "illusionist_completed",
       "spec_approved",
       "attempt_started",
+      "wave_plan_ready",
+      "wave_started",
+      "worker_completed",
+      "wave_checkpointed",
       "attempt_checkpointed",
       "gauntlet_passed",
       "gauntlet_failed",
@@ -91,7 +98,7 @@ describe("EVENT_TYPES", () => {
       "quest_blocked",
       "quest_terminal",
     ]);
-    assert.equal(EVENT_TYPES.length, 18);
+    assert.equal(EVENT_TYPES.length, 22);
   });
 });
 
@@ -653,5 +660,59 @@ describe("checkout lease (active-checkout.json)", () => {
 
     // Releasing when no lease exists is a safe no-op
     assert.equal(releaseCheckoutLease(guildRoot, "ticket-rush", "quest-none").released, false);
+  });
+});
+
+describe("concurrency-safe serialized store writes (withQuestStoreLock)", () => {
+  it("serializes 20 concurrent state updates and chronicle appends with monotonic seq and error isolation", async () => {
+    const guildRoot = makeTempDir();
+    const initial = sampleState(guildRoot);
+    const { questDir } = initQuestStore(guildRoot, initial);
+
+    // Enqueue 20 concurrent updater writes + 20 concurrent event appends + 1 throwing task
+    const throwingTask = withQuestStoreLock(questDir, async () => {
+      throw new Error("simulated queued failure");
+    });
+
+    const statePromises = Array.from({ length: 20 }, (_, i) =>
+      writeStateSerialized(questDir, (latest) => {
+        if (!latest.artificer) {
+          latest.artificer = { tasks: {} };
+        }
+        latest.artificer.tasks[`task-${i}`] = { done: true, index: i };
+        return latest;
+      })
+    );
+
+    const eventPromises = Array.from({ length: 20 }, (_, i) =>
+      appendEventSerialized(questDir, {
+        questId: initial.questId,
+        eventType: "worker_completed",
+        fromState: "IMPLEMENTING",
+        toState: "IMPLEMENTING",
+        actor: "artificer",
+        attempt: 1,
+        waveIndex: 1,
+        waveTotal: 1,
+        taskId: `task-${i}`,
+        summary: `Worker ${i} done`,
+      })
+    );
+
+    await assert.rejects(() => throwingTask, /simulated queued failure/);
+    await Promise.all([...statePromises, ...eventPromises]);
+
+    const finalState = readState(questDir);
+    assert.equal(Object.keys(finalState.artificer.tasks).length, 20);
+    for (let i = 0; i < 20; i += 1) {
+      assert.equal(finalState.artificer.tasks[`task-${i}`].index, i);
+    }
+
+    const events = readEvents(questDir);
+    assert.equal(events.length, 20);
+    assert.deepEqual(
+      events.map((e) => e.seq),
+      Array.from({ length: 20 }, (_, i) => i + 1)
+    );
   });
 });

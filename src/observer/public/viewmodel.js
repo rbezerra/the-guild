@@ -58,6 +58,80 @@ const ROLE_METADATA = Object.freeze({
 });
 
 const BARD_DRAFT_RE = /^drafts\/article-([A-Za-z0-9_-]+)\.md$/i;
+const IN_ATTEMPT_EVENT_TYPES = new Set([
+  "attempt_started",
+  "wave_plan_ready",
+  "wave_started",
+  "worker_completed",
+  "wave_checkpointed",
+]);
+
+function resolveActiveAttemptNumber(state, lastEvent) {
+  if (Number.isInteger(state?.artificer?.activeAttempt)) {
+    return state.artificer.activeAttempt;
+  }
+  if (IN_ATTEMPT_EVENT_TYPES.has(lastEvent?.eventType) && Number.isInteger(lastEvent.attempt)) {
+    return lastEvent.attempt;
+  }
+  return (state?.retryCounts?.artificerAttempts ?? 0) + 1;
+}
+
+function extractActiveWaveProgress(state) {
+  const art = state?.artificer;
+  if (!art || typeof art !== "object" || !Number.isInteger(art.activeAttempt)) {
+    return null;
+  }
+  const totalWaves = Number.isInteger(art.totalWaves) ? art.totalWaves : 0;
+  if (totalWaves <= 0) {
+    return null;
+  }
+
+  let completedWaves = Number.isInteger(art.completedWaves) ? art.completedWaves : null;
+  let currentWaveIndex = Number.isInteger(art.currentWaveIndex) ? art.currentWaveIndex : null;
+  let currentWaveName = typeof art.currentWaveName === "string" ? art.currentWaveName : null;
+  let workersDone = Number.isInteger(art.workersDone) ? art.workersDone : 0;
+  let workersTotal = Number.isInteger(art.workersTotal) ? art.workersTotal : 0;
+
+  if (art.waves && typeof art.waves === "object") {
+    const waveList = Object.values(art.waves).sort((a, b) => (a?.index ?? 0) - (b?.index ?? 0));
+    if (completedWaves === null) {
+      completedWaves = waveList.filter(
+        (w) => w?.status === "completed" || w?.status === "noop"
+      ).length;
+    }
+    const runningWave = waveList.find((w) => w?.status === "running");
+    if (runningWave) {
+      if (currentWaveIndex === null && Number.isInteger(runningWave.index)) {
+        currentWaveIndex = runningWave.index;
+      }
+      if (!currentWaveName && typeof runningWave.name === "string") {
+        currentWaveName = runningWave.name;
+      }
+      if (workersTotal === 0 && runningWave.tasks && typeof runningWave.tasks === "object") {
+        const taskList = Object.values(runningWave.tasks);
+        workersDone = taskList.filter((t) => t?.status === "completed").length;
+        workersTotal = taskList.length;
+      }
+    }
+  }
+
+  completedWaves = completedWaves ?? 0;
+  if (currentWaveIndex === null) {
+    currentWaveIndex = Math.min(totalWaves, Math.max(1, completedWaves));
+  }
+
+  return {
+    activeAttempt: art.activeAttempt,
+    mode: art.mode ?? "waves",
+    maxWorkers: Number.isInteger(art.maxWorkers) ? art.maxWorkers : 1,
+    totalWaves,
+    completedWaves,
+    currentWaveIndex,
+    currentWaveName,
+    workersDone,
+    workersTotal,
+  };
+}
 
 /**
  * Returns a trimmed URL string only when its protocol is strictly `http:` or `https:`.
@@ -192,6 +266,10 @@ function inferLastReachedStage(state, events) {
         break;
       case "spec_approved":
       case "attempt_started":
+      case "wave_plan_ready":
+      case "wave_started":
+      case "worker_completed":
+      case "wave_checkpointed":
         reached = "IMPLEMENTING";
         break;
       case "attempt_checkpointed":
@@ -247,6 +325,11 @@ function computeEncounterHp(effectiveStage, state, events, analyzingInfo) {
     case "AWAITING_SPEC_APPROVAL":
       return 80;
     case "IMPLEMENTING": {
+      const waveInfo = extractActiveWaveProgress(state);
+      if (waveInfo && waveInfo.totalWaves > 0) {
+        const clampedDone = Math.max(0, Math.min(waveInfo.totalWaves, waveInfo.completedWaves));
+        return Math.round(75 - (clampedDone / waveInfo.totalWaves) * 25);
+      }
       const checkpoints = events.filter((ev) => ev?.eventType === "attempt_checkpointed").length;
       const attempts = Math.max(state?.retryCounts?.artificerAttempts ?? 0, checkpoints);
       return Math.max(50, 75 - Math.min(25, attempts * 5));
@@ -403,10 +486,7 @@ function derivePartyRoster({ state, effectiveStage, analyzingInfo, lastEvent, ba
 
   const recentRetryTrigger =
     lastEvent?.eventType === "gauntlet_failed" || isRequestChangesEvent(lastEvent);
-  const nextAttempt =
-    lastEvent?.eventType === "attempt_started" && Number.isInteger(lastEvent.attempt)
-      ? lastEvent.attempt
-      : (state?.retryCounts?.artificerAttempts ?? 0) + 1;
+  const nextAttempt = resolveActiveAttemptNumber(state, lastEvent);
 
   const setAnalyzingCompleted = () => {
     roster.sage.status = "done";
@@ -507,11 +587,23 @@ function derivePartyRoster({ state, effectiveStage, analyzingInfo, lastEvent, ba
         roster.illusionist.badge = `rev #${rev}`;
         roster.illusionist.detail = "Design approved";
       }
+      const waveInfo = extractActiveWaveProgress(state);
       roster.artificer.status = recentRetryTrigger ? "retrying" : "active";
-      roster.artificer.badge = `attempt #${nextAttempt}`;
-      roster.artificer.detail = recentRetryTrigger
-        ? "Fixing review/test feedback"
-        : "Implementing spec";
+      if (waveInfo && waveInfo.totalWaves > 0) {
+        roster.artificer.badge = `attempt #${nextAttempt} · W${waveInfo.currentWaveIndex}/${waveInfo.totalWaves}`;
+        if (waveInfo.workersTotal > 0) {
+          roster.artificer.detail = `${waveInfo.workersDone}/${waveInfo.workersTotal} workers done`;
+        } else if (waveInfo.currentWaveName) {
+          roster.artificer.detail = `Wave ${waveInfo.currentWaveIndex}/${waveInfo.totalWaves}: ${waveInfo.currentWaveName}`;
+        } else {
+          roster.artificer.detail = `Parallel waves (${waveInfo.completedWaves}/${waveInfo.totalWaves} done)`;
+        }
+      } else {
+        roster.artificer.badge = `attempt #${nextAttempt}`;
+        roster.artificer.detail = recentRetryTrigger
+          ? "Fixing review/test feedback"
+          : "Implementing spec";
+      }
       break;
     }
 
@@ -654,7 +746,7 @@ function buildRetryMeters(state, retryLimits) {
   };
 }
 
-function buildStatusBanner({ state, analyzingInfo, pr, checkpoints, encounter }) {
+function buildStatusBanner({ state, analyzingInfo, pr, checkpoints, encounter, lastEvent = null }) {
   const questId = state?.questId ?? "<quest-id>";
   const rawState = state?.state ?? "INIT";
   const rev = analyzingInfo.rev;
@@ -702,7 +794,21 @@ function buildStatusBanner({ state, analyzingInfo, pr, checkpoints, encounter })
     }
 
     case "IMPLEMENTING": {
-      const nextAttempt = (state?.retryCounts?.artificerAttempts ?? 0) + 1;
+      const nextAttempt = resolveActiveAttemptNumber(state, lastEvent);
+      const waveInfo = extractActiveWaveProgress(state);
+      if (waveInfo && waveInfo.totalWaves > 0) {
+        const waveDesc = waveInfo.currentWaveName ? ` (${waveInfo.currentWaveName})` : "";
+        const workerPart =
+          waveInfo.workersTotal > 0
+            ? ` — ${waveInfo.workersDone}/${waveInfo.workersTotal} workers done`
+            : "";
+        return {
+          level: "info",
+          title: `Implementing — Attempt #${nextAttempt} · W${waveInfo.currentWaveIndex}/${waveInfo.totalWaves}`,
+          detail: `Artificer forging wave ${waveInfo.currentWaveIndex}/${waveInfo.totalWaves}${waveDesc}${workerPart} on branch ${state?.branchName ?? "feature"}.`,
+          cliHint: `guild quest status ${questId}`,
+        };
+      }
       return {
         level: "info",
         title: `Implementing — Attempt #${nextAttempt}`,
@@ -893,6 +999,7 @@ export function buildQuestViewModel({
     pr,
     checkpoints,
     encounter,
+    lastEvent,
   });
 
   const hasProcessLock = Boolean(lockInfo?.hasProcessLock);
@@ -1004,6 +1111,7 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
     },
     specRevision: 1,
     substeps: {},
+    artificer: null,
     retryCounts: {
       spec: 0,
       illusionist: 0,
@@ -1141,14 +1249,116 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
         const attemptNum = Number.isInteger(ev.attempt)
           ? ev.attempt
           : syntheticState.retryCounts.artificerAttempts + 1;
-        syntheticState.retryCounts.artificerAttempts = Math.max(
-          syntheticState.retryCounts.artificerAttempts,
-          attemptNum
-        );
+        syntheticState.artificer = {
+          activeAttempt: attemptNum,
+          mode: "single",
+          maxWorkers: 1,
+          totalWaves: 0,
+          currentWaveIndex: null,
+          currentWaveName: null,
+          workersDone: 0,
+          workersTotal: 0,
+          completedWaves: 0,
+        };
+        break;
+      }
+
+      case "wave_plan_ready": {
+        syntheticState.state = "IMPLEMENTING";
+        syntheticState.interruptedState = null;
+        const attemptNum = Number.isInteger(ev.attempt)
+          ? ev.attempt
+          : (syntheticState.artificer?.activeAttempt ?? syntheticState.retryCounts.artificerAttempts + 1);
+        syntheticState.artificer = {
+          activeAttempt: attemptNum,
+          mode: ev.mode ?? "waves",
+          maxWorkers: Number.isInteger(ev.maxWorkers) ? ev.maxWorkers : 1,
+          totalWaves: Number.isInteger(ev.totalWaves) ? ev.totalWaves : 0,
+          currentWaveIndex: Number.isInteger(ev.totalWaves) && ev.totalWaves > 0 ? 1 : null,
+          currentWaveName: null,
+          workersDone: 0,
+          workersTotal: 0,
+          completedWaves: 0,
+        };
+        break;
+      }
+
+      case "wave_started": {
+        syntheticState.state = "IMPLEMENTING";
+        syntheticState.interruptedState = null;
+        const prev = syntheticState.artificer ?? {};
+        const attemptNum = Number.isInteger(ev.attempt)
+          ? ev.attempt
+          : (prev.activeAttempt ?? syntheticState.retryCounts.artificerAttempts + 1);
+        syntheticState.artificer = {
+          activeAttempt: attemptNum,
+          mode: prev.mode ?? "waves",
+          maxWorkers: Number.isInteger(ev.maxWorkers) ? ev.maxWorkers : (prev.maxWorkers ?? 1),
+          totalWaves: Number.isInteger(ev.waveTotal) ? ev.waveTotal : (prev.totalWaves ?? 0),
+          currentWaveIndex: Number.isInteger(ev.waveIndex) ? ev.waveIndex : (prev.currentWaveIndex ?? 1),
+          currentWaveName: typeof ev.waveName === "string" ? ev.waveName : (prev.currentWaveName ?? null),
+          workersDone: 0,
+          workersTotal: Number.isInteger(ev.workersTotal) ? ev.workersTotal : 0,
+          completedWaves: prev.completedWaves ?? 0,
+        };
+        break;
+      }
+
+      case "worker_completed": {
+        syntheticState.state = "IMPLEMENTING";
+        syntheticState.interruptedState = null;
+        const prev = syntheticState.artificer ?? {};
+        const attemptNum = Number.isInteger(ev.attempt)
+          ? ev.attempt
+          : (prev.activeAttempt ?? syntheticState.retryCounts.artificerAttempts + 1);
+        syntheticState.artificer = {
+          activeAttempt: attemptNum,
+          mode: prev.mode ?? "waves",
+          maxWorkers: prev.maxWorkers ?? 1,
+          totalWaves: Number.isInteger(ev.waveTotal) ? ev.waveTotal : (prev.totalWaves ?? 0),
+          currentWaveIndex: Number.isInteger(ev.waveIndex) ? ev.waveIndex : (prev.currentWaveIndex ?? 1),
+          currentWaveName: prev.currentWaveName ?? null,
+          workersDone: Number.isInteger(ev.workersDone) ? ev.workersDone : (prev.workersDone ?? 0),
+          workersTotal: Number.isInteger(ev.workersTotal) ? ev.workersTotal : (prev.workersTotal ?? 0),
+          completedWaves: prev.completedWaves ?? 0,
+        };
+        break;
+      }
+
+      case "wave_checkpointed": {
+        syntheticState.state = "IMPLEMENTING";
+        syntheticState.interruptedState = null;
+        const prev = syntheticState.artificer ?? {};
+        const attemptNum = Number.isInteger(ev.attempt)
+          ? ev.attempt
+          : (prev.activeAttempt ?? syntheticState.retryCounts.artificerAttempts + 1);
+        const totalWaves = Number.isInteger(ev.waveTotal) ? ev.waveTotal : (prev.totalWaves ?? 0);
+        const waveIdx = Number.isInteger(ev.waveIndex) ? ev.waveIndex : (prev.currentWaveIndex ?? 1);
+        syntheticState.artificer = {
+          activeAttempt: attemptNum,
+          mode: prev.mode ?? "waves",
+          maxWorkers: prev.maxWorkers ?? 1,
+          totalWaves,
+          currentWaveIndex: waveIdx,
+          currentWaveName: typeof ev.waveName === "string" ? ev.waveName : (prev.currentWaveName ?? null),
+          workersDone: prev.workersTotal ?? prev.workersDone ?? 0,
+          workersTotal: prev.workersTotal ?? 0,
+          completedWaves: Math.max(prev.completedWaves ?? 0, waveIdx),
+        };
         break;
       }
 
       case "attempt_checkpointed": {
+        const attemptNum = Number.isInteger(ev.attempt)
+          ? ev.attempt
+          : (syntheticState.artificer?.activeAttempt ?? syntheticState.retryCounts.artificerAttempts + 1);
+        syntheticState.retryCounts.artificerAttempts = Math.max(
+          syntheticState.retryCounts.artificerAttempts,
+          attemptNum
+        );
+        if (syntheticState.artificer) {
+          syntheticState.artificer.activeAttempt = null;
+        }
         syntheticState.state = "GAUNTLET";
         syntheticState.interruptedState = null;
         break;

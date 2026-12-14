@@ -770,6 +770,16 @@ export const FLAVOR_COPY = Object.freeze({
       "Forging clean modules from the spec.",
       "Tempering edge cases and unit tests.",
     ]),
+    plan: Object.freeze([
+      "Mapping contracts and parallel waves.",
+      "Carving disjoint ownership boundaries.",
+      "Drafting wave schedule for the forge.",
+    ]),
+    wave: Object.freeze([
+      "Parallel smiths forging in worktrees.",
+      "Hammering isolated tasks in parallel.",
+      "Tempering wave output for clean merge.",
+    ]),
   }),
 
   gauntlet: Object.freeze({
@@ -847,6 +857,9 @@ export function getFlavorCopy({ persona = "guild", overlay = null, step = "", in
     if (lowerStep.includes("draft")) list = group.draft;
     else if (lowerStep.includes("synth")) list = group.synthesize;
     else if (lowerStep.includes("revise")) list = group.revise;
+  } else if (personaKey === "artificer") {
+    if (lowerStep.includes("plan")) list = group.plan;
+    else if (/-w\d+/.test(lowerStep)) list = group.wave;
   } else if (personaKey === "guild" && lowerStep.startsWith("pr_")) {
     list = group.pr;
   }
@@ -865,6 +878,8 @@ export function computeEncounterHp({
   issueNumber = null,
   lensIndex = null,
   lensTotal = null,
+  waveIndex = null,
+  waveTotal = null,
   attempt = 1,
   unicode = true,
 } = {}) {
@@ -908,8 +923,18 @@ export function computeEncounterHp({
       hp = 80;
       break;
     case "IMPLEMENTING": {
-      const attemptNum = Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 1;
-      hp = Math.max(50, 75 - (attemptNum - 1) * 10);
+      if (
+        Number.isFinite(waveIndex) &&
+        Number.isFinite(waveTotal) &&
+        waveTotal > 0
+      ) {
+        const clampedWave = Math.max(1, Math.min(waveTotal, Math.floor(waveIndex)));
+        const ratio = waveTotal === 1 ? 0.5 : (clampedWave - 1) / (waveTotal - 1);
+        hp = Math.round(75 - ratio * 25);
+      } else {
+        const attemptNum = Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 1;
+        hp = Math.max(50, 75 - (attemptNum - 1) * 10);
+      }
       break;
     }
     case "GAUNTLET":

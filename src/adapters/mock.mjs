@@ -177,10 +177,30 @@ export function createMockAdapter(localConfig = {}) {
     },
 
     async run(request = {}) {
+      if (request.signal?.aborted) {
+        return {
+          status: "aborted",
+          exitCode: null,
+          durationMs: 0,
+          resultText: "",
+          error: "Invocation aborted by control plane",
+        };
+      }
+
       loadScenarioFromFileIfNeeded();
 
       const nextRaw = scenarioQueue.length > 0 ? scenarioQueue.shift() : null;
       const step = typeof nextRaw === "function" ? await nextRaw(request) : nextRaw;
+
+      if (request.signal?.aborted) {
+        return {
+          status: "aborted",
+          exitCode: null,
+          durationMs: step?.durationMs ?? 0,
+          resultText: "",
+          error: "Invocation aborted by control plane",
+        };
+      }
 
       if (!step) {
         const defaultStructured = request.outputSchemaPath
@@ -196,6 +216,16 @@ export function createMockAdapter(localConfig = {}) {
           resultText: defaultText,
           ...(defaultStructured !== undefined ? { structuredOutput: defaultStructured } : {}),
           usage: { inputTokens: 100, outputTokens: 50, estimated: true },
+        };
+      }
+
+      if (step.status === "aborted") {
+        return {
+          status: "aborted",
+          exitCode: null,
+          durationMs: step.durationMs ?? 0,
+          resultText: "",
+          error: step.error ?? "Invocation aborted by control plane",
         };
       }
 
@@ -239,6 +269,7 @@ export function createMockAdapter(localConfig = {}) {
         exitCode,
         durationMs,
         resultText,
+        ...(step.error !== undefined ? { error: step.error } : {}),
         ...(structuredOutput !== undefined ? { structuredOutput } : {}),
         usage,
       };

@@ -11,7 +11,7 @@ import {
   stripAnsi,
   visibleWidth,
 } from "../src/cli/animator.mjs";
-import { PERSONAS } from "../src/cli/personas.mjs";
+import { PERSONAS, computeEncounterHp, getFlavorCopy } from "../src/cli/personas.mjs";
 
 function createMockTtyStream({ isTTY = true, columns = 80, hasColors = true } = {}) {
   const emitter = new EventEmitter();
@@ -556,5 +556,109 @@ describe("CliAnimator lifecycle, frame progression, resize, and cursor hygiene",
     assert.equal(timers.createdCount, 0);
     assert.equal(stream.allOutput(), "plain log line\n");
     assert.equal(/\x1b/.test(stream.allOutput()), false);
+  });
+
+  it("supports keepActive worker milestones, concurrent rateLimitWaitCount, and wave Encounter HP", () => {
+    const stream = createMockTtyStream({ isTTY: true, columns: 90 });
+    const timers = createFakeTimers();
+    let now = 5000;
+
+    const animator = createCliAnimator({
+      stream,
+      env: { WT_SESSION: "1", NO_COLOR: "1" },
+      platform: "win32",
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+      nowFn: () => now,
+    });
+
+    animator.handleProgress({
+      type: "quest_init",
+      stage: "IMPLEMENTING",
+      questMeta: { questId: "q-22", issueNumber: 22, issueTitle: "Parallel waves", isBoss: true },
+    });
+
+    animator.handleProgress({
+      type: "step_started",
+      persona: "artificer",
+      stage: "IMPLEMENTING",
+      step: "artificer-a1-w2",
+      label: "Wave 2/3 · parallel",
+      detail: "parallel · 0/2 workers",
+      attempt: 1,
+      waveIndex: 2,
+      waveTotal: 3,
+      workersDone: 0,
+      workersTotal: 2,
+    });
+
+    // Two concurrent workers hit rate limits; clearing one keeps campfire overlay active until both clear
+    animator.handleProgress({
+      type: "rate_limit_wait",
+      persona: "artificer",
+      step: "artificer-a1-w2-a",
+      delayMs: 5000,
+    });
+    animator.handleProgress({
+      type: "rate_limit_wait",
+      persona: "artificer",
+      step: "artificer-a1-w2-b",
+      delayMs: 5000,
+    });
+
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_retry",
+      persona: "artificer",
+      step: "artificer-a1-w2-a",
+      retryAttempt: 1,
+      retryMax: 3,
+    });
+    assert.ok(
+      stripAnsi(stream.allOutput()).includes("quota") ||
+        stripAnsi(stream.allOutput()).includes("rate-limit") ||
+        stripAnsi(stream.allOutput()).includes("embers"),
+      "Campfire overlay should stay active while a second worker is still cooling down"
+    );
+
+    // Worker A finishes with keepActive: true -> prints milestone AND keeps stage card alive
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_completed",
+      persona: "artificer",
+      stage: "IMPLEMENTING",
+      step: "artificer-a1-w2-a",
+      label: "Wave 2/3 · task-a",
+      detail: "parallel · 1/2 workers",
+      durationMs: 8400,
+      waveIndex: 2,
+      waveTotal: 3,
+      workersDone: 1,
+      workersTotal: 2,
+      keepActive: true,
+    });
+    const workerOut = stripAnsi(stream.allOutput());
+    assert.ok(workerOut.includes("Wave 2/3 · task-a"));
+    assert.ok(workerOut.includes("1/2 workers"));
+    assert.ok(workerOut.includes("Ctrl+C to interrupt"));
+
+    // Pause + resume confirms hasActiveStep remained true
+    stream.clearChunks();
+    animator.pause();
+    animator.resume();
+    assert.ok(timers.activeCount === 1, "Active wave card should resume after keepActive milestone");
+
+    animator.stop();
+
+    // Encounter HP interpolates smoothly across waves (75% -> 50%)
+    const hpW1 = computeEncounterHp({ stage: "IMPLEMENTING", waveIndex: 1, waveTotal: 3 });
+    const hpW2 = computeEncounterHp({ stage: "IMPLEMENTING", waveIndex: 2, waveTotal: 3 });
+    const hpW3 = computeEncounterHp({ stage: "IMPLEMENTING", waveIndex: 3, waveTotal: 3 });
+    assert.equal(hpW1.hp, 75);
+    assert.equal(hpW2.hp, 63);
+    assert.equal(hpW3.hp, 50);
+
+    assert.ok(visibleWidth(getFlavorCopy({ persona: "artificer", step: "artificer-plan-1" })) <= 40);
+    assert.ok(visibleWidth(getFlavorCopy({ persona: "artificer", step: "artificer-a1-w2-task-a" })) <= 40);
   });
 });

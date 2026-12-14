@@ -332,6 +332,7 @@ export function formatArtificerComment({
   modifiedPreexistingTests = [],
   summaryText = "",
   durationMs,
+  waveSummary = null,
 } = {}) {
   const key = commentKey ?? `artificer-attempt-${attempt}`;
   const shortSha =
@@ -355,6 +356,18 @@ export function formatArtificerComment({
     `- **Checkpoint:** \`${shortSha}\``,
     filesLine,
   ];
+
+  if (
+    waveSummary &&
+    typeof waveSummary === "object" &&
+    Number.isInteger(waveSummary.totalWaves) &&
+    waveSummary.totalWaves > 0
+  ) {
+    const workersCount = Number.isInteger(waveSummary.totalWorkers) ? waveSummary.totalWorkers : 1;
+    lines.push(
+      `- **Execution Mode:** Parallel waves (${waveSummary.totalWaves} wave(s), ${workersCount} worker(s))`
+    );
+  }
 
   const modTests = Array.isArray(modifiedPreexistingTests) ? modifiedPreexistingTests : [];
   if (modTests.length > 0) {

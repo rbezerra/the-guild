@@ -540,8 +540,50 @@ describe("observer/reader: redaction defense-in-depth, retry limits, and path-ja
       discovered.some((a) => a.relPath.includes("aborted-") || a.relPath === "state.json"),
       false
     );
-    // Ensure EVENT_TYPES was untouched
-    assert.equal(EVENT_TYPES.length, 18);
+    // Ensure EVENT_TYPES includes the 4 new wave/worker chronicle events (22 total)
+    assert.equal(EVENT_TYPES.length, 22);
+  });
+
+  it("allowlists wave artifacts with numeric (attempt, wave) sorting and blocks aborted wave dirs", () => {
+    const guildRoot = makeTempDir();
+    const { questDir } = createSampleQuest(guildRoot);
+
+    writeArtifact(questDir, "artifacts/wave-plan-1.json", JSON.stringify({ mode: "waves", rationale: "r", waves: [] }));
+    writeArtifact(questDir, "artifacts/attempt-1-wave-10.patch", "diff w10\n");
+    writeArtifact(questDir, "artifacts/attempt-1-wave-2.patch", "diff w2\n");
+    writeArtifact(questDir, "artifacts/artificer-attempt-1-w10-task-b.md", "notes w10\n");
+    writeArtifact(questDir, "artifacts/artificer-attempt-1-w2-task-a.md", "notes w2\n");
+    writeArtifact(questDir, "artifacts/aborted-IMPLEMENTING-1-w2/task-a/tracked.patch", "secret\n");
+
+    const discovered = discoverQuestArtifacts(questDir);
+    const wavePlan = discovered.find((a) => a.relPath === "artifacts/wave-plan-1.json");
+    assert.ok(wavePlan);
+    assert.equal(wavePlan.category, "artifacts");
+    assert.equal(wavePlan.label, "Wave Plan #1");
+
+    const wavePatches = discovered.filter((a) => /^artifacts\/attempt-1-wave-\d+\.patch$/.test(a.relPath));
+    assert.deepEqual(
+      wavePatches.map((a) => a.relPath),
+      ["artifacts/attempt-1-wave-2.patch", "artifacts/attempt-1-wave-10.patch"]
+    );
+    assert.equal(wavePatches[0].label, "Attempt #1 Wave #2 Patch");
+    assert.deepEqual(wavePatches[0].meta, { attempt: 1, wave: 2 });
+
+    const workerNotes = discovered.filter((a) => /^artifacts\/artificer-attempt-1-w\d+/.test(a.relPath));
+    assert.deepEqual(
+      workerNotes.map((a) => a.relPath),
+      ["artifacts/artificer-attempt-1-w2-task-a.md", "artifacts/artificer-attempt-1-w10-task-b.md"]
+    );
+    assert.equal(workerNotes[0].label, "Artificer Notes #1 W2 (task-a)");
+
+    const previewOk = readQuestArtifactPreview(questDir, "artifacts/wave-plan-1.json");
+    assert.equal(previewOk.ok, true);
+    const previewBlocked = readQuestArtifactPreview(
+      questDir,
+      "artifacts/aborted-IMPLEMENTING-1-w2/task-a/tracked.patch"
+    );
+    assert.equal(previewBlocked.ok, false);
+    assert.equal(previewBlocked.status, 403);
   });
 });
 
@@ -735,5 +777,113 @@ describe("observer/viewmodel: shared RPG ViewModel & Replay projector", () => {
     assert.equal(stepEnd.encounter.hpPercent, 0);
     assert.equal(stepEnd.encounter.posture, "defeated");
     assert.equal(stepEnd.hasBardDraft, true);
+  });
+
+  it("projects wave_plan_ready, wave_started, worker_completed, and wave_checkpointed with attempt #1 in Replay Battle", () => {
+    const baseVm = buildQuestViewModel({
+      state: {
+        questId: "q-waves",
+        repoSlug: "the-guild",
+        state: "COMPLETED",
+        illusionistEnabled: false,
+        paladinEnabled: false,
+        lenses: ["combined"],
+        issueSnapshot: { number: 22, title: "Parallel Artificer Waves", labels: ["enhancement"] },
+      },
+    });
+
+    const events = [
+      { seq: 1, ts: "2026-12-14T00:00:00Z", eventType: "quest_started", actor: "guild" },
+      { seq: 2, ts: "2026-12-14T00:01:00Z", eventType: "spec_ready", actor: "sage" },
+      { seq: 3, ts: "2026-12-14T00:02:00Z", eventType: "spec_approved", actor: "dm" },
+      { seq: 4, ts: "2026-12-14T00:03:00Z", eventType: "attempt_started", actor: "guild", attempt: 1 },
+      {
+        seq: 5,
+        ts: "2026-12-14T00:03:30Z",
+        eventType: "wave_plan_ready",
+        actor: "artificer",
+        attempt: 1,
+        mode: "waves",
+        totalWaves: 3,
+        maxWorkers: 2,
+      },
+      {
+        seq: 6,
+        ts: "2026-12-14T00:04:00Z",
+        eventType: "wave_started",
+        actor: "guild",
+        attempt: 1,
+        waveIndex: 1,
+        waveTotal: 3,
+        waveName: "foundation",
+        waveKind: "foundation",
+        workersTotal: 1,
+        maxWorkers: 1,
+      },
+      {
+        seq: 7,
+        ts: "2026-12-14T00:05:00Z",
+        eventType: "wave_checkpointed",
+        actor: "artificer",
+        attempt: 1,
+        waveIndex: 1,
+        waveTotal: 3,
+        waveName: "foundation",
+        status: "ok",
+      },
+      {
+        seq: 8,
+        ts: "2026-12-14T00:05:10Z",
+        eventType: "wave_started",
+        actor: "guild",
+        attempt: 1,
+        waveIndex: 2,
+        waveTotal: 3,
+        waveName: "parallel",
+        waveKind: "parallel",
+        workersTotal: 3,
+        maxWorkers: 2,
+      },
+      {
+        seq: 9,
+        ts: "2026-12-14T00:06:00Z",
+        eventType: "worker_completed",
+        actor: "artificer",
+        attempt: 1,
+        waveIndex: 2,
+        waveTotal: 3,
+        taskId: "t-a",
+        workersDone: 2,
+        workersTotal: 3,
+        status: "ok",
+      },
+      {
+        seq: 10,
+        ts: "2026-12-14T00:07:00Z",
+        eventType: "attempt_checkpointed",
+        actor: "artificer",
+        attempt: 1,
+      },
+    ];
+
+    const atPlan = projectReplayViewModel({ baseViewModel: baseVm, events, upToIndex: 4 });
+    assert.equal(atPlan.state, "IMPLEMENTING");
+    assert.equal(atPlan.party.artificer.badge, "attempt #1 · W1/3");
+    assert.equal(atPlan.encounter.hpPercent, 75);
+
+    const atWave1Done = projectReplayViewModel({ baseViewModel: baseVm, events, upToIndex: 6 });
+    assert.equal(atWave1Done.state, "IMPLEMENTING");
+    assert.equal(atWave1Done.party.artificer.badge, "attempt #1 · W1/3");
+    assert.equal(atWave1Done.encounter.hpPercent, 67);
+
+    const atWorkerDone = projectReplayViewModel({ baseViewModel: baseVm, events, upToIndex: 8 });
+    assert.equal(atWorkerDone.state, "IMPLEMENTING");
+    assert.equal(atWorkerDone.party.artificer.badge, "attempt #1 · W2/3");
+    assert.equal(atWorkerDone.party.artificer.detail, "2/3 workers done");
+    assert.ok(atWorkerDone.statusBanner.title.includes("Attempt #1"));
+
+    const atAttemptDone = projectReplayViewModel({ baseViewModel: baseVm, events, upToIndex: 9 });
+    assert.equal(atAttemptDone.state, "GAUNTLET");
+    assert.equal(atAttemptDone.party.artificer.badge, "attempt #1");
   });
 });

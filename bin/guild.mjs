@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { removeWorktree as defaultRemoveWorktree } from "../src/core/git.mjs";
 import { cleanupDockerContainers, killProcessTree } from "../src/core/process.mjs";
 import { writeState } from "../src/core/store.mjs";
 import { runBardCommand } from "../src/commands/bard.mjs";
@@ -18,6 +19,11 @@ export const CLI_PARSE_OPTIONS = {
   options: {
     "with-paladin": { type: "boolean" },
     "with-illusionist": { type: "boolean" },
+    parallel: { type: "boolean" },
+    "no-parallel": { type: "boolean" },
+    "max-workers": { type: "string" },
+    "worker-model": { type: "string" },
+    "worker-effort": { type: "string" },
     "no-comments": { type: "boolean" },
     "re-audit": { type: "boolean" },
     "allow-open-checkpoints": { type: "boolean" },
@@ -57,10 +63,10 @@ export function formatHelpText() {
     "",
     "Usage:",
     "  guild doctor [--repo <path-or-name> | --config <path>] [--no-anim] [--verbose]",
-    "  guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]",
+    "  guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]",
     "  guild quest revise <quest-id> [--re-audit] [--no-comments] [--no-anim] [--verbose]",
-    "  guild quest approve <quest-id> [--with-paladin] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]",
-    "  guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]",
+    "  guild quest approve <quest-id> [--with-paladin] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]",
+    "  guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]",
     "  guild quest status [<quest-id>]",
     "  guild quest abort <quest-id> [--to-base]",
     "  guild bard <quest-id> [--lang pt-BR|en] [--no-anim] [--verbose]",
@@ -82,6 +88,7 @@ export function formatHelpText() {
 export function createSignalHandler(signalContext, {
   killTree = killProcessTree,
   cleanupDocker = cleanupDockerContainers,
+  removeWorktree = defaultRemoveWorktree,
   flushState = writeState,
   exitFn = (code) => process.exit(code),
 } = {}) {
@@ -92,6 +99,19 @@ export function createSignalHandler(signalContext, {
       return;
     }
     handling = true;
+
+    if (signalContext) {
+      signalContext.aborted = true;
+      if (signalContext.abortControllers) {
+        for (const controller of signalContext.abortControllers) {
+          try {
+            controller.abort(new Error("Interrupted by signal"));
+          } catch {
+            // Best-effort abort of active wave controllers
+          }
+        }
+      }
+    }
 
     if (typeof signalContext?.onCleanup === "function") {
       try {
@@ -105,6 +125,15 @@ export function createSignalHandler(signalContext, {
       const pids = signalContext?.activePids ? [...signalContext.activePids] : [];
       if (pids.length > 0) {
         await Promise.allSettled(pids.map((pid) => killTree(pid)));
+      }
+      const worktrees = signalContext?.activeWorktrees ? [...signalContext.activeWorktrees.entries()] : [];
+      if (worktrees.length > 0) {
+        await Promise.allSettled(
+          worktrees.map(([wtPath, meta]) =>
+            removeWorktree(meta.repoPath, wtPath, meta.gitOpts)
+          )
+        );
+        signalContext.activeWorktrees.clear();
       }
       if (signalContext?.activeQuestId) {
         await cleanupDocker(signalContext.activeQuestId).catch(() => {});
@@ -186,6 +215,9 @@ export async function runGuildCli(argv = process.argv.slice(2), {
 
   const signalContext = {
     activePids: new Set(),
+    activeWorktrees: new Map(),
+    aborted: false,
+    abortControllers: new Set(),
     activeQuestId: null,
     activeQuestDir: null,
     activeState: null,
