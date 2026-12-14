@@ -31,6 +31,7 @@ import {
   DEFAULT_ARTIFICER_PARALLEL,
   DEFAULT_RETRY_LIMITS,
   DEFAULT_TIMEOUTS_SEC,
+  getEffectiveProtectedPaths,
   validateWavePlan,
 } from "../core/validators.mjs";
 
@@ -255,6 +256,7 @@ export async function runArtificerAttempt({
   };
 
   const gitOpts = { guildRoot, gitGlobalArgs, secretValues };
+  const effectiveProtectedPaths = getEffectiveProtectedPaths(manifest);
   const attempt = (state.retryCounts?.artificerAttempts ?? 0) + 1;
   const expectedHeadSha = state.lastCheckpointSha || (await getHeadSha(repoPath, gitOpts));
   const attemptStartMs = Date.now();
@@ -603,7 +605,7 @@ export async function runArtificerAttempt({
         repoPath,
         state.baseSha,
         expectedHeadSha,
-        manifest?.protectedPaths ?? [],
+        effectiveProtectedPaths,
         manifest?.testFilePatterns ?? [],
         preIgnoredSet,
         {
@@ -907,7 +909,7 @@ export async function runArtificerAttempt({
     }
 
     const validation = validateWavePlan(parsedPlan, {
-      protectedPaths: manifest?.protectedPaths ?? [],
+      protectedPaths: effectiveProtectedPaths,
     });
     if (!validation.ok || validation.value.mode !== "waves") {
       return {
@@ -991,7 +993,7 @@ export async function runArtificerAttempt({
           BRANCH_NAME: state.branchName,
           ATTEMPT: String(attempt),
           MAX_WORKERS: String(effectiveParallel.maxWorkers),
-          PROTECTED_PATHS: formatProtectedPathsList(manifest?.protectedPaths ?? []),
+          PROTECTED_PATHS: formatProtectedPathsList(effectiveProtectedPaths),
           SPEC_MD: promptInputs.specText,
           DESIGN_MD: promptInputs.designText,
           FEEDBACK:
@@ -1152,7 +1154,7 @@ export async function runArtificerAttempt({
       }
 
       const validation = validateWavePlan(adapterRes.structuredOutput, {
-        protectedPaths: manifest?.protectedPaths ?? [],
+        protectedPaths: effectiveProtectedPaths,
       });
       if (validation.ok) {
         plan = validation.value;
@@ -1792,7 +1794,7 @@ export async function runArtificerAttempt({
               worktreePath,
               state.baseSha,
               waveBaseSha,
-              manifest?.protectedPaths ?? [],
+              effectiveProtectedPaths,
               manifest?.testFilePatterns ?? [],
               preIgnoredSet,
               {
@@ -2073,7 +2075,7 @@ export async function runArtificerAttempt({
           repoPath,
           state.baseSha,
           waveBaseSha,
-          manifest?.protectedPaths ?? [],
+          effectiveProtectedPaths,
           manifest?.testFilePatterns ?? [],
           mainPreIgnoredSet,
           {

@@ -29,8 +29,38 @@
 
 ## Configuration
 
-* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `illusionistEnabled`, `paladinEnabled`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits` (including `retryLimits.illusionist`, default `3`), `timeoutsSec` (including `timeoutsSec.illusionist`, default `300`), and `gauntlet` commands without machine-local paths.
+* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `illusionistEnabled`, `paladinEnabled`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits` (including `retryLimits.illusionist`, default `3`), `timeoutsSec` (including `timeoutsSec.illusionist`, default `300`), optional `handoffHooks`, and `gauntlet` commands without machine-local paths.
 * **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, adapter binary overrides, and `secretEnvVars`.
+
+### Declarative Handoff-Log Hooks (`handoffHooks`)
+
+Target repositories can opt into deterministic, non-LLM handoff-log updates (such as `docs/notes/progress.md` or `CHANGELOG.md`) via the optional `handoffHooks` array in `repos/<repo-slug>.json` (default `[]`):
+
+```json
+"handoffHooks": [
+  {
+    "name": "progress-log",
+    "path": "docs/notes/progress.md",
+    "mode": "prepend_after_marker",
+    "marker": "<!-- GUILD:HANDOFF -->",
+    "template": "\n## {{date}} — Issue #{{issue_number}}: {{issue_title}}\n\n{{pr_summary}}\n\n### Verification ({{gauntlet_verdict}})\n{{gauntlet_results}}\n",
+    "createIfMissing": false
+  }
+]
+```
+
+* **Hook fields:**
+  * `name` *(optional string)*: Human-readable label (defaults to the normalized `path`).
+  * `path` *(required string)*: Exact repo-relative file path (normalized with POSIX slashes; rejects leading slashes, Windows drive prefixes, `.`/`..` traversal, globs, `.git`, and forbidden secret files such as `.env*`, `*.pem`, `*.key`).
+  * `mode` *(required)*: Either `"prepend_after_marker"` (inserts the rendered block immediately after the first occurrence of `marker` in an existing file) or `"append"` (appends the rendered block to the end of the target file).
+  * `marker` *(required for `prepend_after_marker`, forbidden for `append`)*: Exact non-empty string marker to match in the target file.
+  * `template` *(required non-empty string)*: Template rendered with single-pass `{{placeholder}}` substitution (unknown or malformed placeholders are rejected up front during manifest validation).
+  * `createIfMissing` *(optional boolean, default `false`)*: Creates the target file (and contained parent directories) when missing; only permitted when `mode` is `"append"` (rejected when `mode` is `"prepend_after_marker"`).
+* **Supported `{{placeholder}}` variables (13):** `quest_id`, `issue_number`, `issue_title`, `issue_url`, `branch_name`, `pr_title`, `pr_summary`, `gauntlet_verdict`, `gauntlet_results`, `changed_files`, `modified_tests`, `date` (UTC `YYYY-MM-DD`), and `timestamp` (UTC ISO-8601). Substitution runs in a single pass so values containing `{{...}}` are never recursively expanded.
+* **Execution, redaction & `protectedPaths` protection:**
+  * **Deterministic control-plane execution:** Runs strictly in-process (non-LLM, zero shell execution) during `PR_PUBLISHING` **before** `createSquashedCommit`, committing a crash-recoverable checkpoint (`wip(guild): handoff hooks`) and redacted `artifacts/handoff-hooks.patch` so handoff-log updates fold cleanly into the single squashed PR commit.
+  * **Transactional safety & secret redaction:** Validates containment (rejecting symlink escapes and non-regular files) and renders all hooks in memory before touching disk (zero partial writes on failure), passes every rendered block through The Guild's secret redactor (`redact`), and fails closed to `BLOCKED_DM` on missing markers, missing target files, path escapes, or `.gitignore`d targets.
+  * **Automatic `protectedPaths` coverage:** Every configured `handoffHooks[].path` is automatically unioned into Artificer's effective `protectedPaths` (covering single-mode audits, wave planner prompts and static validation, parallel worker audits, and post-merge audits) even if omitted from `manifest.protectedPaths`. Only the control-plane hook runner in `PR_PUBLISHING` is authorized to update those exact target paths.
 
 ## CLI Subcommands
 

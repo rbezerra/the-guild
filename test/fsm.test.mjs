@@ -15,6 +15,7 @@ import { canonicalizePath } from "../src/config/manifest.mjs";
 import { getCurrentBranch, getHeadSha } from "../src/core/git.mjs";
 import {
   acquireProcessLock,
+  computeSha256,
   readCheckoutLease,
   readEvents,
   readState,

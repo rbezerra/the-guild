@@ -34,6 +34,7 @@ import {
   readQuestStateSafe,
   readRepoLockInfo,
   resolveQuestDirectory,
+  validateArtifactRelPath,
 } from "../src/observer/reader.mjs";
 
 const tempDirs = [];
@@ -544,8 +545,9 @@ describe("observer/reader: redaction defense-in-depth, retry limits, and path-ja
       discovered.some((a) => a.relPath.includes("aborted-") || a.relPath === "state.json"),
       false
     );
-    // Ensure EVENT_TYPES includes invocation_failed and bard_completed (24 total)
-    assert.equal(EVENT_TYPES.length, 24);
+    // Ensure EVENT_TYPES includes handoff_hooks_applied, invocation_failed, and bard_completed (25 total)
+    assert.equal(EVENT_TYPES.length, 25);
+    assert.ok(EVENT_TYPES.includes("handoff_hooks_applied"));
     assert.ok(EVENT_TYPES.includes("invocation_failed"));
     assert.ok(EVENT_TYPES.includes("bard_completed"));
   });
@@ -590,6 +592,40 @@ describe("observer/reader: redaction defense-in-depth, retry limits, and path-ja
     );
     assert.equal(previewBlocked.ok, false);
     assert.equal(previewBlocked.status, 403);
+  });
+
+  it("allowlists, discovers, and previews artifacts/handoff-hooks.patch under patches", () => {
+    const guildRoot = makeTempDir();
+    const { questDir } = createSampleQuest(guildRoot);
+
+    const allowed = validateArtifactRelPath("artifacts/handoff-hooks.patch");
+    assert.equal(allowed.ok, true);
+    assert.equal(allowed.normalizedRel, "artifacts/handoff-hooks.patch");
+
+    const nestedForbidden = validateArtifactRelPath("artifacts/nested/handoff-hooks.patch");
+    assert.equal(nestedForbidden.ok, false);
+    assert.equal(nestedForbidden.status, 403);
+
+    const secretToken = "ghp_1234567890abcdefghij1234567890abcd";
+    writeArtifact(
+      questDir,
+      "artifacts/handoff-hooks.patch",
+      `diff --git a/docs/notes/progress.md b/docs/notes/progress.md\n+## 2026-12-14 — Issue #3 ${secretToken}\n`
+    );
+
+    const discovered = discoverQuestArtifacts(questDir);
+    const hookPatch = discovered.find((a) => a.relPath === "artifacts/handoff-hooks.patch");
+    assert.ok(hookPatch);
+    assert.equal(hookPatch.category, "patches");
+    assert.equal(hookPatch.label, "Handoff Hooks Patch");
+
+    const preview = readQuestArtifactPreview(questDir, "artifacts/handoff-hooks.patch", {
+      secretValues: [secretToken],
+    });
+    assert.equal(preview.ok, true);
+    assert.ok(preview.content.includes("docs/notes/progress.md"));
+    assert.ok(!preview.content.includes(secretToken));
+    assert.ok(preview.content.includes("[REDACTED]"));
   });
 });
 
@@ -891,6 +927,116 @@ describe("observer/viewmodel: shared RPG ViewModel & Replay projector", () => {
     const atAttemptDone = projectReplayViewModel({ baseViewModel: baseVm, events, upToIndex: 9 });
     assert.equal(atAttemptDone.state, "GAUNTLET");
     assert.equal(atAttemptDone.party.artificer.badge, "attempt #1");
+  });
+
+  it("projects handoff_hooks_applied into PR_PUBLISHING in Replay Battle and inferLastReachedStage", () => {
+    const baseVm = buildQuestViewModel({
+      state: {
+        questId: "q-handoff",
+        repoSlug: "the-guild",
+        state: "COMPLETED",
+        illusionistEnabled: false,
+        paladinEnabled: true,
+        lenses: ["combined"],
+        issueSnapshot: { number: 3, title: "Declarative handoff-log hooks", labels: ["enhancement"] },
+        pr: { number: 25, url: "https://github.com/org/repo/pull/25", state: "MERGED" },
+      },
+    });
+
+    const events = [
+      { seq: 1, ts: "2026-12-14T12:00:00Z", eventType: "quest_started", actor: "guild" },
+      { seq: 2, ts: "2026-12-14T12:01:00Z", eventType: "spec_ready", actor: "sage" },
+      { seq: 3, ts: "2026-12-14T12:02:00Z", eventType: "spec_approved", actor: "dm" },
+      { seq: 4, ts: "2026-12-14T12:03:00Z", eventType: "attempt_started", actor: "artificer", attempt: 1 },
+      { seq: 5, ts: "2026-12-14T12:04:00Z", eventType: "attempt_checkpointed", actor: "artificer", attempt: 1 },
+      { seq: 6, ts: "2026-12-14T12:05:00Z", eventType: "gauntlet_passed", actor: "gauntlet" },
+      { seq: 7, ts: "2026-12-14T12:06:00Z", eventType: "paladin_reviewed", actor: "paladin", verdict: "APPROVE" },
+      {
+        seq: 8,
+        ts: "2026-12-14T12:07:00Z",
+        eventType: "handoff_hooks_applied",
+        actor: "guild",
+        gitShaBefore: "aaaa1111",
+        gitShaAfter: "bbbb2222",
+        status: "ok",
+        filesChanged: ["docs/notes/progress.md"],
+        artifactRefs: ["artifacts/handoff-hooks.patch"],
+        summary: "Applied 1 handoff hook",
+      },
+      { seq: 9, ts: "2026-12-14T12:08:00Z", eventType: "pr_squashed", actor: "guild", gitSha: "cccc3333" },
+      { seq: 10, ts: "2026-12-14T12:09:00Z", eventType: "pr_opened", actor: "guild", prNumber: 25 },
+    ];
+
+    const atHandoff = projectReplayViewModel({ baseViewModel: baseVm, events, upToIndex: 7 });
+    assert.equal(atHandoff.state, "PR_PUBLISHING");
+    assert.equal(atHandoff.effectiveStage, "PR_PUBLISHING");
+    assert.equal(atHandoff.encounter.hpPercent, 10);
+    assert.equal(atHandoff.encounter.posture, "staggered");
+    assert.equal(atHandoff.replayMeta.currentEvent.eventType, "handoff_hooks_applied");
+    assert.equal(
+      atHandoff.stagePipeline.stages.find((s) => s.id === "PR_PUBLISHING").status,
+      "active"
+    );
+    assert.equal(atHandoff.party.paladin.status, "done");
+
+    // Verify inferLastReachedStage recognizes handoff_hooks_applied when no interruptedState is set
+    const abortedAfterHooks = buildQuestViewModel({
+      state: {
+        questId: "q-handoff-aborted",
+        repoSlug: "the-guild",
+        state: "ABORTED",
+        illusionistEnabled: false,
+        paladinEnabled: false,
+      },
+      events: [
+        { seq: 1, ts: "2026-12-14T12:00:00Z", eventType: "quest_started", actor: "guild" },
+        {
+          seq: 2,
+          ts: "2026-12-14T12:01:00Z",
+          eventType: "handoff_hooks_applied",
+          actor: "guild",
+          gitSha: "dddd4444",
+          status: "ok",
+        },
+      ],
+    });
+    assert.equal(abortedAfterHooks.effectiveStage, "PR_PUBLISHING");
+    assert.equal(abortedAfterHooks.encounter.hpPercent, 10);
+    assert.equal(
+      abortedAfterHooks.stagePipeline.stages.find((s) => s.id === "PR_PUBLISHING").status,
+      "paused"
+    );
+
+    // Replay with quest_terminal ABORTED immediately after handoff_hooks_applied also infers PR_PUBLISHING
+    const replayAbortedAfterHooks = projectReplayViewModel({
+      baseViewModel: baseVm,
+      events: [
+        { seq: 1, ts: "2026-12-14T12:00:00Z", eventType: "quest_started", actor: "guild" },
+        {
+          seq: 2,
+          ts: "2026-12-14T12:01:00Z",
+          eventType: "handoff_hooks_applied",
+          actor: "guild",
+          gitShaAfter: "eeee5555",
+          status: "ok",
+        },
+        {
+          seq: 3,
+          ts: "2026-12-14T12:02:00Z",
+          eventType: "quest_terminal",
+          actor: "guild",
+          terminalState: "ABORTED",
+        },
+      ],
+      upToIndex: 2,
+    });
+    assert.equal(replayAbortedAfterHooks.state, "ABORTED");
+    assert.equal(replayAbortedAfterHooks.effectiveStage, "PR_PUBLISHING");
+    assert.equal(replayAbortedAfterHooks.encounter.hpPercent, 10);
+    assert.equal(
+      replayAbortedAfterHooks.stagePipeline.stages.find((s) => s.id === "PR_PUBLISHING").status,
+      "paused"
+    );
   });
 });
 

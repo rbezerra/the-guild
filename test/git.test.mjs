@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+  HANDOFF_HOOK_COMMIT_MESSAGE,
   applyWorktreeChanges,
   archiveAndRollback,
   assertBranchAvailable,
@@ -14,8 +15,10 @@ import {
   checkBaseSync,
   checkoutFeatureBranch,
   createCheckpointCommit,
+  createHandoffHookCommit,
   createSquashedCommit,
   createWorktree,
+  detectUnpersistedHandoffCommit,
   detectUnpersistedSquash,
   detectUnpersistedWaveCheckpoint,
   diffFilesNoIndex,
@@ -743,5 +746,278 @@ describe("worktree primitives, ownedPaths audit, deterministic merge, and per-wa
       opts
     );
     assert.equal(rawGit(repoDir, ["rev-list", "--count", `${baseSha}..${squashedSha}`]), "1");
+  });
+});
+
+describe("allowedProtectedPaths audit and handoff hook commit/recovery", () => {
+  it("allows exact control-plane working-tree edits via allowedProtectedPaths while rejecting siblings, renames, non-owned files, secrets, and omitted allowlists", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+
+    fs.mkdirSync(path.join(repoDir, "docs/notes"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "docs/notes/progress.md"), "# Progress\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "docs/notes/other.md"), "# Other Notes\n", "utf8");
+    rawGit(repoDir, ["add", "docs/notes"]);
+    rawGit(repoDir, ["commit", "--no-verify", "-m", "chore: add notes"]);
+
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", "feature/handoff-audit", opts);
+    const preIgnored = await snapshotIgnoredFiles(repoDir, opts);
+    const protectedPaths = ["docs/notes/**", "**/Dockerfile*"];
+    const testFilePatterns = ["test/**"];
+
+    // 1. Allows exact working-tree edit when path is in both ownedPaths and allowedProtectedPaths
+    fs.writeFileSync(path.join(repoDir, "docs/notes/progress.md"), "# Progress\n\n- Entry 1\n", "utf8");
+    const allowed = await auditWriteChanges(
+      repoDir,
+      baseSha,
+      baseSha,
+      protectedPaths,
+      testFilePatterns,
+      preIgnored,
+      {
+        ...opts,
+        ownedPaths: ["docs/notes/progress.md"],
+        allowedProtectedPaths: ["docs/notes/progress.md"],
+        allowZeroDiff: true,
+      }
+    );
+    assert.equal(allowed.ok, true);
+    assert.deepEqual(allowed.filesChanged, ["docs/notes/progress.md"]);
+
+    // Verifies ./ prefix, backslash, and case-insensitive normalization in allowedProtectedPaths
+    const allowedNormalized = await auditWriteChanges(
+      repoDir,
+      baseSha,
+      baseSha,
+      protectedPaths,
+      testFilePatterns,
+      preIgnored,
+      {
+        ...opts,
+        ownedPaths: ["docs/notes/progress.md"],
+        allowedProtectedPaths: [".\\Docs\\Notes\\Progress.md"],
+        allowZeroDiff: true,
+      }
+    );
+    assert.equal(allowedNormalized.ok, true);
+
+    // 2. Rejects protected path when allowedProtectedPaths is omitted (LLM audit path)
+    await assert.rejects(
+      () =>
+        auditWriteChanges(
+          repoDir,
+          baseSha,
+          baseSha,
+          protectedPaths,
+          testFilePatterns,
+          preIgnored,
+          { ...opts, ownedPaths: ["docs/notes/progress.md"] }
+        ),
+      (err) => err.code === "PROTECTED_PATH_VIOLATION" && err.files.includes("docs/notes/progress.md")
+    );
+
+    // 3. Rejects sibling protected file under docs/notes/**
+    fs.writeFileSync(path.join(repoDir, "docs/notes/other.md"), "# Tampered\n", "utf8");
+    await assert.rejects(
+      () =>
+        auditWriteChanges(
+          repoDir,
+          baseSha,
+          baseSha,
+          protectedPaths,
+          testFilePatterns,
+          preIgnored,
+          {
+            ...opts,
+            ownedPaths: ["docs/notes/progress.md", "docs/notes/other.md"],
+            allowedProtectedPaths: ["docs/notes/progress.md"],
+          }
+        ),
+      (err) => err.code === "PROTECTED_PATH_VIOLATION" && err.files.includes("docs/notes/other.md")
+    );
+    rawGit(repoDir, ["checkout", "--", "docs/notes/other.md"]);
+
+    // 4. Rejects rename away from a protected origPath into an allowed target path
+    rawGit(repoDir, ["checkout", "--", "docs/notes/progress.md"]);
+    rawGit(repoDir, ["mv", "docs/notes/other.md", "docs/notes/new-log.md"]);
+    await assert.rejects(
+      () =>
+        auditWriteChanges(
+          repoDir,
+          baseSha,
+          baseSha,
+          protectedPaths,
+          testFilePatterns,
+          preIgnored,
+          {
+            ...opts,
+            ownedPaths: ["docs/notes/new-log.md"],
+            allowedProtectedPaths: ["docs/notes/new-log.md"],
+          }
+        ),
+      (err) => err.code === "PROTECTED_PATH_VIOLATION" && err.files.includes("docs/notes/other.md")
+    );
+    rawGit(repoDir, ["reset", "--hard", baseSha]);
+    rawGit(repoDir, ["clean", "-fd"]);
+
+    // 5. Rejects non-owned files with OWNED_PATH_VIOLATION
+    fs.writeFileSync(path.join(repoDir, "docs/notes/progress.md"), "# Progress\n\n- Entry 2\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Out of scope\n", "utf8");
+    await assert.rejects(
+      () =>
+        auditWriteChanges(
+          repoDir,
+          baseSha,
+          baseSha,
+          protectedPaths,
+          testFilePatterns,
+          preIgnored,
+          {
+            ...opts,
+            ownedPaths: ["docs/notes/progress.md"],
+            allowedProtectedPaths: ["docs/notes/progress.md"],
+          }
+        ),
+      (err) => err.code === "OWNED_PATH_VIOLATION" && err.files.includes("README.md")
+    );
+    rawGit(repoDir, ["checkout", "--", "README.md"]);
+
+    // 6. Rejects newly created secret files with SECRET_FILE_VIOLATION
+    fs.writeFileSync(path.join(repoDir, ".env"), "SECRET_TOKEN=leaked\n", "utf8");
+    await assert.rejects(
+      () =>
+        auditWriteChanges(
+          repoDir,
+          baseSha,
+          baseSha,
+          protectedPaths,
+          testFilePatterns,
+          preIgnored,
+          {
+            ...opts,
+            ownedPaths: ["docs/notes/progress.md"],
+            allowedProtectedPaths: ["docs/notes/progress.md"],
+          }
+        ),
+      (err) => err.code === "SECRET_FILE_VIOLATION" && err.files.includes(".env")
+    );
+    fs.unlinkSync(path.join(repoDir, ".env"));
+
+    // 7. Still rejects committed protected paths between baseSha and expectedHeadSha
+    rawGit(repoDir, ["add", "docs/notes/progress.md"]);
+    rawGit(repoDir, ["commit", "--no-verify", "-m", "rogue protected commit"]);
+    const committedSha = await getHeadSha(repoDir, opts);
+    await assert.rejects(
+      () =>
+        auditWriteChanges(
+          repoDir,
+          baseSha,
+          committedSha,
+          protectedPaths,
+          testFilePatterns,
+          preIgnored,
+          {
+            ...opts,
+            ownedPaths: ["docs/notes/progress.md"],
+            allowedProtectedPaths: ["docs/notes/progress.md"],
+            allowZeroDiff: true,
+          }
+        ),
+      (err) => err.code === "PROTECTED_PATH_VIOLATION" && err.files.includes("docs/notes/progress.md")
+    );
+  });
+
+  it("creates handoff hook commits with redacted patches and detects unpersisted handoff commits safely", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", "feature/handoff-commit", opts);
+
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Attempt 1\n", "utf8");
+    const cp1 = await createCheckpointCommit(
+      repoDir,
+      1,
+      path.join(guildRoot, "artifacts/attempt-1.patch"),
+      opts
+    );
+    assert.equal(rawGit(repoDir, ["show", "-s", "--format=%s", cp1.sha]), "wip(guild): attempt 1");
+
+    // No unpersisted handoff commit yet (falsy SHA or HEAD === expected)
+    assert.equal(await detectUnpersistedHandoffCommit(repoDir, null, opts), null);
+    assert.equal(await detectUnpersistedHandoffCommit(repoDir, "", opts), null);
+    assert.equal(await detectUnpersistedHandoffCommit(repoDir, cp1.sha, opts), null);
+
+    // Custom commitMessage override works and blank override falls back to default message
+    fs.writeFileSync(path.join(repoDir, "override.txt"), "custom\n", "utf8");
+    const customCp = await createCheckpointCommit(
+      repoDir,
+      2,
+      path.join(guildRoot, "artifacts/attempt-2.patch"),
+      { ...opts, commitMessage: "wip(guild): custom checkpoint" }
+    );
+    assert.equal(
+      rawGit(repoDir, ["show", "-s", "--format=%s", customCp.sha]),
+      "wip(guild): custom checkpoint"
+    );
+
+    fs.writeFileSync(path.join(repoDir, "blank-override.txt"), "fallback\n", "utf8");
+    const fallbackCp = await createCheckpointCommit(
+      repoDir,
+      3,
+      path.join(guildRoot, "artifacts/attempt-3.patch"),
+      { ...opts, commitMessage: "   " }
+    );
+    assert.equal(
+      rawGit(repoDir, ["show", "-s", "--format=%s", fallbackCp.sha]),
+      "wip(guild): attempt 3"
+    );
+
+    // createHandoffHookCommit uses HANDOFF_HOOK_COMMIT_MESSAGE and writes redacted patch
+    const fakeSecret = "super_secret_token_987654";
+    fs.mkdirSync(path.join(repoDir, "docs/notes"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, "docs/notes/progress.md"),
+      `# Progress\n\n- Issue #3 note with ${fakeSecret}\n`,
+      "utf8"
+    );
+    const hookPatchPath = path.join(guildRoot, "artifacts/handoff-hooks.patch");
+    const hookCommit = await createHandoffHookCommit(repoDir, hookPatchPath, {
+      ...opts,
+      secretValues: [fakeSecret],
+    });
+
+    assert.match(hookCommit.sha, /^[0-9a-f]{40}$/);
+    assert.equal(hookCommit.patchPath, hookPatchPath);
+    assert.equal(HANDOFF_HOOK_COMMIT_MESSAGE, "wip(guild): handoff hooks");
+    assert.equal(
+      rawGit(repoDir, ["show", "-s", "--format=%s", hookCommit.sha]),
+      HANDOFF_HOOK_COMMIT_MESSAGE
+    );
+    assert.equal(rawGit(repoDir, ["show", "-s", "--format=%P", hookCommit.sha]), fallbackCp.sha);
+
+    const patchText = fs.readFileSync(hookPatchPath, "utf8");
+    assert.ok(patchText.includes("docs/notes/progress.md"));
+    assert.ok(patchText.includes("[REDACTED]"));
+    assert.equal(patchText.includes(fakeSecret), false);
+
+    // Adopts when single parent and commit subject both match
+    assert.equal(
+      await detectUnpersistedHandoffCommit(repoDir, fallbackCp.sha, opts),
+      hookCommit.sha
+    );
+
+    // Returns null when expected parent differs
+    assert.equal(await detectUnpersistedHandoffCommit(repoDir, cp1.sha, opts), null);
+    assert.equal(await detectUnpersistedHandoffCommit(repoDir, baseSha, opts), null);
+
+    // Returns null when parent matches but commit subject differs
+    fs.writeFileSync(path.join(repoDir, "other.txt"), "non-handoff\n", "utf8");
+    const nonHookCommit = await createCheckpointCommit(
+      repoDir,
+      4,
+      path.join(guildRoot, "artifacts/attempt-4.patch"),
+      opts
+    );
+    assert.equal(rawGit(repoDir, ["show", "-s", "--format=%P", nonHookCommit.sha]), hookCommit.sha);
+    assert.equal(await detectUnpersistedHandoffCommit(repoDir, hookCommit.sha, opts), null);
   });
 });
