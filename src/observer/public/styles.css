@@ -1501,6 +1501,14 @@ body {
   font-family: var(--font-mono);
   font-size: 11px;
   cursor: pointer;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.ref-chip:hover {
+  background: #20334d;
+  border-color: var(--text-gold);
+  color: var(--text-primary);
 }
 
 .ref-chip-inert {
@@ -1511,6 +1519,8 @@ body {
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
+  overflow-wrap: anywhere;
+  text-align: left;
 }
 
 /* Artifacts Panel */

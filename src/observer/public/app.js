@@ -1,10 +1,13 @@
 import {
   PARTY_ROLES,
+  formatChronicleText,
   formatGoldBreakdown,
   formatGoldCompact,
   formatGoldExact,
+  normalizeArtifactRefs,
   normalizeEventUsage,
   projectReplayViewModel,
+  resolveEventCommitSha,
   sanitizeHttpUrl,
 } from "/assets/viewmodel.js";
 import {
@@ -48,21 +51,6 @@ const ARTIFACT_CATEGORIES = [
   { id: "logs", title: "Logs" },
   { id: "artifacts", title: "Other Artifacts" },
 ];
-
-const ALLOWLISTED_REF_PATTERNS = [
-  /^(?:spec\.md|design\.md|events\.jsonl)$/,
-  /^artifacts\/(?:spec\.draft\.md|goldfish-summary\.md|goldfish-[A-Za-z0-9._-]+\.md|gauntlet-report-\d+\.json|review-report-\d+\.json|wave-plan-\d+\.json|attempt-\d+(?:-wave-\d+)?\.patch|artificer-attempt-\d+(?:-w\d+-[A-Za-z0-9_-]+)?\.md|review-diff-\d+\.patch|spec-diff\.patch|design-diff\.patch|design-rev-\d+\.md|handoff-hooks\.patch|pr-body\.md|context-pack\.md)$/i,
-  /^drafts\/article-[A-Za-z0-9_-]+\.md$/,
-  /^logs\/[A-Za-z0-9._-]+\.(?:log|txt|md|json)$/i,
-];
-
-function isPreviewableRef(relPath) {
-  if (typeof relPath !== "string") {
-    return false;
-  }
-  const norm = relPath.replace(/\\/g, "/");
-  return ALLOWLISTED_REF_PATTERNS.some((re) => re.test(norm));
-}
 
 function readBoolPref(key, fallback) {
   try {
@@ -1050,8 +1038,8 @@ function renderGoldLedger(vm) {
 
 function matchesChronicleFilter(ev, filterVal) {
   if (!filterVal) return true;
-  const actor = String(ev.actor ?? "").toLowerCase();
-  const type = String(ev.eventType ?? "").toLowerCase();
+  const actor = formatChronicleText(ev.actor).toLowerCase();
+  const type = formatChronicleText(ev.eventType).toLowerCase();
   if (filterVal === "sage") return actor.includes("sage") || type.includes("spec");
   if (filterVal === "goldfish") return actor.includes("goldfish") || type.includes("goldfish");
   if (filterVal === "illusionist") return actor.includes("illusionist") || type.includes("illusionist");
@@ -1090,13 +1078,15 @@ function renderChronicle() {
     const left = el("div", "chronicle-row-left");
     left.appendChild(el("span", "event-seq", `#${ev.seq ?? i + 1}`));
     left.appendChild(el("span", "muted-mono", formatShortTime(ev.ts)));
+    const eventTypeText = formatChronicleText(ev.eventType) || "event";
     const typePillClass =
-      ev.eventType === "invocation_failed"
+      eventTypeText === "invocation_failed"
         ? "event-type-pill event-type-pill-fail"
         : "event-type-pill";
-    left.appendChild(el("span", typePillClass, ev.eventType || "event"));
-    if (ev.actor) {
-      left.appendChild(el("span", "muted-mono", String(ev.actor)));
+    left.appendChild(el("span", typePillClass, eventTypeText));
+    const actorText = formatChronicleText(ev.actor);
+    if (actorText) {
+      left.appendChild(el("span", "muted-mono", actorText));
     }
     if (Number.isFinite(ev.durationMs)) {
       left.appendChild(el("span", "muted-mono", formatDurationMs(ev.durationMs)));
@@ -1112,8 +1102,9 @@ function renderChronicle() {
       goldPill.title = `${formatGoldExact(evUsage.totalTokens, { estimated: evUsage.estimated })} — ${breakdown}${evUsage.estimated ? " · estimated" : ""}`;
       left.appendChild(goldPill);
     }
-    if (ev.gitSha) {
-      left.appendChild(el("span", "muted-mono", `sha ${String(ev.gitSha).slice(0, 7)}`));
+    const commitSha = resolveEventCommitSha(ev);
+    if (commitSha) {
+      left.appendChild(el("span", "muted-mono", `sha ${commitSha.slice(0, 7)}`));
     }
 
     const replayAtBtn = el("button", "btn btn-sm btn-ghost", "Replay here");
@@ -1125,22 +1116,27 @@ function renderChronicle() {
     top.append(left, replayAtBtn);
     li.appendChild(top);
 
-    if (ev.summary) {
-      li.appendChild(el("p", "event-summary", ev.summary));
+    const summaryText = formatChronicleText(ev.summary);
+    if (summaryText) {
+      li.appendChild(el("p", "event-summary", summaryText));
     }
 
-    if (Array.isArray(ev.artifactRefs) && ev.artifactRefs.length > 0) {
+    const normalizedRefs = normalizeArtifactRefs(ev.artifactRefs);
+    if (normalizedRefs.length > 0) {
       const refsRow = el("div", "event-refs");
-      for (const ref of ev.artifactRefs) {
-        const refStr = String(ref);
-        if (isPreviewableRef(refStr)) {
-          const refBtn = el("button", "ref-chip", refStr);
+      for (const ref of normalizedRefs) {
+        if (ref.previewable && ref.path) {
+          const refBtn = el("button", "ref-chip", ref.label);
           refBtn.type = "button";
-          refBtn.addEventListener("click", (e) => openArtifactPreview(refStr, null, e.currentTarget));
+          refBtn.title = ref.tooltip;
+          refBtn.setAttribute("aria-label", `Preview ${ref.label}`);
+          refBtn.addEventListener("click", (e) =>
+            openArtifactPreview(ref.path, null, e.currentTarget)
+          );
           refsRow.appendChild(refBtn);
         } else {
-          const inert = el("span", "ref-chip-inert", refStr);
-          inert.title = "Not previewable (read-only allowlist)";
+          const inert = el("span", "ref-chip-inert", ref.label);
+          inert.title = ref.tooltip;
           refsRow.appendChild(inert);
         }
       }
@@ -1243,7 +1239,7 @@ function renderReplayTransport() {
   const current = events[idx];
 
   dom.replayStatusText.textContent = current
-    ? `Event #${idx + 1} / ${total} · ${current.eventType} (${formatShortTime(current.ts)})`
+    ? `Event #${idx + 1} / ${total} · ${formatChronicleText(current.eventType) || "event"} (${formatShortTime(current.ts)})`
     : `Event 0 / 0`;
 
   dom.replayScrubber.min = "0";
