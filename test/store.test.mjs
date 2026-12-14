@@ -73,7 +73,7 @@ function sampleState(guildRoot, overrides = {}) {
 }
 
 describe("EVENT_TYPES", () => {
-  it("exports the exact 24 event type strings", () => {
+  it("exports the exact 25 event type strings", () => {
     assert.deepEqual(EVENT_TYPES, [
       "quest_started",
       "substep_completed",
@@ -91,6 +91,7 @@ describe("EVENT_TYPES", () => {
       "gauntlet_passed",
       "gauntlet_failed",
       "paladin_reviewed",
+      "handoff_hooks_applied",
       "pr_squashed",
       "pr_pushed",
       "pr_opened",
@@ -100,7 +101,7 @@ describe("EVENT_TYPES", () => {
       "invocation_failed",
       "bard_completed",
     ]);
-    assert.equal(EVENT_TYPES.length, 24);
+    assert.equal(EVENT_TYPES.length, 25);
   });
 });
 
@@ -161,6 +162,8 @@ describe("quest ID, paths, state initialization, lookup, and listing", () => {
     const withIllusionist = sampleState(guildRoot, { illusionistEnabled: true });
     assert.equal(withIllusionist.illusionistEnabled, true);
     assert.deepEqual(initial.publishing, {
+      handoffHooksApplied: false,
+      handoffHooksSha: null,
       squashedSha: null,
       pushedSha: null,
       prNumber: null,
@@ -523,12 +526,24 @@ describe("chronicle repair, appendEvent redaction, and readEvents", () => {
       usage,
       summary: "Drafted drafts/article-en.md",
     });
+    const hookRec = appendEvent(questDir, {
+      questId: "q-1",
+      eventType: "handoff_hooks_applied",
+      fromState: "PR_PUBLISHING",
+      toState: "PR_PUBLISHING",
+      actor: "guild",
+      status: "ok",
+      filesChanged: ["docs/notes/progress.md"],
+      summary: "Applied 1 handoff hook",
+    });
 
     assert.equal(failRec.seq, 1);
     assert.deepEqual(failRec.usage, usage);
     assert.equal(bardRec.seq, 2);
     assert.deepEqual(bardRec.usage, usage);
-    assert.deepEqual(readEvents(questDir), [failRec, bardRec]);
+    assert.equal(hookRec.seq, 3);
+    assert.equal(hookRec.eventType, "handoff_hooks_applied");
+    assert.deepEqual(readEvents(questDir), [failRec, bardRec, hookRec]);
   });
 });
 
@@ -638,9 +653,11 @@ describe("acquireProcessLock (.proc.lock)", () => {
     fs.mkdirSync(repoStoreDir, { recursive: true });
     const lockPath = path.join(repoStoreDir, ".proc.lock");
 
-    // Spawn a real live child process
+    // Spawn a real live child process and capture its spawn timestamp before Step 1
+    // so slow PowerShell StartTime lookups under parallel test load cannot drift Step 2 > 2000ms.
     const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"]);
     const childPid = child.pid;
+    const childStartedAtUtc = new Date().toISOString();
     try {
       // 1) Stale startedAtUtc (> 2000ms away) on a live PID simulates Windows PID reuse -> reclaimed
       const staleStart = new Date(Date.now() - 60_000).toISOString();
@@ -687,7 +704,7 @@ describe("acquireProcessLock (.proc.lock)", () => {
         lockPath,
         JSON.stringify({
           pid: childPid,
-          startedAtUtc: new Date().toISOString(),
+          startedAtUtc: childStartedAtUtc,
           questId: "live-child-quest",
           repoSlug: "ticket-rush",
           canonicalRepoPath: "d:/repos/ticket-rush",

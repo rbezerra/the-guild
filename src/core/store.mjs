@@ -25,6 +25,7 @@ export const EVENT_TYPES = Object.freeze([
   "gauntlet_passed",
   "gauntlet_failed",
   "paladin_reviewed",
+  "handoff_hooks_applied",
   "pr_squashed",
   "pr_pushed",
   "pr_opened",
@@ -310,6 +311,8 @@ export function createInitialState({
       artificerAttempts: 0,
     },
     publishing: {
+      handoffHooksApplied: false,
+      handoffHooksSha: null,
       squashedSha: null,
       pushedSha: null,
       prNumber: null,

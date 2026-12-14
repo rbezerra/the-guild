@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  ALLOWED_HANDOFF_HOOK_MODES,
+  ALLOWED_HANDOFF_TEMPLATE_VARS,
   ALLOWED_LENSES,
   ALLOWED_ROLE_OVERRIDE_KEYS,
   DEFAULT_ARTIFICER_PARALLEL,
@@ -13,11 +15,15 @@ import {
   DEFAULT_RETRY_LIMITS,
   DEFAULT_TEST_FILE_PATTERNS,
   DEFAULT_TIMEOUTS_SEC,
+  HANDOFF_PLACEHOLDER_RE,
   compileGlobMatcher,
   extractFirstH1Heading,
   findUnresolvedCheckpoints,
+  getEffectiveProtectedPaths,
+  isForbiddenSecretFile,
   isOwnedPatternTargetingProtected,
   matchesAnyOwnedPattern,
+  normalizeHandoffTargetPath,
   normalizeOwnedPattern,
   patternsMayOverlap,
   sanitizeMarkdownArtifact,
@@ -98,6 +104,7 @@ test("validateManifest injects built-in defaults and normalizes commands", () =>
   assert.equal(res.value.illusionistEnabled, false);
   assert.equal(res.value.issueComments, true);
   assert.deepEqual(res.value.testFilePatterns, DEFAULT_TEST_FILE_PATTERNS);
+  assert.deepEqual(res.value.handoffHooks, []);
   assert.deepEqual(res.value.retryLimits, DEFAULT_RETRY_LIMITS);
   assert.deepEqual(res.value.timeoutsSec, DEFAULT_TIMEOUTS_SEC);
   assert.deepEqual(res.value.gauntlet, {
@@ -1460,4 +1467,377 @@ test("resolveConfig and resolveRoleModelEffort enforce CLI, roleOverrides, worke
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("isForbiddenSecretFile rejects secret files and permits example/sample and regular files", () => {
+  for (const forbidden of [
+    ".env",
+    ".env.local",
+    ".ENV.PRODUCTION",
+    "config/.env",
+    "config\\.env.secret",
+    "foo.pem",
+    "keys/app.PEM",
+    "bar.key",
+    "certs\\server.KEY",
+  ]) {
+    assert.equal(isForbiddenSecretFile(forbidden), true, `Expected ${forbidden} to be forbidden`);
+  }
+
+  for (const allowed of [
+    ".env.example",
+    ".env.sample",
+    "config/.ENV.EXAMPLE",
+    "config\\.env.sample",
+    "docs/notes/progress.md",
+    "src/dotenv.mjs",
+    "",
+  ]) {
+    assert.equal(isForbiddenSecretFile(allowed), false, `Expected ${allowed} to be allowed`);
+  }
+});
+
+test("handoffHooks constants, normalization, valid modes, all 13 placeholders, and resolveConfig surfacing", () => {
+  assert.deepEqual(ALLOWED_HANDOFF_HOOK_MODES, ["prepend_after_marker", "append"]);
+  assert.equal(HANDOFF_PLACEHOLDER_RE instanceof RegExp, true);
+  assert.equal(HANDOFF_PLACEHOLDER_RE.source, "\\{\\{([^}]+)\\}\\}");
+  assert.equal(HANDOFF_PLACEHOLDER_RE.flags, "g");
+  assert.deepEqual(ALLOWED_HANDOFF_TEMPLATE_VARS, [
+    "quest_id",
+    "issue_number",
+    "issue_title",
+    "issue_url",
+    "branch_name",
+    "pr_title",
+    "pr_summary",
+    "gauntlet_verdict",
+    "gauntlet_results",
+    "changed_files",
+    "modified_tests",
+    "date",
+    "timestamp",
+  ]);
+  assert.equal(ALLOWED_HANDOFF_TEMPLATE_VARS.length, 13);
+
+  assert.equal(normalizeHandoffTargetPath("./docs/notes/progress.md"), "docs/notes/progress.md");
+  assert.equal(normalizeHandoffTargetPath("././docs\\notes\\progress.md"), "docs/notes/progress.md");
+  assert.equal(normalizeHandoffTargetPath("  CHANGELOG.md  "), "CHANGELOG.md");
+  assert.equal(normalizeHandoffTargetPath(".env.example"), ".env.example");
+  assert.equal(normalizeHandoffTargetPath(".env.sample"), ".env.sample");
+
+  const allVarsTemplate = ALLOWED_HANDOFF_TEMPLATE_VARS.map((v) => `{{${v}}}`).join("\n");
+  const exactMarker = "  <!-- GUILD:HANDOFF -->  ";
+  const manifestRes = validateManifest(
+    minimalManifest({
+      handoffHooks: [
+        {
+          name: "  progress-log  ",
+          path: "./docs\\notes\\progress.md",
+          mode: "prepend_after_marker",
+          marker: exactMarker,
+          template: `\n${allVarsTemplate}\n`,
+        },
+        {
+          path: "CHANGELOG.md",
+          mode: "append",
+          template: "## {{date}} #{{issue_number}}\n",
+          createIfMissing: true,
+        },
+      ],
+    })
+  );
+
+  assert.equal(manifestRes.ok, true, JSON.stringify(manifestRes.errors));
+  assert.deepEqual(manifestRes.value.protectedPaths, DEFAULT_PROTECTED_PATHS);
+  assert.deepEqual(manifestRes.value.handoffHooks, [
+    {
+      name: "progress-log",
+      path: "docs/notes/progress.md",
+      mode: "prepend_after_marker",
+      marker: exactMarker,
+      template: `\n${allVarsTemplate}\n`,
+      createIfMissing: false,
+    },
+    {
+      name: "CHANGELOG.md",
+      path: "CHANGELOG.md",
+      mode: "append",
+      template: "## {{date}} #{{issue_number}}\n",
+      createIfMissing: true,
+    },
+  ]);
+  assert.equal(Object.hasOwn(manifestRes.value.handoffHooks[1], "marker"), false);
+
+  // Verify default [] and configured handoffHooks both surface through resolveConfig
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "guild-handoff-cfg-"));
+  try {
+    const reposDir = path.join(tmpDir, "repos");
+    fs.mkdirSync(reposDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(reposDir, "no-hooks.json"),
+      JSON.stringify(minimalManifest({ name: "no-hooks" })),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(reposDir, "with-hooks.json"),
+      JSON.stringify(
+        minimalManifest({
+          name: "with-hooks",
+          handoffHooks: [
+            {
+              path: "./docs\\notes\\progress.md",
+              mode: "append",
+              template: "- #{{issue_number}} {{issue_title}}\n",
+              createIfMissing: true,
+            },
+          ],
+        })
+      ),
+      "utf8"
+    );
+
+    const noHooksCfg = resolveConfig({ guildRoot: tmpDir, repoArg: "no-hooks" });
+    assert.deepEqual(noHooksCfg.manifest.handoffHooks, []);
+    assert.deepEqual(noHooksCfg.effective.handoffHooks, []);
+
+    const withHooksCfg = resolveConfig({ guildRoot: tmpDir, repoArg: "with-hooks" });
+    assert.deepEqual(withHooksCfg.manifest.handoffHooks, [
+      {
+        name: "docs/notes/progress.md",
+        path: "docs/notes/progress.md",
+        mode: "append",
+        template: "- #{{issue_number}} {{issue_title}}\n",
+        createIfMissing: true,
+      },
+    ]);
+    assert.deepEqual(withHooksCfg.effective.handoffHooks, withHooksCfg.manifest.handoffHooks);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("validateManifest rejects invalid handoffHooks schemas and unsafe target paths with exact JSONPath errors", () => {
+  const nonArray = validateManifest(minimalManifest({ handoffHooks: "docs/notes/progress.md" }));
+  assert.equal(nonArray.ok, false);
+  assert.equal(nonArray.code, "SCHEMA_VIOLATION");
+  assert.deepEqual(nonArray.errors, [{ path: "$.handoffHooks", message: "must be an array" }]);
+
+  const badEntries = validateManifest(
+    minimalManifest({
+      handoffHooks: [
+        "not-an-object",
+        {
+          name: "   ",
+          path: "docs/notes/progress.md",
+          mode: "replace",
+          template: "   ",
+          createIfMissing: "yes",
+          extraKey: true,
+        },
+        {
+          path: "docs/notes/progress.md",
+          mode: "prepend_after_marker",
+          marker: "   ",
+          template: "{{unknown_var}} and {{ issue_number }} and {{unknown_var}}",
+          createIfMissing: true,
+        },
+        {
+          path: "CHANGELOG.md",
+          mode: "append",
+          marker: "<!-- NOT ALLOWED -->",
+          template: "ok {{date}}",
+        },
+      ],
+    })
+  );
+  assert.equal(badEntries.ok, false);
+  assert.equal(badEntries.code, "SCHEMA_VIOLATION");
+
+  const byPath = new Map(badEntries.errors.map((e) => [e.path, e.message]));
+  assert.equal(byPath.get("$.handoffHooks[0]"), "must be an object");
+  assert.ok(byPath.has("$.handoffHooks[1].extraKey"));
+  assert.ok(byPath.has("$.handoffHooks[1].name"));
+  assert.ok(byPath.has("$.handoffHooks[1].mode"));
+  assert.ok(byPath.has("$.handoffHooks[1].template"));
+  assert.ok(byPath.has("$.handoffHooks[1].createIfMissing"));
+  assert.ok(byPath.has("$.handoffHooks[2].marker"));
+  assert.ok(byPath.has("$.handoffHooks[2].createIfMissing"));
+  const tplMsg = byPath.get("$.handoffHooks[2].template");
+  assert.ok(tplMsg && tplMsg.includes("{{unknown_var}}"), `Expected {{unknown_var}} in: ${tplMsg}`);
+  assert.ok(
+    tplMsg && tplMsg.includes("{{ issue_number }}"),
+    `Expected {{ issue_number }} in: ${tplMsg}`
+  );
+  assert.ok(byPath.has("$.handoffHooks[3].marker"));
+
+  const unsafePaths = [
+    undefined,
+    123,
+    "",
+    "   ",
+    "docs/\0progress.md",
+    "/etc/passwd",
+    "\\docs\\progress.md",
+    "C:/docs/progress.md",
+    "D:progress.md",
+    ".",
+    "./",
+    "././",
+    "docs/./notes/progress.md",
+    "../outside.md",
+    "docs/../progress.md",
+    "docs//progress.md",
+    "docs/notes/",
+    "docs/*.md",
+    "docs/progress?.md",
+    ".git",
+    ".git/config",
+    ".GIT/hooks/pre-commit",
+    "./.git/HEAD",
+    ".env",
+    ".env.local",
+    "config/.env.prod",
+    "keys/app.pem",
+    "certs/server.key",
+  ];
+
+  for (const badPath of unsafePaths) {
+    assert.throws(
+      () => normalizeHandoffTargetPath(badPath),
+      Error,
+      `Expected normalizeHandoffTargetPath(${JSON.stringify(badPath)}) to throw`
+    );
+  }
+
+  const badPathsRes = validateManifest(
+    minimalManifest({
+      handoffHooks: unsafePaths.map((p) => ({
+        path: p,
+        mode: "append",
+        template: "{{date}}",
+      })),
+    })
+  );
+  assert.equal(badPathsRes.ok, false);
+  assert.equal(badPathsRes.code, "SCHEMA_VIOLATION");
+  assert.equal(badPathsRes.errors.length, unsafePaths.length);
+  for (let i = 0; i < unsafePaths.length; i += 1) {
+    assert.equal(badPathsRes.errors[i].path, `$.handoffHooks[${i}].path`);
+  }
+});
+
+test("getEffectiveProtectedPaths deduplicates, preserves immutability, and blocks wave plans targeting handoff targets", () => {
+  assert.deepEqual(getEffectiveProtectedPaths(null), []);
+  assert.deepEqual(getEffectiveProtectedPaths({}), []);
+
+  const manifestCovered = {
+    protectedPaths: ["scripts/**", "docs/notes/**"],
+    handoffHooks: [
+      { path: "docs/notes/progress.md", mode: "append", template: "{{date}}" },
+      { path: "docs/Notes/Progress.md", mode: "append", template: "{{date}}" },
+    ],
+  };
+  const coveredResult = getEffectiveProtectedPaths(manifestCovered);
+  assert.deepEqual(coveredResult, ["scripts/**", "docs/notes/**"]);
+  assert.notEqual(coveredResult, manifestCovered.protectedPaths);
+
+  const originalProtected = [...DEFAULT_PROTECTED_PATHS];
+  const manifestRes = validateManifest(
+    minimalManifest({
+      protectedPaths: originalProtected,
+      handoffHooks: [
+        {
+          path: "./docs\\notes\\progress.md",
+          mode: "prepend_after_marker",
+          marker: "<!-- GUILD:HANDOFF -->",
+          template: "## {{date}}\n",
+        },
+        {
+          path: "docs/notes/PROGRESS.md",
+          mode: "append",
+          template: "## {{date}}\n",
+        },
+        {
+          path: "CHANGELOG.md",
+          mode: "append",
+          template: "## {{date}}\n",
+        },
+      ],
+    })
+  );
+  assert.equal(manifestRes.ok, true);
+
+  const effectiveProtected = getEffectiveProtectedPaths(manifestRes.value);
+  assert.deepEqual(effectiveProtected, [
+    ...DEFAULT_PROTECTED_PATHS,
+    "docs/notes/progress.md",
+    "CHANGELOG.md",
+  ]);
+  assert.deepEqual(manifestRes.value.protectedPaths, DEFAULT_PROTECTED_PATHS);
+  assert.notEqual(effectiveProtected, manifestRes.value.protectedPaths);
+
+  // Wave planner must statically reject a worker claiming docs/notes/** or docs/notes/progress.md
+  const blockedPlan = validateWavePlan(
+    {
+      mode: "waves",
+      rationale: "Attempt to claim handoff-log subtree.",
+      waves: [
+        {
+          index: 1,
+          name: "docs-update",
+          kind: "foundation",
+          tasks: [
+            {
+              id: "edit-notes",
+              title: "Edit notes",
+              instructions: "Update notes.",
+              ownedPaths: ["docs/notes/**", "CHANGELOG.md"],
+            },
+          ],
+        },
+      ],
+    },
+    { protectedPaths: effectiveProtected }
+  );
+  assert.equal(blockedPlan.ok, false);
+  assert.equal(blockedPlan.code, "SCHEMA_VIOLATION");
+  assert.ok(
+    blockedPlan.errors.some(
+      (e) =>
+        e.path === "$.waves[0].tasks[0].ownedPaths[0]" &&
+        e.message.includes("docs/notes/progress.md")
+    )
+  );
+  assert.ok(
+    blockedPlan.errors.some(
+      (e) =>
+        e.path === "$.waves[0].tasks[0].ownedPaths[1]" &&
+        e.message.includes("CHANGELOG.md")
+    )
+  );
+
+  // Unrelated paths in the same directory remain allowed when only the hook target is protected
+  const allowedPlan = validateWavePlan(
+    {
+      mode: "waves",
+      rationale: "Update unrelated doc and code.",
+      waves: [
+        {
+          index: 1,
+          name: "safe-edit",
+          kind: "foundation",
+          tasks: [
+            {
+              id: "edit-safe",
+              title: "Safe edit",
+              instructions: "Update unrelated files.",
+              ownedPaths: ["docs/notes/other.md", "src/core/validators.mjs"],
+            },
+          ],
+        },
+      ],
+    },
+    { protectedPaths: effectiveProtected }
+  );
+  assert.equal(allowedPlan.ok, true, JSON.stringify(allowedPlan.errors));
 });

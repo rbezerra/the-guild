@@ -25,6 +25,7 @@ const ARTIFACT_EXACT_FILES = new Set([
   "goldfish-summary.md",
   "spec-diff.patch",
   "design-diff.patch",
+  "handoff-hooks.patch",
   "pr-body.md",
   "context-pack.md",
 ]);
@@ -1249,6 +1250,9 @@ export function discoverQuestArtifacts(questDir, state = {}, secretValues = []) 
     } else if (name === "pr-body.md") {
       category = "patches";
       label = "Pull Request Body";
+    } else if (name === "handoff-hooks.patch") {
+      category = "patches";
+      label = "Handoff Hooks Patch";
     }
 
     results.push({

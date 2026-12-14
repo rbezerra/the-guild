@@ -778,6 +778,7 @@ function inferLastReachedStage(state, events) {
       case "paladin_reviewed":
         reached = isRequestChangesEvent(ev) ? "IMPLEMENTING" : "PR_PUBLISHING";
         break;
+      case "handoff_hooks_applied":
       case "pr_squashed":
       case "pr_pushed":
         reached = "PR_PUBLISHING";
@@ -1632,6 +1633,8 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
     },
     grantedRetries: extractGrantedRetriesFromViewModel(baseViewModel),
     publishing: {
+      handoffHooksApplied: false,
+      handoffHooksSha: null,
       squashedSha: null,
       pushedSha: null,
       prNumber: null,
@@ -1901,6 +1904,13 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
           syntheticState.state = "PR_PUBLISHING";
         }
         syntheticState.interruptedState = null;
+        break;
+      }
+
+      case "handoff_hooks_applied": {
+        syntheticState.state = "PR_PUBLISHING";
+        syntheticState.publishing.handoffHooksApplied = true;
+        syntheticState.publishing.handoffHooksSha = ev.gitShaAfter ?? ev.gitSha ?? null;
         break;
       }
 

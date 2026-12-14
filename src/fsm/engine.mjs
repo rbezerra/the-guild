@@ -22,9 +22,12 @@ import {
   archiveAndRollback,
   assertBranchAvailable,
   assertCleanWorkingTree,
+  auditWriteChanges,
   checkBaseSync,
   checkoutFeatureBranch,
+  createHandoffHookCommit,
   createSquashedCommit,
+  detectUnpersistedHandoffCommit,
   detectUnpersistedSquash,
   detectUnpersistedWaveCheckpoint,
   diffFilesNoIndex,
@@ -41,6 +44,11 @@ import {
   writeRangePatch,
 } from "../core/git.mjs";
 import * as defaultGithub from "../core/github.mjs";
+import {
+  buildHandoffTemplateContext,
+  executeHandoffHooks,
+  extractSpecOverview,
+} from "../core/handoff-hooks.mjs";
 import {
   buildAgentEnv,
   createAdapterExec,
@@ -70,7 +78,11 @@ import {
   recordTokenUsageInState,
   summarizeTokenUsage,
 } from "../core/usage.mjs";
-import { extractFirstH1Heading, findUnresolvedCheckpoints } from "../core/validators.mjs";
+import {
+  extractFirstH1Heading,
+  findUnresolvedCheckpoints,
+  getEffectiveProtectedPaths,
+} from "../core/validators.mjs";
 import { runArtificerAttempt } from "../roles/artificer.mjs";
 import { runIllusionistDesign } from "../roles/illusionist.mjs";
 import { runPaladinReview } from "../roles/paladin.mjs";
@@ -424,13 +436,72 @@ function reconstructFeedback(questDir, state, { prevState = null } = {}) {
   return { feedback: "", hasCodeFeedback: false };
 }
 
-function extractSpecOverview(specContent) {
-  const lines = String(specContent || "")
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .filter((l) => l.trim().length > 0);
-  const excerpt = lines.slice(0, 20).join("\n");
-  return excerpt.length > 1500 ? `${excerpt.slice(0, 1500)}\n...[truncated]` : excerpt;
+function ensurePublishingState(state) {
+  const existing =
+    state.publishing && typeof state.publishing === "object" ? state.publishing : {};
+  state.publishing = {
+    handoffHooksApplied: Boolean(existing.handoffHooksApplied),
+    handoffHooksSha: existing.handoffHooksSha ?? null,
+    squashedSha: existing.squashedSha ?? null,
+    pushedSha: existing.pushedSha ?? null,
+    prNumber: existing.prNumber ?? null,
+    prUrl: existing.prUrl ?? null,
+  };
+  return state.publishing;
+}
+
+async function adoptUnpersistedHandoffCommitIfPresent({
+  repoPath,
+  questDir,
+  state,
+  gitOpts,
+  persistState,
+  recordEvent,
+}) {
+  if (state.publishing.handoffHooksApplied) {
+    return null;
+  }
+  const adoptedHookSha = await detectUnpersistedHandoffCommit(
+    repoPath,
+    state.lastCheckpointSha,
+    gitOpts
+  );
+  if (!adoptedHookSha) {
+    return null;
+  }
+
+  const prevSha = state.lastCheckpointSha;
+  const patchRelPath = "artifacts/handoff-hooks.patch";
+  const patchAbsPath = path.join(questDir, patchRelPath);
+  await writeRangePatch(repoPath, prevSha, adoptedHookSha, patchAbsPath, gitOpts);
+  const filesChanged = await listChangedFiles(repoPath, prevSha, adoptedHookSha, gitOpts);
+  const patchSha256 = computeSha256(patchAbsPath);
+
+  state.lastCheckpointSha = adoptedHookSha;
+  state.publishing.handoffHooksApplied = true;
+  state.publishing.handoffHooksSha = adoptedHookSha;
+  await persistState(state);
+  await recordEvent({
+    questId: state.questId,
+    eventType: "handoff_hooks_applied",
+    fromState: "PR_PUBLISHING",
+    toState: "PR_PUBLISHING",
+    actor: "guild",
+    adapter: null,
+    status: "ok",
+    filesChanged,
+    gitShaBefore: prevSha,
+    gitShaAfter: adoptedHookSha,
+    summary: `Adopted unpersisted handoff hooks commit ${adoptedHookSha.slice(0, 7)}`,
+    artifactRefs: [
+      {
+        name: "handoff_hooks_patch",
+        path: patchRelPath,
+        sha256: patchSha256,
+      },
+    ],
+  });
+  return adoptedHookSha;
 }
 
 function buildPrBody({ questDir, state, gauntletReport, modifiedTests, secretValues }) {
@@ -1451,6 +1522,7 @@ async function runExecutionLoop({
     }
 
     if (state.state === "PR_PUBLISHING") {
+      ensurePublishingState(state);
       const currentBranch = await getCurrentBranch(repoPath, gitOpts);
       if (currentBranch !== state.branchName) {
         throw createCodeError(
@@ -1460,7 +1532,7 @@ async function runExecutionLoop({
       }
 
       let headSha = await getHeadSha(repoPath, gitOpts);
-      if (state.publishing?.squashedSha) {
+      if (state.publishing.squashedSha) {
         if (headSha !== state.publishing.squashedSha) {
           throw createCodeError(
             `PR publishing expected HEAD ${state.publishing.squashedSha}, found ${headSha}.`,
@@ -1468,33 +1540,330 @@ async function runExecutionLoop({
           );
         }
       } else if (headSha !== state.lastCheckpointSha) {
-        const adopted = await detectUnpersistedSquash(
+        const adoptedHookSha = await adoptUnpersistedHandoffCommitIfPresent({
           repoPath,
-          state.baseSha,
-          state.lastCheckpointSha,
-          gitOpts
+          questDir,
+          state,
+          gitOpts,
+          persistState,
+          recordEvent,
+        });
+        if (adoptedHookSha) {
+          headSha = adoptedHookSha;
+        }
+
+        if (headSha !== state.lastCheckpointSha) {
+          const adopted = await detectUnpersistedSquash(
+            repoPath,
+            state.baseSha,
+            state.lastCheckpointSha,
+            gitOpts
+          );
+          if (adopted) {
+            state.publishing.squashedSha = adopted;
+            await persistState(state);
+            await recordEvent({
+              questId: state.questId,
+              eventType: "pr_squashed",
+              fromState: "PR_PUBLISHING",
+              toState: "PR_PUBLISHING",
+              actor: "guild",
+              adapter: null,
+              status: "ok",
+              gitShaBefore: state.lastCheckpointSha,
+              gitShaAfter: adopted,
+              summary: `Adopted unpersisted squashed commit ${adopted.slice(0, 7)}`,
+            });
+            headSha = adopted;
+          } else {
+            throw createCodeError(
+              `PR publishing expected HEAD ${state.lastCheckpointSha}, found ${headSha}.`,
+              "HEAD_MISMATCH"
+            );
+          }
+        }
+      }
+
+      if (
+        !state.publishing.squashedSha &&
+        !state.publishing.handoffHooksApplied &&
+        Array.isArray(manifest.handoffHooks) &&
+        manifest.handoffHooks.length > 0
+      ) {
+        const hooksStart = Date.now();
+        safeNotify(
+          onProgress,
+          {
+            type: "step_started",
+            persona: "guild",
+            stage: "PR_PUBLISHING",
+            step: "handoff_hooks",
+            label: "Applying declarative handoff hooks",
+            detail: `${manifest.handoffHooks.length} hook(s)`,
+          },
+          secretValues
         );
-        if (adopted) {
-          state.publishing.squashedSha = adopted;
+
+        const preHookSha = state.lastCheckpointSha;
+        let preIgnoredSet = new Set();
+        let preIgnoredSnapshotted = false;
+        let hooksWritten = false;
+
+        try {
+          preIgnoredSet = await snapshotIgnoredFiles(repoPath, gitOpts);
+          preIgnoredSnapshotted = true;
+          await assertCleanWorkingTree(repoPath, gitOpts);
+
+          const gauntletReport =
+            lastGauntletReport ?? readLatestJsonArtifact(questDir, "gauntlet-report-");
+          const changedFiles = await listChangedFiles(
+            repoPath,
+            state.baseSha,
+            preHookSha,
+            gitOpts
+          );
+          const modifiedTests = await listModifiedPreexistingTests(
+            repoPath,
+            state.baseSha,
+            preHookSha,
+            manifest.testFilePatterns,
+            gitOpts
+          );
+          const context = buildHandoffTemplateContext({
+            questDir,
+            state,
+            gauntletReport,
+            changedFiles,
+            modifiedTests,
+          });
+
+          const hookResult = executeHandoffHooks({
+            repoPath,
+            hooks: manifest.handoffHooks,
+            context,
+            secretValues,
+          });
+          hooksWritten =
+            Array.isArray(hookResult.changedPaths) && hookResult.changedPaths.length > 0;
+
+          const hookAudit = await auditWriteChanges(
+            repoPath,
+            state.baseSha,
+            preHookSha,
+            getEffectiveProtectedPaths(manifest),
+            manifest.testFilePatterns,
+            preIgnoredSet,
+            {
+              ...gitOpts,
+              ownedPaths: hookResult.targetPaths,
+              allowedProtectedPaths: hookResult.targetPaths,
+              allowZeroDiff: true,
+            }
+          );
+
+          const keyFn = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+          const auditedSet = new Set((hookAudit.filesChanged ?? []).map(keyFn));
+          const ignoredTargets = hookResult.changedPaths.filter(
+            (p) => !auditedSet.has(keyFn(p))
+          );
+          if (
+            hookResult.changedPaths.length > 0 &&
+            (hookAudit.zeroDiff || ignoredTargets.length > 0)
+          ) {
+            const targetList =
+              ignoredTargets.length > 0
+                ? ignoredTargets.join(", ")
+                : hookResult.changedPaths.join(", ");
+            throw createCodeError(
+              `Handoff hook target path(s) matched .gitignore and would not be committed: ${targetList}`,
+              "HANDOFF_TARGET_IGNORED",
+              { files: ignoredTargets.length > 0 ? ignoredTargets : hookResult.changedPaths }
+            );
+          }
+
+          if (hookResult.changedPaths.length === 0 && hookAudit.zeroDiff) {
+            state.publishing.handoffHooksApplied = true;
+            state.publishing.handoffHooksSha = preHookSha;
+            await persistState(state);
+            await recordEvent({
+              questId: state.questId,
+              eventType: "handoff_hooks_applied",
+              fromState: "PR_PUBLISHING",
+              toState: "PR_PUBLISHING",
+              actor: "guild",
+              adapter: null,
+              status: "noop",
+              durationMs: Date.now() - hooksStart,
+              filesChanged: [],
+              gitShaBefore: preHookSha,
+              gitShaAfter: preHookSha,
+              summary: "Handoff hooks produced no file changes",
+              artifactRefs: [],
+            });
+          } else {
+            const patchRelPath = "artifacts/handoff-hooks.patch";
+            const patchAbsPath = path.join(questDir, patchRelPath);
+            const { sha: hookSha } = await createHandoffHookCommit(
+              repoPath,
+              patchAbsPath,
+              gitOpts
+            );
+            const patchSha256 = computeSha256(patchAbsPath);
+            state.lastCheckpointSha = hookSha;
+            state.publishing.handoffHooksApplied = true;
+            state.publishing.handoffHooksSha = hookSha;
+            headSha = hookSha;
+            await persistState(state);
+            await recordEvent({
+              questId: state.questId,
+              eventType: "handoff_hooks_applied",
+              fromState: "PR_PUBLISHING",
+              toState: "PR_PUBLISHING",
+              actor: "guild",
+              adapter: null,
+              status: "ok",
+              durationMs: Date.now() - hooksStart,
+              filesChanged: hookAudit.filesChanged,
+              gitShaBefore: preHookSha,
+              gitShaAfter: hookSha,
+              summary: `Applied ${hookResult.results.length} handoff hook(s) (${hookAudit.filesChanged.join(", ")})`,
+              artifactRefs: [
+                {
+                  name: "handoff_hooks_patch",
+                  path: patchRelPath,
+                  sha256: patchSha256,
+                },
+              ],
+            });
+          }
+
+          safeNotify(
+            onProgress,
+            {
+              type: "step_completed",
+              persona: "guild",
+              stage: "PR_PUBLISHING",
+              step: "handoff_hooks",
+              label:
+                hookResult.changedPaths.length === 0 && hookAudit.zeroDiff
+                  ? "Handoff hooks produced no changes"
+                  : `Applied handoff hooks (${state.publishing.handoffHooksSha.slice(0, 7)})`,
+              durationMs: Date.now() - hooksStart,
+            },
+            secretValues
+          );
+        } catch (err) {
+          let needsRollback = hooksWritten || err?.code === "HANDOFF_TARGET_IGNORED";
+          if (!needsRollback) {
+            try {
+              await assertCleanWorkingTree(repoPath, gitOpts);
+            } catch (cleanErr) {
+              if (cleanErr?.code === "DIRTY_WORKING_TREE") {
+                needsRollback = true;
+              }
+            }
+          }
+          if (!needsRollback && preIgnoredSnapshotted) {
+            try {
+              const postIgnoredSet = await snapshotIgnoredFiles(repoPath, gitOpts);
+              const keyFn = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+              const preIgnoredNorm = new Set([...preIgnoredSet].map(keyFn));
+              for (const p of postIgnoredSet) {
+                if (!preIgnoredNorm.has(keyFn(p))) {
+                  needsRollback = true;
+                  break;
+                }
+              }
+            } catch {
+              // Best-effort ignored-file check
+            }
+          }
+          if (!needsRollback) {
+            try {
+              const currentHead = await getHeadSha(repoPath, gitOpts);
+              if (currentHead !== preHookSha) {
+                needsRollback = true;
+              }
+            } catch {
+              // Best-effort HEAD check
+            }
+          }
+
+          let rolledBack = false;
+          const candidateArchiveDir = path.join(
+            questDir,
+            "artifacts",
+            `aborted-PR_PUBLISHING-hooks-${Date.now()}`
+          );
+          if (needsRollback) {
+            await archiveAndRollback(
+              repoPath,
+              preHookSha,
+              candidateArchiveDir,
+              preIgnoredSet,
+              gitOpts
+            );
+            rolledBack = true;
+          }
+
+          const rawReason = err?.message || "Failed to apply declarative handoff hooks";
+          const reason = redact(
+            err?.code && !rawReason.includes(err.code) ? `[${err.code}] ${rawReason}` : rawReason,
+            secretValues
+          );
+          safeNotify(
+            onProgress,
+            {
+              type: "step_failed",
+              persona: "guild",
+              stage: "PR_PUBLISHING",
+              step: "handoff_hooks",
+              label: "Apply handoff hooks",
+              summary: reason,
+              durationMs: Date.now() - hooksStart,
+            },
+            secretValues
+          );
+          state.interruptedState = "PR_PUBLISHING";
+          state.state = "BLOCKED_DM";
+          state.escalation = {
+            reason,
+            failedState: "PR_PUBLISHING",
+            summary: reason,
+            archiveDir: rolledBack ? candidateArchiveDir : null,
+            occurredAt: new Date().toISOString(),
+          };
           await persistState(state);
           await recordEvent({
             questId: state.questId,
-            eventType: "pr_squashed",
+            eventType: "quest_blocked",
             fromState: "PR_PUBLISHING",
-            toState: "PR_PUBLISHING",
+            toState: "BLOCKED_DM",
             actor: "guild",
             adapter: null,
-            status: "ok",
-            gitShaBefore: state.lastCheckpointSha,
-            gitShaAfter: adopted,
-            summary: `Adopted unpersisted squashed commit ${adopted.slice(0, 7)}`,
+            status: "fail",
+            gitShaBefore: preHookSha,
+            gitShaAfter: preHookSha,
+            summary: reason,
           });
-          headSha = adopted;
-        } else {
-          throw createCodeError(
-            `PR publishing expected HEAD ${state.lastCheckpointSha}, found ${headSha}.`,
-            "HEAD_MISMATCH"
+          safeNotify(
+            onProgress,
+            {
+              type: "quest_blocked",
+              persona: "guild",
+              stage: "PR_PUBLISHING",
+              summary: reason,
+            },
+            secretValues
           );
+          return {
+            ok: false,
+            questId: state.questId,
+            questDir,
+            state,
+            pauseOrBlock: "BLOCKED_DM",
+            reason,
+          };
         }
       }
 
@@ -3571,10 +3940,11 @@ export async function resumeQuest({
     }
 
     if (resumeTarget === "PR_PUBLISHING") {
+      ensurePublishingState(state);
       let headSha = await getHeadSha(repoPath, gitOpts);
-      let rollbackTarget = state.publishing?.squashedSha || state.lastCheckpointSha;
+      let rollbackTarget = state.publishing.squashedSha || state.lastCheckpointSha;
 
-      if (state.publishing?.squashedSha) {
+      if (state.publishing.squashedSha) {
         if (headSha !== state.publishing.squashedSha) {
           throw createCodeError(
             `Cannot resume PR_PUBLISHING: expected HEAD ${state.publishing.squashedSha}, found ${headSha}.`,
@@ -3582,33 +3952,49 @@ export async function resumeQuest({
           );
         }
       } else if (headSha !== state.lastCheckpointSha) {
-        const adopted = await detectUnpersistedSquash(
+        const adoptedHookSha = await adoptUnpersistedHandoffCommitIfPresent({
           repoPath,
-          state.baseSha,
-          state.lastCheckpointSha,
-          gitOpts
-        );
-        if (!adopted) {
-          throw createCodeError(
-            `Cannot resume PR_PUBLISHING: expected HEAD ${state.lastCheckpointSha}, found ${headSha}.`,
-            "HEAD_MISMATCH"
-          );
-        }
-        state.publishing.squashedSha = adopted;
-        rollbackTarget = adopted;
-        await persistState(state);
-        await recordEvent({
-          questId,
-          eventType: "pr_squashed",
-          fromState: "PR_PUBLISHING",
-          toState: "PR_PUBLISHING",
-          actor: "guild",
-          adapter: null,
-          status: "ok",
-          gitShaBefore: state.lastCheckpointSha,
-          gitShaAfter: adopted,
-          summary: `Adopted unpersisted squashed commit ${adopted.slice(0, 7)}`,
+          questDir,
+          state,
+          gitOpts,
+          persistState,
+          recordEvent,
         });
+        if (adoptedHookSha) {
+          rollbackTarget = adoptedHookSha;
+          headSha = adoptedHookSha;
+        }
+
+        if (headSha !== state.lastCheckpointSha) {
+          const adopted = await detectUnpersistedSquash(
+            repoPath,
+            state.baseSha,
+            state.lastCheckpointSha,
+            gitOpts
+          );
+          if (!adopted) {
+            throw createCodeError(
+              `Cannot resume PR_PUBLISHING: expected HEAD ${state.lastCheckpointSha}, found ${headSha}.`,
+              "HEAD_MISMATCH"
+            );
+          }
+          state.publishing.squashedSha = adopted;
+          rollbackTarget = adopted;
+          headSha = adopted;
+          await persistState(state);
+          await recordEvent({
+            questId,
+            eventType: "pr_squashed",
+            fromState: "PR_PUBLISHING",
+            toState: "PR_PUBLISHING",
+            actor: "guild",
+            adapter: null,
+            status: "ok",
+            gitShaBefore: state.lastCheckpointSha,
+            gitShaAfter: adopted,
+            summary: `Adopted unpersisted squashed commit ${adopted.slice(0, 7)}`,
+          });
+        }
       }
 
       try {

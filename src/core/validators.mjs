@@ -68,8 +68,34 @@ export const ALLOWED_ROLE_OVERRIDE_KEYS = Object.freeze([
   "bard",
 ]);
 
+export const ALLOWED_HANDOFF_HOOK_MODES = Object.freeze([
+  "prepend_after_marker",
+  "append",
+]);
+
+export const HANDOFF_PLACEHOLDER_RE = /\{\{([^}]+)\}\}/g;
+
+export const ALLOWED_HANDOFF_TEMPLATE_VARS = Object.freeze([
+  "quest_id",
+  "issue_number",
+  "issue_title",
+  "issue_url",
+  "branch_name",
+  "pr_title",
+  "pr_summary",
+  "gauntlet_verdict",
+  "gauntlet_results",
+  "changed_files",
+  "modified_tests",
+  "date",
+  "timestamp",
+]);
+
 const ALLOWED_LENS_SET = new Set(ALLOWED_LENSES);
 const ALLOWED_ROLE_OVERRIDE_SET = new Set(ALLOWED_ROLE_OVERRIDE_KEYS);
+const ALLOWED_HANDOFF_HOOK_MODE_SET = new Set(ALLOWED_HANDOFF_HOOK_MODES);
+const ALLOWED_HANDOFF_TEMPLATE_VAR_SET = new Set(ALLOWED_HANDOFF_TEMPLATE_VARS);
+const HANDOFF_HOOK_KEYS = new Set(["name", "path", "mode", "marker", "template", "createIfMissing"]);
 const MANIFEST_ARTIFICER_PARALLEL_KEYS = new Set(Object.keys(DEFAULT_ARTIFICER_PARALLEL));
 const LOCAL_ARTIFICER_PARALLEL_KEYS = new Set(["enabled", "maxWorkers"]);
 const ROLE_OVERRIDE_ENTRY_KEYS = new Set(["model", "effort"]);
@@ -95,6 +121,79 @@ function isNonEmptyString(value) {
 
 function isNonEmptyArgvString(value) {
   return typeof value === "string" && value.length > 0;
+}
+
+/**
+ * Returns true if `relPath` targets a forbidden secret file (`.env*` other than
+ * `.env.example` / `.env.sample`, `*.pem`, or `*.key`).
+ */
+export function isForbiddenSecretFile(relPath) {
+  const base = String(relPath ?? "").replace(/\\/g, "/").split("/").pop().toLowerCase();
+  if (base === ".env.example" || base === ".env.sample") {
+    return false;
+  }
+  if (base.startsWith(".env")) {
+    return true;
+  }
+  if (base.endsWith(".pem") || base.endsWith(".key")) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validate and normalize a repo-relative file path for a declarative handoff hook.
+ * Enforces exact repo-relative file semantics (no leading slash, drive prefix, traversal,
+ * directory suffix, glob wildcards, `.git` metadata, or forbidden secret files).
+ */
+export function normalizeHandoffTargetPath(rawPath) {
+  if (typeof rawPath !== "string") {
+    throw new Error("handoff hook path must be a non-empty string");
+  }
+  if (rawPath.includes("\0")) {
+    throw new Error("handoff hook path must not contain NUL bytes");
+  }
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    throw new Error("handoff hook path must be a non-empty string");
+  }
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+    throw new Error(`handoff hook path "${rawPath}" must be repo-relative (no leading slash)`);
+  }
+  if (/^[a-zA-Z]:/.test(trimmed)) {
+    throw new Error(`handoff hook path "${rawPath}" must not include a Windows drive prefix`);
+  }
+
+  let posix = trimmed.replace(/\\/g, "/");
+  while (posix.startsWith("./")) {
+    posix = posix.slice(2);
+  }
+  if (posix.length === 0 || posix.endsWith("/")) {
+    throw new Error(`handoff hook path "${rawPath}" must target a file, not a directory`);
+  }
+  if (hasGlobWildcard(posix)) {
+    throw new Error(`handoff hook path "${rawPath}" must be an exact file path without glob wildcards`);
+  }
+
+  const segments = posix.split("/");
+  for (const seg of segments) {
+    if (seg.length === 0) {
+      throw new Error(`handoff hook path "${rawPath}" must not contain empty path segments`);
+    }
+    if (seg === "." || seg === "..") {
+      throw new Error(`handoff hook path "${rawPath}" must not contain '.' or '..' traversal segments`);
+    }
+  }
+  if (segments[0].toLowerCase() === ".git") {
+    throw new Error(`handoff hook path "${rawPath}" must not target .git metadata`);
+  }
+
+  const normalized = segments.join("/");
+  if (isForbiddenSecretFile(normalized)) {
+    throw new Error(`handoff hook path "${rawPath}" must not target a forbidden secret file`);
+  }
+
+  return normalized;
 }
 
 function schemaFailure(errors) {
@@ -329,6 +428,110 @@ export function validateManifest(obj) {
     }
   }
 
+  const handoffHooks = [];
+  if (obj.handoffHooks !== undefined) {
+    if (!Array.isArray(obj.handoffHooks)) {
+      errors.push({ path: "$.handoffHooks", message: "must be an array" });
+    } else {
+      for (let i = 0; i < obj.handoffHooks.length; i += 1) {
+        const entry = obj.handoffHooks[i];
+        const entryPath = `$.handoffHooks[${i}]`;
+        if (!isPlainObject(entry)) {
+          errors.push({ path: entryPath, message: "must be an object" });
+          continue;
+        }
+
+        for (const key of Object.keys(entry)) {
+          if (!HANDOFF_HOOK_KEYS.has(key)) {
+            errors.push({
+              path: `${entryPath}.${key}`,
+              message: `unknown property '${key}'`,
+            });
+          }
+        }
+
+        if (entry.name !== undefined && !isNonEmptyString(entry.name)) {
+          errors.push({ path: `${entryPath}.name`, message: "must be a non-empty string" });
+        }
+
+        let normalizedPath = "";
+        try {
+          normalizedPath = normalizeHandoffTargetPath(entry.path);
+        } catch (err) {
+          errors.push({ path: `${entryPath}.path`, message: err.message });
+        }
+
+        if (typeof entry.mode !== "string" || !ALLOWED_HANDOFF_HOOK_MODE_SET.has(entry.mode)) {
+          errors.push({
+            path: `${entryPath}.mode`,
+            message: `must be one of: ${ALLOWED_HANDOFF_HOOK_MODES.join(", ")}`,
+          });
+        } else if (entry.mode === "prepend_after_marker") {
+          if (!isNonEmptyString(entry.marker)) {
+            errors.push({
+              path: `${entryPath}.marker`,
+              message: "must be a non-empty string when mode is 'prepend_after_marker'",
+            });
+          }
+        } else if (entry.mode === "append") {
+          if (entry.marker !== undefined) {
+            errors.push({
+              path: `${entryPath}.marker`,
+              message: "must not be provided when mode is 'append'",
+            });
+          }
+        }
+
+        if (!isNonEmptyString(entry.template)) {
+          errors.push({ path: `${entryPath}.template`, message: "must be a non-empty string" });
+        } else {
+          const invalidPlaceholders = [];
+          const seenInvalid = new Set();
+          const placeholderRe = new RegExp(HANDOFF_PLACEHOLDER_RE.source, HANDOFF_PLACEHOLDER_RE.flags);
+          for (const match of entry.template.matchAll(placeholderRe)) {
+            const token = match[1];
+            if (!ALLOWED_HANDOFF_TEMPLATE_VAR_SET.has(token) && !seenInvalid.has(token)) {
+              seenInvalid.add(token);
+              invalidPlaceholders.push(`{{${token}}}`);
+            }
+          }
+          if (invalidPlaceholders.length > 0) {
+            errors.push({
+              path: `${entryPath}.template`,
+              message: `contains invalid placeholder(s): ${invalidPlaceholders.join(", ")}; allowed: ${ALLOWED_HANDOFF_TEMPLATE_VARS.join(", ")}`,
+            });
+          }
+        }
+
+        let createIfMissing = false;
+        if (entry.createIfMissing !== undefined) {
+          if (typeof entry.createIfMissing !== "boolean") {
+            errors.push({ path: `${entryPath}.createIfMissing`, message: "must be a boolean" });
+          } else if (entry.createIfMissing === true && entry.mode === "prepend_after_marker") {
+            errors.push({
+              path: `${entryPath}.createIfMissing`,
+              message: "cannot be true when mode is 'prepend_after_marker'",
+            });
+          } else {
+            createIfMissing = entry.createIfMissing;
+          }
+        }
+
+        handoffHooks.push({
+          name:
+            typeof entry.name === "string" && entry.name.trim().length > 0
+              ? entry.name.trim()
+              : normalizedPath,
+          path: normalizedPath,
+          mode: entry.mode,
+          ...(entry.mode === "prepend_after_marker" ? { marker: entry.marker } : {}),
+          template: entry.template,
+          createIfMissing,
+        });
+      }
+    }
+  }
+
   const normalizedGauntlet = { commands: [] };
   if (!isPlainObject(obj.gauntlet)) {
     errors.push({ path: "$.gauntlet", message: "must be an object" });
@@ -409,6 +612,7 @@ export function validateManifest(obj) {
       retryLimits,
       timeoutsSec,
       artificerParallel,
+      handoffHooks,
       gauntlet: normalizedGauntlet,
     },
   };
@@ -1339,6 +1543,39 @@ export function matchesAnyOwnedPattern(relPath, patterns) {
     }
   }
   return false;
+}
+
+/**
+ * Returns a new array containing `manifest?.protectedPaths ?? []` followed by any
+ * normalized `hook.path` from `manifest?.handoffHooks ?? []` not already matched
+ * by an existing entry, without mutating `manifest.protectedPaths`.
+ */
+export function getEffectiveProtectedPaths(manifest) {
+  const baseProtected = Array.isArray(manifest?.protectedPaths) ? manifest.protectedPaths : [];
+  const effective = [...baseProtected];
+  const hooks = Array.isArray(manifest?.handoffHooks) ? manifest.handoffHooks : [];
+  for (const hook of hooks) {
+    if (typeof hook?.path !== "string" || hook.path.trim().length === 0) {
+      continue;
+    }
+    let hookPath;
+    try {
+      hookPath = normalizeHandoffTargetPath(hook.path);
+    } catch {
+      let fallback = hook.path.trim().replace(/\\/g, "/");
+      while (fallback.startsWith("./")) {
+        fallback = fallback.slice(2);
+      }
+      hookPath = fallback;
+    }
+    if (hookPath.length === 0) {
+      continue;
+    }
+    if (!matchesAnyOwnedPattern(hookPath, effective)) {
+      effective.push(hookPath);
+    }
+  }
+  return effective;
 }
 
 function leadingLiteralCount(segs) {

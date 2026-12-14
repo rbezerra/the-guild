@@ -5,7 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureRuntimeDirs, spawnProcess } from "./process.mjs";
 import { redact } from "./redactor.mjs";
-import { matchesAnyOwnedPattern } from "./validators.mjs";
+import { isForbiddenSecretFile, matchesAnyOwnedPattern } from "./validators.mjs";
+
+export const HANDOFF_HOOK_COMMIT_MESSAGE = "wip(guild): handoff hooks";
 
 const DEFAULT_GUILD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const DEFAULT_GIT_TIMEOUT_MS = 60000;
@@ -189,20 +191,6 @@ function isPreIgnored(entryPath, preIgnoredSet) {
     if (existing.endsWith("/") && normalized.startsWith(existing)) {
       return true;
     }
-  }
-  return false;
-}
-
-function isForbiddenSecretFile(relPath) {
-  const base = path.posix.basename(relPath.replace(/\\/g, "/")).toLowerCase();
-  if (base === ".env.example" || base === ".env.sample") {
-    return false;
-  }
-  if (base.startsWith(".env")) {
-    return true;
-  }
-  if (base.endsWith(".pem") || base.endsWith(".key")) {
-    return true;
   }
   return false;
 }
@@ -569,6 +557,16 @@ export async function auditWriteChanges(
   );
   const statusEntries = parsePorcelainStatus(statusResult.stdoutText);
 
+  const normalizedOpts = normalizeOpts(opts);
+  const normalizeExactPath = (p) =>
+    String(p).replace(/\\/g, "/").replace(/^(\.\/)+/, "").toLowerCase();
+  const allowedProtSet = new Set(
+    (Array.isArray(normalizedOpts.allowedProtectedPaths) ? normalizedOpts.allowedProtectedPaths : [])
+      .filter((p) => typeof p === "string")
+      .map(normalizeExactPath)
+      .filter((p) => p.length > 0)
+  );
+
   const protectedViolations = new Set();
   if (Array.isArray(protectedPaths) && protectedPaths.length > 0) {
     const protectedSpecs = protectedPaths.map((p) => normalizeGlobPattern(p));
@@ -595,7 +593,15 @@ export async function auditWriteChanges(
       if (entry.status === "!!" && isPreIgnored(entry.path, preIgnoredSet)) {
         continue;
       }
-      protectedViolations.add(entry.path);
+      const pathAllowed = allowedProtSet.has(normalizeExactPath(entry.path));
+      const origAllowed =
+        !entry.origPath || allowedProtSet.has(normalizeExactPath(entry.origPath));
+      if (!pathAllowed) {
+        protectedViolations.add(entry.path);
+      }
+      if (entry.origPath && !origAllowed) {
+        protectedViolations.add(entry.origPath);
+      }
     }
   }
 
@@ -650,7 +656,6 @@ export async function auditWriteChanges(
   }
   const touchedPaths = [...touchedPathSet].sort();
 
-  const normalizedOpts = normalizeOpts(opts);
   if (Array.isArray(normalizedOpts.ownedPaths) && normalizedOpts.ownedPaths.length > 0) {
     const outOfScope = touchedPaths.filter(
       (p) => !matchesAnyOwnedPattern(p, normalizedOpts.ownedPaths)
@@ -718,9 +723,11 @@ export async function createCheckpointCommit(repoPath, attemptNumber, patchOutPa
   const normalized = normalizeOpts(opts);
   const prevSha = await getHeadSha(repoPath, normalized);
   const commitMessage =
-    Number.isInteger(normalized.waveNumber) && normalized.waveNumber > 0
-      ? `wip(guild): attempt ${attemptNumber} wave ${normalized.waveNumber}`
-      : `wip(guild): attempt ${attemptNumber}`;
+    typeof normalized.commitMessage === "string" && normalized.commitMessage.trim().length > 0
+      ? normalized.commitMessage.trim()
+      : Number.isInteger(normalized.waveNumber) && normalized.waveNumber > 0
+        ? `wip(guild): attempt ${attemptNumber} wave ${normalized.waveNumber}`
+        : `wip(guild): attempt ${attemptNumber}`;
 
   await runGit(repoPath, ["add", "-A"], normalized);
   await runGit(
@@ -733,6 +740,18 @@ export async function createCheckpointCommit(repoPath, attemptNumber, patchOutPa
   await writeRangePatch(repoPath, prevSha, sha, patchOutPath, normalized);
 
   return { sha, patchPath: patchOutPath };
+}
+
+/**
+ * Stages all working-tree changes produced by declarative handoff hooks, creates an ephemeral
+ * checkpoint commit (`wip(guild): handoff hooks`) with `--no-verify`, and writes a redacted
+ * diff to `patchOutPath`.
+ */
+export async function createHandoffHookCommit(repoPath, patchOutPath, opts = {}) {
+  return createCheckpointCommit(repoPath, 0, patchOutPath, {
+    ...normalizeOpts(opts),
+    commitMessage: HANDOFF_HOOK_COMMIT_MESSAGE,
+  });
 }
 
 /**
@@ -960,6 +979,48 @@ export async function detectUnpersistedWaveCheckpoint(
   );
   const expectedSubject = `wip(guild): attempt ${attemptNumber} wave ${waveNumber}`;
   if (subjectResult.stdoutText.trim() !== expectedSubject) {
+    return null;
+  }
+
+  return headSha;
+}
+
+/**
+ * Detects an unpersisted handoff-hooks checkpoint commit on crash recovery:
+ * returns `HEAD` SHA iff `expectedLastCheckpointSha` is truthy, `HEAD !== expectedLastCheckpointSha`,
+ * `HEAD` has single parent `expectedLastCheckpointSha`, and commit subject equals
+ * `HANDOFF_HOOK_COMMIT_MESSAGE` (`wip(guild): handoff hooks`); otherwise returns `null`.
+ */
+export async function detectUnpersistedHandoffCommit(
+  repoPath,
+  expectedLastCheckpointSha,
+  opts = {}
+) {
+  if (!expectedLastCheckpointSha) {
+    return null;
+  }
+
+  const headSha = await getHeadSha(repoPath, opts);
+  if (headSha === expectedLastCheckpointSha) {
+    return null;
+  }
+
+  const parentsResult = await runGit(
+    repoPath,
+    ["show", "-s", "--format=%P", headSha],
+    opts
+  );
+  const parents = parentsResult.stdoutText.trim().split(/\s+/).filter(Boolean);
+  if (parents.length !== 1 || parents[0] !== expectedLastCheckpointSha) {
+    return null;
+  }
+
+  const subjectResult = await runGit(
+    repoPath,
+    ["show", "-s", "--format=%s", headSha],
+    opts
+  );
+  if (subjectResult.stdoutText.trim() !== HANDOFF_HOOK_COMMIT_MESSAGE) {
     return null;
   }
 
