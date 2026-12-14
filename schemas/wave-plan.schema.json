@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ArtificerWavePlan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["mode", "rationale", "waves"],
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["single", "waves"]
+    },
+    "rationale": {
+      "type": "string",
+      "minLength": 1
+    },
+    "waves": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["index", "name", "kind", "tasks"],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["foundation", "parallel", "integration"]
+          },
+          "tasks": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "title", "instructions", "ownedPaths"],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$"
+                },
+                "title": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "instructions": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "ownedPaths": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "workerProfile": {
+                  "type": "string",
+                  "enum": ["default", "leaf"]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

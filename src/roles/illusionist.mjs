@@ -274,8 +274,6 @@ export async function runIllusionistDesign({
         promptFile: promptArtifact.absPath,
         cwd: repoPath,
         permissionMode: "read_only",
-        model: state.model ?? undefined,
-        effort: state.effort ?? undefined,
         timeoutMs,
         step: stepId,
       });

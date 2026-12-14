@@ -592,6 +592,16 @@ export function createAgyAdapter(localConfig = {}) {
         };
       }
 
+      if (execResult?.aborted) {
+        return {
+          status: "aborted",
+          exitCode: null,
+          durationMs: execResult.durationMs ?? Date.now() - startedAt,
+          resultText: "",
+          error: "Invocation aborted by control plane",
+        };
+      }
+
       const parsed = parseAgyJsonEnvelope(execResult.stdoutText, {
         expectStructured: Boolean(outputSchemaPath),
       });

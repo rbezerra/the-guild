@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+  applyWorktreeChanges,
   archiveAndRollback,
   assertBranchAvailable,
   assertCleanWorkingTree,
@@ -14,15 +15,22 @@ import {
   checkoutFeatureBranch,
   createCheckpointCommit,
   createSquashedCommit,
+  createWorktree,
   detectUnpersistedSquash,
+  detectUnpersistedWaveCheckpoint,
   diffFilesNoIndex,
   getCurrentBranch,
   getDiff,
   getHeadSha,
+  listChangedFiles,
   listModifiedPreexistingTests,
+  listWorktrees,
+  pruneWorktrees,
   pushBranch,
+  removeWorktree,
   snapshotIgnoredFiles,
   switchBranch,
+  writeRangePatch,
 } from "../src/core/git.mjs";
 
 const tempDirs = [];
@@ -508,5 +516,232 @@ describe("checkpoints, archiveAndRollback, squash, detectUnpersistedSquash, push
     await assert.rejects(
       () => diffFilesNoIndex(path.join(dir, "missing.md"), edited, { guildRoot })
     );
+  });
+});
+
+describe("worktree primitives, ownedPaths audit, deterministic merge, and per-wave checkpoints", () => {
+  it("creates, lists, removes (with transient EBUSY retries), and prunes worktrees safely", async () => {
+    const { root, repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const headSha = await getHeadSha(repoDir, opts);
+
+    // Reject worktree nested inside repoDir
+    await assert.rejects(
+      () => createWorktree(repoDir, path.join(repoDir, "nested-wt"), headSha, opts),
+      { code: "INVALID_WORKTREE_PATH" }
+    );
+
+    // Detached worktree
+    const wtDetached = path.join(root, "wt-detached");
+    const createdDetached = await createWorktree(repoDir, wtDetached, headSha, opts);
+    assert.equal(createdDetached.headSha, headSha);
+    assert.equal(createdDetached.branchName, null);
+    assert.equal(fs.existsSync(wtDetached), true);
+
+    // Named-branch worktree
+    const wtBranch = path.join(root, "wt-branch");
+    const createdBranch = await createWorktree(repoDir, wtBranch, headSha, {
+      ...opts,
+      branchName: "feature/wt-test",
+    });
+    assert.equal(createdBranch.branchName, "feature/wt-test");
+    assert.equal(await getCurrentBranch(wtBranch, opts), "feature/wt-test");
+
+    const listed = await listWorktrees(repoDir, opts);
+    assert.ok(listed.length >= 3);
+    assert.ok(listed.some((w) => w.detached));
+    assert.ok(listed.some((w) => w.branch === "refs/heads/feature/wt-test"));
+
+    // Simulate transient EBUSY twice before succeeding on 3rd attempt
+    let removeCalls = 0;
+    const sleepCalls = [];
+    const retryRes = await removeWorktree(repoDir, wtDetached, {
+      ...opts,
+      sleepFn: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      runGitFn: async (rp, args) => {
+        if (args[0] === "worktree" && args[1] === "remove") {
+          removeCalls += 1;
+          if (removeCalls <= 2) {
+            const e = new Error("EBUSY: resource busy or locked");
+            e.code = "EBUSY";
+            throw e;
+          }
+          fs.rmSync(wtDetached, { recursive: true, force: true });
+          return { exitCode: 0, stdoutText: "", stderrText: "" };
+        }
+        return { exitCode: 0, stdoutText: "", stderrText: "" };
+      },
+    });
+    assert.equal(removeCalls, 3);
+    assert.deepEqual(sleepCalls, [100, 250]);
+    assert.equal(retryRes.removed, true);
+    assert.equal(retryRes.pruned, true);
+
+    // Real remove + idempotent second call
+    const realRemove = await removeWorktree(repoDir, wtBranch, opts);
+    assert.equal(realRemove.removed, true);
+    assert.equal(fs.existsSync(wtBranch), false);
+    const idempotent = await removeWorktree(repoDir, wtBranch, opts);
+    assert.equal(idempotent.removed, true);
+
+    const pruned = await pruneWorktrees(repoDir, opts);
+    assert.equal(pruned.ok, true);
+  });
+
+  it("enforces ownedPaths (including renames) and allowZeroDiff in auditWriteChanges", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", "feature/owned-audit", opts);
+    const preIgnored = await snapshotIgnoredFiles(repoDir, opts);
+
+    // allowZeroDiff returns ok with empty lists
+    const zeroOk = await auditWriteChanges(
+      repoDir,
+      baseSha,
+      baseSha,
+      ["**/Dockerfile*"],
+      ["test/**"],
+      preIgnored,
+      { ...opts, ownedPaths: ["src/**"], allowZeroDiff: true }
+    );
+    assert.equal(zeroOk.ok, true);
+    assert.equal(zeroOk.zeroDiff, true);
+    assert.deepEqual(zeroOk.touchedPaths, []);
+
+    // In-scope file creation passes
+    fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "src/ok.mjs"), "export const x = 1;\n", "utf8");
+    const inScope = await auditWriteChanges(
+      repoDir,
+      baseSha,
+      baseSha,
+      ["**/Dockerfile*"],
+      ["test/**"],
+      preIgnored,
+      { ...opts, ownedPaths: ["src/**"] }
+    );
+    assert.equal(inScope.ok, true);
+    assert.deepEqual(inScope.filesChanged, ["src/ok.mjs"]);
+    assert.deepEqual(inScope.touchedPaths, ["src/ok.mjs"]);
+
+    // Out-of-scope edit fails with OWNED_PATH_VIOLATION
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Out of scope\n", "utf8");
+    await assert.rejects(
+      () =>
+        auditWriteChanges(
+          repoDir,
+          baseSha,
+          baseSha,
+          ["**/Dockerfile*"],
+          ["test/**"],
+          preIgnored,
+          { ...opts, ownedPaths: ["src/**"] }
+        ),
+      { code: "OWNED_PATH_VIOLATION" }
+    );
+    rawGit(repoDir, ["checkout", "--", "README.md"]);
+
+    // Rename from out-of-scope source into in-scope target is caught via origPath
+    rawGit(repoDir, ["mv", "README.md", "src/README.md"]);
+    await assert.rejects(
+      () =>
+        auditWriteChanges(
+          repoDir,
+          baseSha,
+          baseSha,
+          ["**/Dockerfile*"],
+          ["test/**"],
+          preIgnored,
+          { ...opts, ownedPaths: ["src/**"] }
+        ),
+      { code: "OWNED_PATH_VIOLATION" }
+    );
+    rawGit(repoDir, ["reset", "--hard", baseSha]);
+    rawGit(repoDir, ["clean", "-fd"]);
+
+    // Newly created ignored .env still blocked even with ownedPaths
+    fs.writeFileSync(path.join(repoDir, ".env"), "SECRET=1\n", "utf8");
+    await assert.rejects(
+      () =>
+        auditWriteChanges(
+          repoDir,
+          baseSha,
+          baseSha,
+          ["**/Dockerfile*"],
+          ["test/**"],
+          preIgnored,
+          { ...opts, ownedPaths: ["src/**"] }
+        ),
+      { code: "SECRET_FILE_VIOLATION" }
+    );
+    fs.unlinkSync(path.join(repoDir, ".env"));
+  });
+
+  it("applyWorktreeChanges handles additions, deletes, binaries, and file-replaced-by-directory; wave checkpoints squash cleanly", async () => {
+    const { root, repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+
+    // Add a plain file `foo` on main so we can test replacing file `foo` with directory `foo/bar.js`
+    fs.writeFileSync(path.join(repoDir, "foo"), "plain file\n", "utf8");
+    rawGit(repoDir, ["add", "foo"]);
+    rawGit(repoDir, ["commit", "--no-verify", "-m", "chore: add foo file"]);
+
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", "feature/wave-merge", opts);
+    const wt1 = path.join(root, "wt-wave1");
+    await createWorktree(repoDir, wt1, baseSha, opts);
+
+    // Replace file `foo` with directory `foo/bar.js`, add binary file, modify README.md
+    fs.unlinkSync(path.join(wt1, "foo"));
+    fs.mkdirSync(path.join(wt1, "foo"), { recursive: true });
+    fs.writeFileSync(path.join(wt1, "foo/bar.js"), "export const bar = true;\n", "utf8");
+    const binaryPayload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0xff]);
+    fs.writeFileSync(path.join(wt1, "icon.bin"), binaryPayload);
+    fs.writeFileSync(path.join(wt1, "README.md"), "# Wave 1\n", "utf8");
+
+    const applied = await applyWorktreeChanges(repoDir, wt1, baseSha, opts);
+    assert.deepEqual(applied.deleted, ["foo"]);
+    assert.ok(applied.addedOrModified.includes("foo/bar.js"));
+    assert.ok(applied.addedOrModified.includes("icon.bin"));
+    assert.equal(fs.readFileSync(path.join(repoDir, "foo/bar.js"), "utf8"), "export const bar = true;\n");
+    assert.deepEqual(fs.readFileSync(path.join(repoDir, "icon.bin")), binaryPayload);
+    await removeWorktree(repoDir, wt1, opts);
+
+    // Wave 1 checkpoint commit
+    const wave1Patch = path.join(guildRoot, "artifacts/attempt-1-wave-1.patch");
+    const w1 = await createCheckpointCommit(repoDir, 1, wave1Patch, { ...opts, waveNumber: 1 });
+    assert.equal(rawGit(repoDir, ["show", "-s", "--format=%s", w1.sha]), "wip(guild): attempt 1 wave 1");
+
+    // Detect unpersisted wave checkpoint
+    const detected = await detectUnpersistedWaveCheckpoint(repoDir, baseSha, 1, 1, opts);
+    assert.equal(detected, w1.sha);
+    const wrongWave = await detectUnpersistedWaveCheckpoint(repoDir, baseSha, 1, 2, opts);
+    assert.equal(wrongWave, null);
+
+    // Wave 2 checkpoint commit + writeRangePatch + squash
+    fs.writeFileSync(path.join(repoDir, "wave2.txt"), "wave 2 content\n", "utf8");
+    const wave2Patch = path.join(guildRoot, "artifacts/attempt-1-wave-2.patch");
+    const w2 = await createCheckpointCommit(repoDir, 1, wave2Patch, { ...opts, waveNumber: 2 });
+    assert.equal(rawGit(repoDir, ["show", "-s", "--format=%s", w2.sha]), "wip(guild): attempt 1 wave 2");
+
+    const consolidatedPatch = path.join(guildRoot, "artifacts/attempt-1.patch");
+    await writeRangePatch(repoDir, baseSha, w2.sha, consolidatedPatch, opts);
+    const patchContent = fs.readFileSync(consolidatedPatch, "utf8");
+    assert.ok(patchContent.includes("foo/bar.js"));
+    assert.ok(patchContent.includes("wave2.txt"));
+
+    const changed = await listChangedFiles(repoDir, baseSha, w2.sha, opts);
+    assert.ok(changed.includes("foo/bar.js"));
+    assert.ok(changed.includes("wave2.txt"));
+
+    const { squashedSha } = await createSquashedCommit(
+      repoDir,
+      baseSha,
+      w2.sha,
+      "feat(issue-22): wave squashed",
+      opts
+    );
+    assert.equal(rawGit(repoDir, ["rev-list", "--count", `${baseSha}..${squashedSha}`]), "1");
   });
 });

@@ -189,8 +189,23 @@ describe("core/comments formatters and helpers", () => {
     assert.ok(emptySummary.includes("`abcdef1`"));
     assert.ok(emptySummary.includes("Files Changed (2)"));
     assert.ok(emptySummary.includes("Pre-existing Test Files Modified:** 1"));
+    assert.equal(emptySummary.includes("Execution Mode:"), false);
     assert.ok(emptySummary.includes("_No prose summary emitted by Artificer; see changed files above._"));
     assert.ok(emptySummary.endsWith("<!-- guild-comment: q-12:artificer-attempt-1 -->"));
+
+    const parallelSummary = formatArtificerComment({
+      questId: "q-22",
+      commentKey: "artificer-attempt-1",
+      attempt: 1,
+      branchName: "feature/issue-22",
+      checkpointSha: "1234567abcdef",
+      filesChanged: ["src/a.mjs", "src/b.mjs"],
+      summaryText: "Completed 3 waves.",
+      waveSummary: { mode: "waves", totalWaves: 3, totalWorkers: 5, maxWorkers: 2 },
+    });
+    assert.ok(
+      parallelSummary.includes("- **Execution Mode:** Parallel waves (3 wave(s), 5 worker(s))")
+    );
 
     const manyFiles = Array.from({ length: MAX_LISTED_FILES + 5 }, (_, i) => `src/f${i}.mjs`);
     const trickyProse = "# Injected Heading\n```js\nconsole.log('hi');\n```\n" + "x".repeat(MAX_SUMMARY_EXCERPT_CHARS + 500);

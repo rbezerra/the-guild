@@ -103,6 +103,20 @@ function printQuestDetail(questDir, state, stdout) {
   stdout.write(
     `Retries: spec=${state.retryCounts?.spec ?? 0}, illusionist=${state.retryCounts?.illusionist ?? 0}, artificer=${state.retryCounts?.artificerAttempts ?? 0}, gauntlet=${state.retryCounts?.gauntlet ?? 0}, paladin=${state.retryCounts?.paladin ?? 0}\n`
   );
+  if (state.artificer?.activeAttempt) {
+    const wavesObj = state.artificer.waves ?? {};
+    const doneWaves = Object.values(wavesObj).filter(
+      (w) => w?.status === "completed" || w?.status === "noop"
+    ).length;
+    stdout.write(
+      `Artificer Waves: attempt #${state.artificer.activeAttempt} — ${doneWaves}/${state.artificer.totalWaves ?? 0} completed (mode=${state.artificer.mode ?? "waves"}, maxWorkers=${state.artificer.maxWorkers ?? 1})\n`
+    );
+  } else if (state.artificer?.lastCompletedAttempt) {
+    const last = state.artificer.lastCompletedAttempt;
+    stdout.write(
+      `Artificer Waves: attempt #${last.attempt} — ${last.totalWaves ?? 0}/${last.totalWaves ?? 0} completed (mode=${last.mode ?? "waves"}, maxWorkers=${last.maxWorkers ?? 1})\n`
+    );
+  }
   stdout.write(`Elapsed: ${elapsed}\n`);
   if (state.pr?.url) {
     stdout.write(`PR: #${state.pr.number} (${state.pr.state}) ${state.pr.url}\n`);
@@ -119,6 +133,46 @@ function printQuestDetail(questDir, state, stdout) {
   stdout.write(`Chronicle: ${path.join(questDir, "events.jsonl")}\n`);
   stdout.write(`Artifacts: ${path.join(questDir, "artifacts")}\n`);
   stdout.write(`Logs: ${path.join(questDir, "logs")}\n`);
+}
+
+function parseParallelCliFlags(values, stderr) {
+  if (values.parallel && values["no-parallel"]) {
+    stderr.write("Cannot pass both --parallel and --no-parallel.\n");
+    return { ok: false };
+  }
+  const parallel = values.parallel ? true : values["no-parallel"] ? false : undefined;
+
+  let maxWorkers;
+  if (values["max-workers"] !== undefined) {
+    const parsed = Number(values["max-workers"]);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 8) {
+      stderr.write(
+        `Invalid --max-workers "${values["max-workers"]}": expected an integer between 1 and 8.\n`
+      );
+      return { ok: false };
+    }
+    maxWorkers = parsed;
+  }
+
+  let workerModel;
+  if (values["worker-model"] !== undefined) {
+    if (typeof values["worker-model"] !== "string" || values["worker-model"].trim().length === 0) {
+      stderr.write("Invalid --worker-model: expected a non-empty model string.\n");
+      return { ok: false };
+    }
+    workerModel = values["worker-model"].trim();
+  }
+
+  let workerEffort;
+  if (values["worker-effort"] !== undefined) {
+    if (typeof values["worker-effort"] !== "string" || values["worker-effort"].trim().length === 0) {
+      stderr.write("Invalid --worker-effort: expected a non-empty effort string.\n");
+      return { ok: false };
+    }
+    workerEffort = values["worker-effort"].trim();
+  }
+
+  return { ok: true, parallel, maxWorkers, workerModel, workerEffort };
 }
 
 /**
@@ -167,6 +221,10 @@ export async function runQuestCommand({
   }
 
   if (subcommand === "start") {
+    const parallelFlags = parseParallelCliFlags(values, stderr);
+    if (!parallelFlags.ok) {
+      return { exitCode: 1 };
+    }
     let issueNumber;
     if (values.issue !== undefined) {
       issueNumber = Number(values.issue);
@@ -234,6 +292,10 @@ export async function runQuestCommand({
         adapter: values.adapter,
         model: values.model,
         effort: values.effort,
+        parallel: parallelFlags.parallel,
+        maxWorkers: parallelFlags.maxWorkers,
+        workerModel: parallelFlags.workerModel,
+        workerEffort: parallelFlags.workerEffort,
         verbose: Boolean(values.verbose),
         onVerboseLine,
         onProgress: dispatchProgress,
@@ -314,8 +376,12 @@ export async function runQuestCommand({
     const questId = positionals[2];
     if (!questId) {
       stderr.write(
-        "Usage: guild quest approve <quest-id> [--with-paladin] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]\n"
+        "Usage: guild quest approve <quest-id> [--with-paladin] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]\n"
       );
+      return { exitCode: 1 };
+    }
+    const parallelFlags = parseParallelCliFlags(values, stderr);
+    if (!parallelFlags.ok) {
       return { exitCode: 1 };
     }
     const { animator, dispatchProgress, onVerboseLine, onWarning, cleanup } =
@@ -325,6 +391,10 @@ export async function runQuestCommand({
         guildRoot,
         questId,
         withPaladin: values["with-paladin"] ? true : undefined,
+        parallel: parallelFlags.parallel,
+        maxWorkers: parallelFlags.maxWorkers,
+        workerModel: parallelFlags.workerModel,
+        workerEffort: parallelFlags.workerEffort,
         comments: values["no-comments"] ? false : undefined,
         allowOpenCheckpoints: Boolean(values["allow-open-checkpoints"]),
         force: Boolean(values.force),
@@ -354,8 +424,12 @@ export async function runQuestCommand({
     const questId = positionals[2];
     if (!questId) {
       stderr.write(
-        "Usage: guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]\n"
+        "Usage: guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]\n"
       );
+      return { exitCode: 1 };
+    }
+    const parallelFlags = parseParallelCliFlags(values, stderr);
+    if (!parallelFlags.ok) {
       return { exitCode: 1 };
     }
     const { animator, dispatchProgress, onVerboseLine, onWarning, cleanup } =
@@ -367,6 +441,10 @@ export async function runQuestCommand({
         adapter: values.adapter,
         model: values.model,
         effort: values.effort,
+        parallel: parallelFlags.parallel,
+        maxWorkers: parallelFlags.maxWorkers,
+        workerModel: parallelFlags.workerModel,
+        workerEffort: parallelFlags.workerEffort,
         grantRetries: values["grant-retries"] !== undefined ? Number(values["grant-retries"]) : undefined,
         comments: values["no-comments"] ? false : undefined,
         verbose: Boolean(values.verbose),

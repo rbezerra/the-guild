@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   ALLOWED_LENSES,
+  DEFAULT_ARTIFICER_PARALLEL,
   DEFAULT_LENSES,
   validateLocalConfig,
   validateManifest,
@@ -224,9 +225,29 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
       : cliOverrides.defaultLenses;
   const cliLenses = cliLensesRaw !== undefined ? parseLensesOverride(cliLensesRaw) : undefined;
 
+  let cliMaxWorkers;
+  if (cliOverrides.maxWorkers !== undefined) {
+    const parsedMax = Number(cliOverrides.maxWorkers);
+    if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 8) {
+      throw new Error(
+        `Invalid --max-workers override "${String(cliOverrides.maxWorkers)}": must be an integer between 1 and 8.`
+      );
+    }
+    cliMaxWorkers = parsedMax;
+  }
+
+  const cliParallelEnabled =
+    cliOverrides.parallel !== undefined ? Boolean(cliOverrides.parallel) : undefined;
+  const cliWorkerModel =
+    cliOverrides.workerModel !== undefined ? cliOverrides.workerModel : undefined;
+  const cliWorkerEffort =
+    cliOverrides.workerEffort !== undefined ? cliOverrides.workerEffort : undefined;
+
   const adapter = resolveSetting(cliOverrides.adapter, localConfig.defaultAdapter, undefined, "agy");
   const model = resolveSetting(cliOverrides.model, localConfig.model, undefined, null);
   const effort = resolveSetting(cliOverrides.effort, localConfig.effort, undefined, null);
+  const cliModel = cliOverrides.model !== undefined ? cliOverrides.model : null;
+  const cliEffort = cliOverrides.effort !== undefined ? cliOverrides.effort : null;
   const paladinEnabled = Boolean(
     resolveSetting(cliPaladin, localConfig.paladinEnabled, manifest.paladinEnabled, false)
   );
@@ -250,6 +271,56 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     []
   );
 
+  const localParallel = localConfig.artificerParallel ?? {};
+  const manifestParallel = manifest.artificerParallel ?? DEFAULT_ARTIFICER_PARALLEL;
+  const resolvedMaxWorkers = resolveSetting(
+    cliMaxWorkers,
+    localParallel.maxWorkers,
+    manifestParallel.maxWorkers,
+    DEFAULT_ARTIFICER_PARALLEL.maxWorkers
+  );
+  const resolvedParallelEnabled = Boolean(
+    resolveSetting(
+      cliParallelEnabled,
+      localParallel.enabled,
+      manifestParallel.enabled,
+      DEFAULT_ARTIFICER_PARALLEL.enabled
+    )
+  );
+  const artificerParallel = {
+    enabled: resolvedParallelEnabled && resolvedMaxWorkers > 1,
+    maxWorkers: resolvedMaxWorkers,
+    maxPlanRetries: resolveSetting(
+      undefined,
+      undefined,
+      manifestParallel.maxPlanRetries,
+      DEFAULT_ARTIFICER_PARALLEL.maxPlanRetries
+    ),
+    plannerTimeoutSec: resolveSetting(
+      undefined,
+      undefined,
+      manifestParallel.plannerTimeoutSec,
+      DEFAULT_ARTIFICER_PARALLEL.plannerTimeoutSec
+    ),
+    workerTimeoutSec: resolveSetting(
+      undefined,
+      undefined,
+      manifestParallel.workerTimeoutSec,
+      DEFAULT_ARTIFICER_PARALLEL.workerTimeoutSec
+    ),
+    fallbackToSingle: Boolean(
+      resolveSetting(
+        undefined,
+        undefined,
+        manifestParallel.fallbackToSingle,
+        DEFAULT_ARTIFICER_PARALLEL.fallbackToSingle
+      )
+    ),
+    workerModel: cliWorkerModel !== undefined ? cliWorkerModel : null,
+    workerEffort: cliWorkerEffort !== undefined ? cliWorkerEffort : null,
+  };
+  const roleOverrides = structuredClone(localConfig.roleOverrides ?? {});
+
   const effective = {
     ...manifest,
     repoSlug,
@@ -257,6 +328,8 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     adapter,
     model,
     effort,
+    cliModel,
+    cliEffort,
     paladinEnabled,
     illusionistEnabled,
     issueComments,
@@ -266,6 +339,8 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     secretEnvVars: [...secretEnvVars],
     adapters: structuredClone(localConfig.adapters),
     gitGlobalArgs: [...gitGlobalArgs],
+    artificerParallel,
+    roleOverrides,
   };
 
   return {
@@ -274,5 +349,116 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     manifest,
     localConfig,
     effective,
+  };
+}
+
+function pickFirstNonEmpty(...candidates) {
+  for (const val of candidates) {
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolve effective model and effort for a specific role and optional profile
+ * (`"default"`, `"planner"`, or `"leaf"`) while preserving CLI-vs-local provenance
+ * so workstation-local `localConfig.model`/`effort` never shadows `roleOverrides`.
+ */
+export function resolveRoleModelEffort({
+  role,
+  profile = "default",
+  state = null,
+  localConfig = null,
+  cliModel = undefined,
+  cliEffort = undefined,
+  workerModel = undefined,
+  workerEffort = undefined,
+} = {}) {
+  const hasStateCliModel =
+    state !== null &&
+    typeof state === "object" &&
+    Object.prototype.hasOwnProperty.call(state, "cliModel") &&
+    state.cliModel !== undefined;
+  const explicitCliModel =
+    cliModel !== undefined
+      ? cliModel
+      : hasStateCliModel
+        ? state.cliModel
+        : state?.model && state.model !== localConfig?.model
+          ? state.model
+          : null;
+
+  const hasStateCliEffort =
+    state !== null &&
+    typeof state === "object" &&
+    Object.prototype.hasOwnProperty.call(state, "cliEffort") &&
+    state.cliEffort !== undefined;
+  const explicitCliEffort =
+    cliEffort !== undefined
+      ? cliEffort
+      : hasStateCliEffort
+        ? state.cliEffort
+        : state?.effort && state.effort !== localConfig?.effort
+          ? state.effort
+          : null;
+
+  const resolvedWorkerModel =
+    workerModel !== undefined ? workerModel : (state?.artificerParallel?.workerModel ?? null);
+  const resolvedWorkerEffort =
+    workerEffort !== undefined ? workerEffort : (state?.artificerParallel?.workerEffort ?? null);
+
+  const overrides = localConfig?.roleOverrides ?? {};
+  const baseModel = localConfig?.model ?? state?.model ?? null;
+  const baseEffort = localConfig?.effort ?? state?.effort ?? null;
+
+  let resolvedModel;
+  let resolvedEffort;
+
+  if (role === "artificer" && profile === "leaf") {
+    resolvedModel = pickFirstNonEmpty(
+      resolvedWorkerModel,
+      overrides.artificerWorker?.model,
+      explicitCliModel,
+      overrides.artificer?.model,
+      baseModel
+    );
+    resolvedEffort = pickFirstNonEmpty(
+      resolvedWorkerEffort,
+      overrides.artificerWorker?.effort,
+      explicitCliEffort,
+      overrides.artificer?.effort,
+      baseEffort
+    );
+  } else if (role === "artificer" && profile === "planner") {
+    resolvedModel = pickFirstNonEmpty(
+      overrides.artificerPlanner?.model,
+      explicitCliModel,
+      overrides.artificer?.model,
+      baseModel
+    );
+    resolvedEffort = pickFirstNonEmpty(
+      overrides.artificerPlanner?.effort,
+      explicitCliEffort,
+      overrides.artificer?.effort,
+      baseEffort
+    );
+  } else {
+    resolvedModel = pickFirstNonEmpty(
+      explicitCliModel,
+      overrides[role]?.model,
+      baseModel
+    );
+    resolvedEffort = pickFirstNonEmpty(
+      explicitCliEffort,
+      overrides[role]?.effort,
+      baseEffort
+    );
+  }
+
+  return {
+    model: resolvedModel ?? undefined,
+    effort: resolvedEffort ?? undefined,
   };
 }

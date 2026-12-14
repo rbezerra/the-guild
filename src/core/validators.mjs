@@ -48,7 +48,38 @@ export const DEFAULT_TIMEOUTS_SEC = Object.freeze({
   bard: 240,
 });
 
+export const DEFAULT_ARTIFICER_PARALLEL = Object.freeze({
+  enabled: false,
+  maxWorkers: 2,
+  maxPlanRetries: 2,
+  plannerTimeoutSec: 180,
+  workerTimeoutSec: null,
+  fallbackToSingle: true,
+});
+
+export const ALLOWED_ROLE_OVERRIDE_KEYS = Object.freeze([
+  "sage",
+  "goldfish",
+  "illusionist",
+  "artificer",
+  "artificerPlanner",
+  "artificerWorker",
+  "paladin",
+  "bard",
+]);
+
 const ALLOWED_LENS_SET = new Set(ALLOWED_LENSES);
+const ALLOWED_ROLE_OVERRIDE_SET = new Set(ALLOWED_ROLE_OVERRIDE_KEYS);
+const MANIFEST_ARTIFICER_PARALLEL_KEYS = new Set(Object.keys(DEFAULT_ARTIFICER_PARALLEL));
+const LOCAL_ARTIFICER_PARALLEL_KEYS = new Set(["enabled", "maxWorkers"]);
+const ROLE_OVERRIDE_ENTRY_KEYS = new Set(["model", "effort"]);
+const WAVE_PLAN_TOP_KEYS = new Set(["mode", "rationale", "waves"]);
+const WAVE_PLAN_MODES = new Set(["single", "waves"]);
+const WAVE_OBJECT_KEYS = new Set(["index", "name", "kind", "tasks"]);
+const WAVE_KINDS = new Set(["foundation", "parallel", "integration"]);
+const WAVE_TASK_KEYS = new Set(["id", "title", "instructions", "ownedPaths", "workerProfile"]);
+const WAVE_WORKER_PROFILES = new Set(["default", "leaf"]);
+const WAVE_TASK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 const REVIEW_VERDICTS = new Set(["APPROVE", "REQUEST_CHANGES"]);
 const REVIEW_SEVERITIES = new Set(["blocker", "major", "nit"]);
 const REVIEW_TOP_KEYS = new Set(["verdict", "summary", "findings"]);
@@ -252,6 +283,52 @@ export function validateManifest(obj) {
   const retryLimits = validateIntMap(obj.retryLimits, DEFAULT_RETRY_LIMITS, "$.retryLimits", errors, { min: 0 });
   const timeoutsSec = validateIntMap(obj.timeoutsSec, DEFAULT_TIMEOUTS_SEC, "$.timeoutsSec", errors, { min: 1 });
 
+  const artificerParallel = { ...DEFAULT_ARTIFICER_PARALLEL };
+  if (obj.artificerParallel !== undefined) {
+    if (!isPlainObject(obj.artificerParallel)) {
+      errors.push({ path: "$.artificerParallel", message: "must be an object" });
+    } else {
+      for (const [key, val] of Object.entries(obj.artificerParallel)) {
+        const keyPath = `$.artificerParallel.${key}`;
+        if (!MANIFEST_ARTIFICER_PARALLEL_KEYS.has(key)) {
+          errors.push({ path: keyPath, message: `unknown property '${key}'` });
+          continue;
+        }
+        if (key === "enabled" || key === "fallbackToSingle") {
+          if (typeof val !== "boolean") {
+            errors.push({ path: keyPath, message: "must be a boolean" });
+          } else {
+            artificerParallel[key] = val;
+          }
+        } else if (key === "maxWorkers") {
+          if (!Number.isInteger(val) || val < 1 || val > 8) {
+            errors.push({ path: keyPath, message: "must be an integer between 1 and 8" });
+          } else {
+            artificerParallel.maxWorkers = val;
+          }
+        } else if (key === "maxPlanRetries") {
+          if (!Number.isInteger(val) || val < 0 || val > 5) {
+            errors.push({ path: keyPath, message: "must be an integer between 0 and 5" });
+          } else {
+            artificerParallel.maxPlanRetries = val;
+          }
+        } else if (key === "plannerTimeoutSec") {
+          if (!Number.isInteger(val) || val < 10) {
+            errors.push({ path: keyPath, message: "must be an integer >= 10" });
+          } else {
+            artificerParallel.plannerTimeoutSec = val;
+          }
+        } else if (key === "workerTimeoutSec") {
+          if (val !== null && (!Number.isInteger(val) || val < 10)) {
+            errors.push({ path: keyPath, message: "must be an integer >= 10 or null" });
+          } else {
+            artificerParallel.workerTimeoutSec = val;
+          }
+        }
+      }
+    }
+  }
+
   const normalizedGauntlet = { commands: [] };
   if (!isPlainObject(obj.gauntlet)) {
     errors.push({ path: "$.gauntlet", message: "must be an object" });
@@ -331,6 +408,7 @@ export function validateManifest(obj) {
       testFilePatterns,
       retryLimits,
       timeoutsSec,
+      artificerParallel,
       gauntlet: normalizedGauntlet,
     },
   };
@@ -441,6 +519,72 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
     }
   }
 
+  let localArtificerParallel;
+  if (obj.artificerParallel !== undefined) {
+    if (!isPlainObject(obj.artificerParallel)) {
+      errors.push({ path: "$.artificerParallel", message: "must be an object" });
+    } else {
+      localArtificerParallel = {};
+      for (const [key, val] of Object.entries(obj.artificerParallel)) {
+        const keyPath = `$.artificerParallel.${key}`;
+        if (!LOCAL_ARTIFICER_PARALLEL_KEYS.has(key)) {
+          errors.push({ path: keyPath, message: `unknown property '${key}'` });
+          continue;
+        }
+        if (key === "enabled") {
+          if (typeof val !== "boolean") {
+            errors.push({ path: keyPath, message: "must be a boolean" });
+          } else {
+            localArtificerParallel.enabled = val;
+          }
+        } else if (key === "maxWorkers") {
+          if (!Number.isInteger(val) || val < 1 || val > 8) {
+            errors.push({ path: keyPath, message: "must be an integer between 1 and 8" });
+          } else {
+            localArtificerParallel.maxWorkers = val;
+          }
+        }
+      }
+    }
+  }
+
+  let roleOverrides;
+  if (obj.roleOverrides !== undefined) {
+    if (!isPlainObject(obj.roleOverrides)) {
+      errors.push({ path: "$.roleOverrides", message: "must be an object" });
+    } else {
+      roleOverrides = {};
+      for (const [roleKey, roleCfg] of Object.entries(obj.roleOverrides)) {
+        const rolePath = `$.roleOverrides.${roleKey}`;
+        if (!ALLOWED_ROLE_OVERRIDE_SET.has(roleKey)) {
+          errors.push({
+            path: rolePath,
+            message: `unknown role override '${roleKey}'; allowed: ${ALLOWED_ROLE_OVERRIDE_KEYS.join(", ")}`,
+          });
+          continue;
+        }
+        if (!isPlainObject(roleCfg)) {
+          errors.push({ path: rolePath, message: "must be an object" });
+          continue;
+        }
+        const normalizedEntry = {};
+        for (const [propKey, propVal] of Object.entries(roleCfg)) {
+          const propPath = `${rolePath}.${propKey}`;
+          if (!ROLE_OVERRIDE_ENTRY_KEYS.has(propKey)) {
+            errors.push({ path: propPath, message: `unknown property '${propKey}'` });
+            continue;
+          }
+          if (propVal !== undefined && propVal !== null && !isNonEmptyString(propVal)) {
+            errors.push({ path: propPath, message: "must be a non-empty string or null" });
+            continue;
+          }
+          normalizedEntry[propKey] = propVal ?? null;
+        }
+        roleOverrides[roleKey] = normalizedEntry;
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return schemaFailure(errors);
   }
@@ -455,6 +599,8 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
       secretEnvVars,
       adapters,
       repos,
+      ...(obj.artificerParallel !== undefined ? { artificerParallel: localArtificerParallel } : {}),
+      ...(obj.roleOverrides !== undefined ? { roleOverrides } : {}),
     },
   };
 }
@@ -1055,4 +1201,522 @@ export function findUnresolvedCheckpoints(specMarkdown) {
   }
 
   return matches;
+}
+
+function hasGlobWildcard(str) {
+  return /[*?]/.test(str);
+}
+
+function escapeRegExpChar(ch) {
+  return /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function normalizePatternForGlob(pattern) {
+  let normalized = String(pattern ?? "").trim().replace(/\\/g, "/");
+  while (normalized.startsWith("./")) {
+    normalized = normalized.slice(2);
+  }
+  if (normalized.endsWith("/")) {
+    normalized = normalized.replace(/\/+$/, "");
+    if (normalized.length > 0) {
+      normalized = `${normalized}/**`;
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Validate and normalize a repo-relative owned path or glob pattern.
+ * Converts `\` -> `/`, strips leading `./`, converts trailing `/` (`dir/`) to `dir/**`,
+ * and rejects empty strings, NUL bytes, absolute paths, Windows drive prefixes, `..`,
+ * `.git`, and `.git/**`.
+ */
+export function normalizeOwnedPattern(pattern) {
+  if (typeof pattern !== "string") {
+    throw new Error("owned path pattern must be a non-empty string");
+  }
+  if (pattern.includes("\0")) {
+    throw new Error("owned path pattern must not contain NUL bytes");
+  }
+  const trimmed = pattern.trim();
+  if (trimmed.length === 0) {
+    throw new Error("owned path pattern must be a non-empty string");
+  }
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+    throw new Error(`owned path pattern "${pattern}" must be repo-relative (no leading slash)`);
+  }
+  if (/^[a-zA-Z]:/.test(trimmed)) {
+    throw new Error(`owned path pattern "${pattern}" must not include a Windows drive prefix`);
+  }
+
+  let posix = trimmed.replace(/\\/g, "/");
+  while (posix.startsWith("./")) {
+    posix = posix.slice(2);
+  }
+  if (posix.endsWith("/")) {
+    const withoutTrailing = posix.replace(/\/+$/, "");
+    if (withoutTrailing.length === 0) {
+      throw new Error(`owned path pattern "${pattern}" must resolve to a non-empty relative path`);
+    }
+    posix = `${withoutTrailing}/**`;
+  }
+
+  const segments = posix.split("/");
+  if (segments.length === 0) {
+    throw new Error(`owned path pattern "${pattern}" must resolve to a non-empty relative path`);
+  }
+  for (const seg of segments) {
+    if (seg.length === 0) {
+      throw new Error(`owned path pattern "${pattern}" must not contain empty path segments`);
+    }
+    if (seg === "." || seg === "..") {
+      throw new Error(`owned path pattern "${pattern}" must not contain '.' or '..' traversal segments`);
+    }
+  }
+  if (segments[0].toLowerCase() === ".git") {
+    throw new Error(`owned path pattern "${pattern}" must not target .git metadata`);
+  }
+
+  return segments.join("/");
+}
+
+/**
+ * Compile a normalized glob pattern (`*`, `**`, `?`) into a case-insensitive anchored RegExp
+ * aligned with Git `:(glob,icase)` and Windows NTFS semantics.
+ */
+export function compileGlobMatcher(pattern) {
+  const normalized = normalizePatternForGlob(pattern);
+  let source = "";
+  let i = 0;
+
+  while (i < normalized.length) {
+    if (normalized.slice(i, i + 3) === "**/") {
+      source += "(?:.*/)?";
+      i += 3;
+      continue;
+    }
+    if (i + 3 === normalized.length && normalized.slice(i) === "/**") {
+      source += "/.*";
+      i += 3;
+      continue;
+    }
+    if (normalized.slice(i, i + 2) === "**") {
+      source += ".*";
+      i += 2;
+      continue;
+    }
+    const ch = normalized[i];
+    if (ch === "*") {
+      source += "[^/]*";
+    } else if (ch === "?") {
+      source += "[^/]";
+    } else {
+      source += escapeRegExpChar(ch);
+    }
+    i += 1;
+  }
+
+  return new RegExp(`^${source}$`, "i");
+}
+
+/**
+ * Returns true iff `relPath` matches any pattern in `patterns`.
+ */
+export function matchesAnyOwnedPattern(relPath, patterns) {
+  if (typeof relPath !== "string" || relPath.length === 0 || !Array.isArray(patterns) || patterns.length === 0) {
+    return false;
+  }
+  let normalized = relPath.replace(/\\/g, "/");
+  while (normalized.startsWith("./")) {
+    normalized = normalized.slice(2);
+  }
+  for (const pat of patterns) {
+    if (typeof pat !== "string" || pat.trim().length === 0) {
+      continue;
+    }
+    if (compileGlobMatcher(pat).test(normalized)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function leadingLiteralCount(segs) {
+  let count = 0;
+  for (const seg of segs) {
+    if (hasGlobWildcard(seg)) {
+      break;
+    }
+    count += 1;
+  }
+  return count;
+}
+
+function minRequiredSegments(segs) {
+  if (!segs.some((s) => s.includes("**"))) {
+    return segs.length;
+  }
+  let count = 0;
+  for (const seg of segs) {
+    if (seg !== "**") {
+      count += 1;
+    }
+  }
+  if (segs.length > 1 && segs[segs.length - 1] === "**") {
+    count += 1;
+  }
+  return count;
+}
+
+function singleSegmentsCanOverlap(segA, segB) {
+  const wildA = hasGlobWildcard(segA);
+  const wildB = hasGlobWildcard(segB);
+  if (!wildA && !wildB) {
+    return segA === segB;
+  }
+  if (!wildA && wildB) {
+    return compileGlobMatcher(segB).test(segA);
+  }
+  if (wildA && !wildB) {
+    return compileGlobMatcher(segA).test(segB);
+  }
+
+  const firstWildA = segA.search(/[*?]/);
+  const firstWildB = segB.search(/[*?]/);
+  const preA = firstWildA === -1 ? segA : segA.slice(0, firstWildA);
+  const preB = firstWildB === -1 ? segB : segB.slice(0, firstWildB);
+  const minPre = Math.min(preA.length, preB.length);
+  if (minPre > 0 && preA.slice(0, minPre) !== preB.slice(0, minPre)) {
+    return false;
+  }
+
+  const lastWildA = Math.max(segA.lastIndexOf("*"), segA.lastIndexOf("?"));
+  const lastWildB = Math.max(segB.lastIndexOf("*"), segB.lastIndexOf("?"));
+  const sufA = lastWildA === -1 ? segA : segA.slice(lastWildA + 1);
+  const sufB = lastWildB === -1 ? segB : segB.slice(lastWildB + 1);
+  const minSuf = Math.min(sufA.length, sufB.length);
+  if (minSuf > 0 && sufA.slice(-minSuf) !== sufB.slice(-minSuf)) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Conservative sibling-overlap check for two normalized path/glob patterns.
+ * Returns `false` when the patterns are provably disjoint and `true` when they may overlap.
+ */
+export function patternsMayOverlap(patternA, patternB) {
+  const a = normalizePatternForGlob(patternA).toLowerCase();
+  const b = normalizePatternForGlob(patternB).toLowerCase();
+  if (!a || !b) {
+    return false;
+  }
+
+  const globA = hasGlobWildcard(a);
+  const globB = hasGlobWildcard(b);
+
+  if (!globA && !globB) {
+    return a === b;
+  }
+  if (!globA && globB) {
+    return compileGlobMatcher(b).test(a);
+  }
+  if (globA && !globB) {
+    return compileGlobMatcher(a).test(b);
+  }
+
+  const segsA = a.split("/");
+  const segsB = b.split("/");
+  const hasDoubleStarA = a.includes("**");
+  const hasDoubleStarB = b.includes("**");
+
+  if (!hasDoubleStarA && !hasDoubleStarB && segsA.length !== segsB.length) {
+    return false;
+  }
+
+  const minLen = Math.min(segsA.length, segsB.length);
+  for (let i = 0; i < minLen; i += 1) {
+    if (hasGlobWildcard(segsA[i]) || hasGlobWildcard(segsB[i])) {
+      break;
+    }
+    if (segsA[i] !== segsB[i]) {
+      return false;
+    }
+  }
+
+  const leadA = leadingLiteralCount(segsA);
+  const leadB = leadingLiteralCount(segsB);
+  const minSegsA = minRequiredSegments(segsA);
+  const minSegsB = minRequiredSegments(segsB);
+
+  if (!hasDoubleStarA && (segsA.length < leadB || segsA.length < minSegsB)) {
+    return false;
+  }
+  if (!hasDoubleStarB && (segsB.length < leadA || segsB.length < minSegsA)) {
+    return false;
+  }
+
+  if (!hasDoubleStarA && !hasDoubleStarB && segsA.length === segsB.length) {
+    for (let i = 0; i < segsA.length; i += 1) {
+      if (!singleSegmentsCanOverlap(segsA[i], segsB[i])) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+// Static check whether an owned path/glob pattern explicitly targets a protected path pattern.
+// Separated from sibling overlap so global filename patterns like `**/Dockerfile*` do not
+// falsely reject valid subtree globs like `src/observer/**` or `test/**` (which remain
+// unconditionally enforced at runtime by `auditWriteChanges`).
+export function isOwnedPatternTargetingProtected(ownedPattern, protectedPattern) {
+  const owned = normalizePatternForGlob(ownedPattern).toLowerCase();
+  const prot = normalizePatternForGlob(protectedPattern).toLowerCase();
+  if (!owned || !prot) {
+    return false;
+  }
+
+  if (!hasGlobWildcard(owned)) {
+    return compileGlobMatcher(prot).test(owned);
+  }
+
+  if (owned === "**" || owned === "*") {
+    return true;
+  }
+
+  if (prot.startsWith("**/")) {
+    const protTail = prot.slice(3);
+    if (owned === prot) {
+      return true;
+    }
+    if (owned.endsWith("/**")) {
+      return false;
+    }
+    const ownedLeaf = owned.split("/").pop() ?? "";
+    if (!hasGlobWildcard(ownedLeaf)) {
+      return compileGlobMatcher(protTail).test(ownedLeaf);
+    }
+    const protStem = protTail.replace(/[*?]+/g, "");
+    return protStem.length > 0 && ownedLeaf.includes(protStem);
+  }
+
+  return patternsMayOverlap(owned, prot);
+}
+
+/**
+ * Validate a wave-decomposition plan with exact parity to `schemas/wave-plan.schema.json`,
+ * plus sequential wave indices, unique task IDs, owned-path normalization, protected-path
+ * static rejection, and sibling disjointness enforcement within `parallel` waves.
+ */
+export function validateWavePlan(obj, { protectedPaths = [] } = {}) {
+  const errors = [];
+  if (!isPlainObject(obj)) {
+    return schemaFailure([{ path: "$", message: "wave plan must be an object" }]);
+  }
+
+  for (const key of Object.keys(obj)) {
+    if (!WAVE_PLAN_TOP_KEYS.has(key)) {
+      errors.push({ path: `$.${key}`, message: `additional property '${key}' is not allowed` });
+    }
+  }
+
+  if (typeof obj.mode !== "string" || !WAVE_PLAN_MODES.has(obj.mode)) {
+    errors.push({ path: "$.mode", message: "must be 'single' or 'waves'" });
+  }
+
+  if (!isNonEmptyString(obj.rationale)) {
+    errors.push({ path: "$.rationale", message: "must be a non-empty string" });
+  }
+
+  const normalizedWaves = [];
+  const seenTaskIds = new Set();
+  const safeProtected = Array.isArray(protectedPaths) ? protectedPaths : [];
+
+  if (!Array.isArray(obj.waves)) {
+    errors.push({ path: "$.waves", message: "must be an array" });
+  } else {
+    if (obj.mode === "single" && obj.waves.length > 0) {
+      errors.push({ path: "$.waves", message: "must be empty when mode is 'single'" });
+    }
+    if (obj.mode === "waves" && obj.waves.length === 0) {
+      errors.push({ path: "$.waves", message: "must be a non-empty array when mode is 'waves'" });
+    }
+
+    for (let i = 0; i < obj.waves.length; i += 1) {
+      const wave = obj.waves[i];
+      const wPath = `$.waves[${i}]`;
+      if (!isPlainObject(wave)) {
+        errors.push({ path: wPath, message: "must be an object" });
+        continue;
+      }
+
+      for (const key of Object.keys(wave)) {
+        if (!WAVE_OBJECT_KEYS.has(key)) {
+          errors.push({ path: `${wPath}.${key}`, message: `additional property '${key}' is not allowed` });
+        }
+      }
+
+      if (!Number.isInteger(wave.index) || wave.index < 1) {
+        errors.push({ path: `${wPath}.index`, message: "must be an integer >= 1" });
+      } else if (wave.index !== i + 1) {
+        errors.push({
+          path: `${wPath}.index`,
+          message: `must be sequential (expected ${i + 1}, got ${wave.index})`,
+        });
+      }
+
+      if (!isNonEmptyString(wave.name)) {
+        errors.push({ path: `${wPath}.name`, message: "must be a non-empty string" });
+      }
+
+      if (typeof wave.kind !== "string" || !WAVE_KINDS.has(wave.kind)) {
+        errors.push({ path: `${wPath}.kind`, message: "must be 'foundation', 'parallel', or 'integration'" });
+      }
+
+      const normalizedTasks = [];
+      if (!Array.isArray(wave.tasks) || wave.tasks.length === 0) {
+        errors.push({ path: `${wPath}.tasks`, message: "must be a non-empty array" });
+      } else {
+        if ((wave.kind === "foundation" || wave.kind === "integration") && wave.tasks.length !== 1) {
+          errors.push({
+            path: `${wPath}.tasks`,
+            message: `${wave.kind} wave must contain exactly 1 task (got ${wave.tasks.length})`,
+          });
+        }
+
+        for (let t = 0; t < wave.tasks.length; t += 1) {
+          const task = wave.tasks[t];
+          const tPath = `${wPath}.tasks[${t}]`;
+          if (!isPlainObject(task)) {
+            errors.push({ path: tPath, message: "must be an object" });
+            continue;
+          }
+
+          for (const key of Object.keys(task)) {
+            if (!WAVE_TASK_KEYS.has(key)) {
+              errors.push({ path: `${tPath}.${key}`, message: `additional property '${key}' is not allowed` });
+            }
+          }
+
+          if (typeof task.id !== "string" || !WAVE_TASK_ID_RE.test(task.id)) {
+            errors.push({
+              path: `${tPath}.id`,
+              message: "must match /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/",
+            });
+          } else if (seenTaskIds.has(task.id)) {
+            errors.push({
+              path: `${tPath}.id`,
+              message: `duplicate task id '${task.id}' across wave plan`,
+            });
+          } else {
+            seenTaskIds.add(task.id);
+          }
+
+          if (!isNonEmptyString(task.title)) {
+            errors.push({ path: `${tPath}.title`, message: "must be a non-empty string" });
+          }
+
+          if (!isNonEmptyString(task.instructions)) {
+            errors.push({ path: `${tPath}.instructions`, message: "must be a non-empty string" });
+          }
+
+          let workerProfile = wave.kind === "parallel" ? "leaf" : "default";
+          if (task.workerProfile !== undefined) {
+            if (typeof task.workerProfile !== "string" || !WAVE_WORKER_PROFILES.has(task.workerProfile)) {
+              errors.push({
+                path: `${tPath}.workerProfile`,
+                message: "must be 'default' or 'leaf'",
+              });
+            } else {
+              workerProfile = task.workerProfile;
+            }
+          }
+
+          const normalizedOwned = [];
+          if (!Array.isArray(task.ownedPaths) || task.ownedPaths.length === 0) {
+            errors.push({ path: `${tPath}.ownedPaths`, message: "must be a non-empty array of strings" });
+          } else {
+            for (let p = 0; p < task.ownedPaths.length; p += 1) {
+              const rawPat = task.ownedPaths[p];
+              const pPath = `${tPath}.ownedPaths[${p}]`;
+              let normPat;
+              try {
+                normPat = normalizeOwnedPattern(rawPat);
+              } catch (err) {
+                errors.push({ path: pPath, message: err.message });
+                continue;
+              }
+
+              let blockedByProt = null;
+              for (const prot of safeProtected) {
+                if (isOwnedPatternTargetingProtected(normPat, prot)) {
+                  blockedByProt = prot;
+                  break;
+                }
+              }
+              if (blockedByProt !== null) {
+                errors.push({
+                  path: pPath,
+                  message: `owned path '${normPat}' targets protected path pattern '${blockedByProt}'`,
+                });
+                continue;
+              }
+              normalizedOwned.push(normPat);
+            }
+          }
+
+          normalizedTasks.push({
+            id: task.id,
+            title: task.title,
+            instructions: task.instructions,
+            ownedPaths: normalizedOwned,
+            workerProfile,
+          });
+        }
+
+        // Enforce pairwise disjoint ownership between sibling tasks within a parallel wave
+        if (wave.kind === "parallel" && normalizedTasks.length > 1) {
+          for (let a = 0; a < normalizedTasks.length; a += 1) {
+            for (let b = a + 1; b < normalizedTasks.length; b += 1) {
+              const taskA = normalizedTasks[a];
+              const taskB = normalizedTasks[b];
+              for (const patA of taskA.ownedPaths) {
+                for (const patB of taskB.ownedPaths) {
+                  if (patternsMayOverlap(patA, patB)) {
+                    errors.push({
+                      path: `${wPath}.tasks[${b}].ownedPaths`,
+                      message: `overlapping ownedPaths between sibling tasks '${taskA.id}' ('${patA}') and '${taskB.id}' ('${patB}')`,
+                    });
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      normalizedWaves.push({
+        index: wave.index,
+        name: wave.name,
+        kind: wave.kind,
+        tasks: normalizedTasks,
+      });
+    }
+  }
+
+  if (errors.length > 0) {
+    return schemaFailure(errors);
+  }
+
+  return {
+    ok: true,
+    value: {
+      mode: obj.mode,
+      rationale: obj.rationale,
+      waves: normalizedWaves,
+    },
+  };
 }

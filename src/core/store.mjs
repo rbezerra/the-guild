@@ -16,6 +16,10 @@ export const EVENT_TYPES = Object.freeze([
   "illusionist_completed",
   "spec_approved",
   "attempt_started",
+  "wave_plan_ready",
+  "wave_started",
+  "worker_completed",
+  "wave_checkpointed",
   "attempt_checkpointed",
   "gauntlet_passed",
   "gauntlet_failed",
@@ -32,6 +36,41 @@ const EVENT_TYPE_SET = new Set(EVENT_TYPES);
 const NTFS_RETRY_CODES = new Set(["EPERM", "EBUSY"]);
 const NTFS_RETRY_DELAYS_MS = [25, 50, 100, 200, 400];
 const LOCK_START_TIME_TOLERANCE_MS = 2000;
+const questStoreLocks = new Map();
+
+function canonicalizeQuestDirKey(questDir) {
+  const resolved = path.resolve(questDir).replace(/\\/g, "/");
+  const trimmed = resolved.length > 3 ? resolved.replace(/\/+$/, "") : resolved;
+  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
+/**
+ * Serializes asynchronous quest-store operations strictly FIFO per `questDir`.
+ * Non-reentrant: callers must NOT invoke `withQuestStoreLock`, `writeStateSerialized`,
+ * or `appendEventSerialized` from inside another `withQuestStoreLock` callback.
+ */
+export function withQuestStoreLock(questDir, fn) {
+  if (typeof questDir !== "string" || questDir.trim().length === 0) {
+    return Promise.reject(new Error("withQuestStoreLock requires a non-empty questDir"));
+  }
+  if (typeof fn !== "function") {
+    return Promise.reject(new TypeError("withQuestStoreLock requires a callback function"));
+  }
+  const key = canonicalizeQuestDirKey(questDir);
+  const previous = questStoreLocks.get(key) ?? Promise.resolve();
+  const resultPromise = previous.then(() => fn());
+  const tail = resultPromise.then(
+    () => undefined,
+    () => undefined
+  );
+  questStoreLocks.set(key, tail);
+  tail.finally(() => {
+    if (questStoreLocks.get(key) === tail) {
+      questStoreLocks.delete(key);
+    }
+  });
+  return resultPromise;
+}
 
 let cachedSelfStartedAtUtc = null;
 
@@ -194,6 +233,9 @@ export function createInitialState({
   adapter = null,
   model = null,
   effort = null,
+  cliModel = null,
+  cliEffort = null,
+  artificerParallel = null,
   paladinEnabled = false,
   illusionistEnabled = false,
   lenses = [],
@@ -220,6 +262,10 @@ export function createInitialState({
     adapter: adapter ?? null,
     model: model ?? null,
     effort: effort ?? null,
+    cliModel: cliModel ?? null,
+    cliEffort: cliEffort ?? null,
+    artificerParallel: artificerParallel ? { ...artificerParallel } : null,
+    artificer: null,
     paladinEnabled: Boolean(paladinEnabled),
     illusionistEnabled: Boolean(illusionistEnabled),
     lenses: Array.isArray(lenses) ? [...lenses] : [],
@@ -449,6 +495,25 @@ export function writeState(questDir, state, options = {}) {
 }
 
 /**
+ * Concurrency-safe serialized state persistence backed by `withQuestStoreLock`.
+ * Accepts either a full state object or an updater function `(currentState) => nextState`.
+ */
+export async function writeStateSerialized(questDir, stateOrUpdater, options = {}) {
+  return await withQuestStoreLock(questDir, async () => {
+    let targetState;
+    if (typeof stateOrUpdater === "function") {
+      const current = readState(questDir);
+      const updated = await stateOrUpdater(current);
+      targetState = updated !== undefined ? updated : current;
+    } else {
+      targetState = stateOrUpdater;
+    }
+    writeState(questDir, targetState, options);
+    return targetState;
+  });
+}
+
+/**
  * Create events.jsonl if missing, truncate any incomplete trailing lines after a crash,
  * and return { nextSeq, truncatedLines }.
  * @param {string} questDir
@@ -547,6 +612,13 @@ export function appendEvent(questDir, event, secretValues = []) {
   const eventsPath = path.join(questDir, "events.jsonl");
   fs.appendFileSync(eventsPath, JSON.stringify(record) + "\n", "utf8");
   return record;
+}
+
+/**
+ * Concurrency-safe serialized chronicle event append backed by `withQuestStoreLock`.
+ */
+export async function appendEventSerialized(questDir, event, secretValues = []) {
+  return await withQuestStoreLock(questDir, () => appendEvent(questDir, event, secretValues));
 }
 
 /**

@@ -34,7 +34,10 @@ const ARTIFACT_FILE_PATTERNS = [
   /^gauntlet-report-\d+\.json$/,
   /^review-report-\d+\.json$/,
   /^attempt-\d+\.patch$/,
+  /^attempt-\d+-wave-\d+\.patch$/i,
   /^artificer-attempt-\d+\.md$/,
+  /^artificer-attempt-\d+-w\d+-[A-Za-z0-9_-]+\.md$/i,
+  /^wave-plan-\d+\.json$/i,
   /^review-diff-\d+\.patch$/,
   /^design-rev-\d+\.md$/,
 ];
@@ -44,7 +47,10 @@ const LOG_FILE_RE = /^[A-Za-z0-9._-]+\.(?:log|txt|md|json)$/i;
 const GAUNTLET_REPORT_RE = /^gauntlet-report-(\d+)\.json$/i;
 const REVIEW_REPORT_RE = /^review-report-(\d+)\.json$/i;
 const ATTEMPT_PATCH_RE = /^attempt-(\d+)\.patch$/i;
+const WAVE_PLAN_RE = /^wave-plan-(\d+)\.json$/i;
+const WAVE_PATCH_RE = /^attempt-(\d+)-wave-(\d+)\.patch$/i;
 const ARTIFICER_NOTES_RE = /^artificer-attempt-(\d+)\.md$/i;
+const WORKER_NOTES_RE = /^artificer-attempt-(\d+)-w(\d+)-([A-Za-z0-9_-]+)\.md$/i;
 const REVIEW_DIFF_RE = /^review-diff-(\d+)\.patch$/i;
 const DESIGN_REV_RE = /^design-rev-(\d+)\.md$/i;
 
@@ -1078,9 +1084,31 @@ export function discoverQuestArtifacts(questDir, state = {}, secretValues = []) 
     const rB = REVIEW_REPORT_RE.test(b);
     if (rA && rB) return numericSuffix(a, REVIEW_REPORT_RE) - numericSuffix(b, REVIEW_REPORT_RE);
 
+    const wpA = WAVE_PLAN_RE.test(a);
+    const wpB = WAVE_PLAN_RE.test(b);
+    if (wpA && wpB) return numericSuffix(a, WAVE_PLAN_RE) - numericSuffix(b, WAVE_PLAN_RE);
+
+    const wPatchA = WAVE_PATCH_RE.exec(a);
+    const wPatchB = WAVE_PATCH_RE.exec(b);
+    if (wPatchA && wPatchB) {
+      const attDiff = Number.parseInt(wPatchA[1], 10) - Number.parseInt(wPatchB[1], 10);
+      if (attDiff !== 0) return attDiff;
+      return Number.parseInt(wPatchA[2], 10) - Number.parseInt(wPatchB[2], 10);
+    }
+
     const pA = ATTEMPT_PATCH_RE.test(a);
     const pB = ATTEMPT_PATCH_RE.test(b);
     if (pA && pB) return numericSuffix(a, ATTEMPT_PATCH_RE) - numericSuffix(b, ATTEMPT_PATCH_RE);
+
+    const wnA = WORKER_NOTES_RE.exec(a);
+    const wnB = WORKER_NOTES_RE.exec(b);
+    if (wnA && wnB) {
+      const attDiff = Number.parseInt(wnA[1], 10) - Number.parseInt(wnB[1], 10);
+      if (attDiff !== 0) return attDiff;
+      const waveDiff = Number.parseInt(wnA[2], 10) - Number.parseInt(wnB[2], 10);
+      if (waveDiff !== 0) return waveDiff;
+      return wnA[3].localeCompare(wnB[3]);
+    }
 
     const nA = ARTIFICER_NOTES_RE.test(a);
     const nB = ARTIFICER_NOTES_RE.test(b);
@@ -1153,11 +1181,31 @@ export function discoverQuestArtifacts(questDir, state = {}, secretValues = []) 
           findingCounts: { blocker: 0, major: 0, nit: 0 },
         };
       }
+    } else if (WAVE_PLAN_RE.test(name)) {
+      category = "artifacts";
+      const num = numericSuffix(name, WAVE_PLAN_RE);
+      label = `Wave Plan #${num}`;
+      meta = { attempt: num };
+    } else if (WAVE_PATCH_RE.test(name)) {
+      category = "patches";
+      const match = WAVE_PATCH_RE.exec(name);
+      const attemptNum = Number.parseInt(match[1], 10);
+      const waveNum = Number.parseInt(match[2], 10);
+      label = `Attempt #${attemptNum} Wave #${waveNum} Patch`;
+      meta = { attempt: attemptNum, wave: waveNum };
     } else if (ATTEMPT_PATCH_RE.test(name)) {
       category = "patches";
       const num = numericSuffix(name, ATTEMPT_PATCH_RE);
       label = `Attempt #${num} Patch`;
       meta = { attempt: num };
+    } else if (WORKER_NOTES_RE.test(name)) {
+      category = "patches";
+      const match = WORKER_NOTES_RE.exec(name);
+      const attemptNum = Number.parseInt(match[1], 10);
+      const waveNum = Number.parseInt(match[2], 10);
+      const taskId = match[3];
+      label = `Artificer Notes #${attemptNum} W${waveNum} (${taskId})`;
+      meta = { attempt: attemptNum, wave: waveNum, taskId };
     } else if (ARTIFICER_NOTES_RE.test(name)) {
       category = "patches";
       const num = numericSuffix(name, ARTIFICER_NOTES_RE);

@@ -5,9 +5,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureRuntimeDirs, spawnProcess } from "./process.mjs";
 import { redact } from "./redactor.mjs";
+import { matchesAnyOwnedPattern } from "./validators.mjs";
 
 const DEFAULT_GUILD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const DEFAULT_GIT_TIMEOUT_MS = 60000;
+const WORKTREE_REMOVE_RETRY_DELAYS_MS = [100, 250, 500, 1000];
+const WORKTREE_TRANSIENT_LOCK_RE =
+  /permission denied|device or resource busy|\beperm\b|\bebusy\b|unable to unlink|failed to delete/i;
+const WORKTREE_APPLY_CHUNK_SIZE = 50;
 
 function normalizeOpts(opts) {
   if (Array.isArray(opts)) {
@@ -634,13 +639,48 @@ export async function auditWriteChanges(
     );
   }
 
-  const filesChanged = [...new Set(
-    statusEntries
-      .filter((entry) => entry.status !== "!!")
-      .map((entry) => entry.path)
-  )].sort();
+  const nonIgnoredEntries = statusEntries.filter((entry) => entry.status !== "!!");
+  const filesChanged = [...new Set(nonIgnoredEntries.map((entry) => entry.path))].sort();
+  const touchedPathSet = new Set();
+  for (const entry of nonIgnoredEntries) {
+    touchedPathSet.add(entry.path);
+    if (entry.origPath) {
+      touchedPathSet.add(entry.origPath);
+    }
+  }
+  const touchedPaths = [...touchedPathSet].sort();
+
+  const normalizedOpts = normalizeOpts(opts);
+  if (Array.isArray(normalizedOpts.ownedPaths) && normalizedOpts.ownedPaths.length > 0) {
+    const outOfScope = touchedPaths.filter(
+      (p) => !matchesAnyOwnedPattern(p, normalizedOpts.ownedPaths)
+    );
+    if (outOfScope.length > 0) {
+      throw createGitError(
+        `Out-of-scope file modification(s) outside ownedPaths: ${outOfScope.join(", ")}`,
+        "OWNED_PATH_VIOLATION",
+        {
+          files: outOfScope,
+          ownedPaths: normalizedOpts.ownedPaths,
+          violation: {
+            type: "owned_path",
+            files: outOfScope,
+          },
+        }
+      );
+    }
+  }
 
   if (filesChanged.length === 0) {
+    if (normalizedOpts.allowZeroDiff === true) {
+      return {
+        ok: true,
+        filesChanged: [],
+        touchedPaths: [],
+        modifiedPreexistingTests: [],
+        zeroDiff: true,
+      };
+    }
     throw createGitError(
       "Artificer attempt produced zero working-tree changes.",
       "ZERO_DIFF",
@@ -665,6 +705,7 @@ export async function auditWriteChanges(
   return {
     ok: true,
     filesChanged,
+    touchedPaths,
     modifiedPreexistingTests,
   };
 }
@@ -675,23 +716,52 @@ export async function auditWriteChanges(
  */
 export async function createCheckpointCommit(repoPath, attemptNumber, patchOutPath, opts = {}) {
   const normalized = normalizeOpts(opts);
-  const secretValues = Array.isArray(normalized.secretValues) ? normalized.secretValues : [];
   const prevSha = await getHeadSha(repoPath, normalized);
+  const commitMessage =
+    Number.isInteger(normalized.waveNumber) && normalized.waveNumber > 0
+      ? `wip(guild): attempt ${attemptNumber} wave ${normalized.waveNumber}`
+      : `wip(guild): attempt ${attemptNumber}`;
 
   await runGit(repoPath, ["add", "-A"], normalized);
   await runGit(
     repoPath,
-    ["commit", "--no-verify", "-m", `wip(guild): attempt ${attemptNumber}`],
+    ["commit", "--no-verify", "-m", commitMessage],
     normalized
   );
   const sha = await getHeadSha(repoPath, normalized);
 
-  const rawPatch = await getDiff(repoPath, prevSha, sha, normalized);
+  await writeRangePatch(repoPath, prevSha, sha, patchOutPath, normalized);
+
+  return { sha, patchPath: patchOutPath };
+}
+
+/**
+ * Writes a redacted, LF-normalized unified diff between `fromSha` and `toSha` to `patchOutPath`.
+ */
+export async function writeRangePatch(repoPath, fromSha, toSha, patchOutPath, opts = {}) {
+  const normalized = normalizeOpts(opts);
+  const secretValues = Array.isArray(normalized.secretValues) ? normalized.secretValues : [];
+  const rawPatch = await getDiff(repoPath, fromSha, toSha, normalized);
   const patchText = redact(rawPatch.replace(/\r\n/g, "\n"), secretValues);
   fs.mkdirSync(path.dirname(patchOutPath), { recursive: true });
   fs.writeFileSync(patchOutPath, patchText, "utf8");
+  return { patchPath: patchOutPath };
+}
 
-  return { sha, patchPath: patchOutPath };
+/**
+ * Lists all changed file paths between `fromSha` and `toSha`.
+ */
+export async function listChangedFiles(repoPath, fromSha, toSha, opts = {}) {
+  if (!fromSha || !toSha || fromSha === toSha) {
+    return [];
+  }
+  const result = await runGit(
+    repoPath,
+    ["diff", "--name-only", fromSha, toSha],
+    opts,
+    { extraGlobalArgs: ["-c", "core.quotepath=false"] }
+  );
+  return parseNameOnlyLines(result.stdoutText);
 }
 
 /**
@@ -844,6 +914,297 @@ export async function detectUnpersistedSquash(repoPath, baseSha, lastCheckpointS
   }
 
   return headSha;
+}
+
+/**
+ * Detects an unpersisted per-wave checkpoint commit on crash recovery:
+ * returns `HEAD` SHA iff `HEAD !== expectedLastCheckpointSha`, `HEAD` has single parent
+ * `expectedLastCheckpointSha`, and commit subject equals `wip(guild): attempt <A> wave <W>`.
+ */
+export async function detectUnpersistedWaveCheckpoint(
+  repoPath,
+  expectedLastCheckpointSha,
+  attemptNumber,
+  waveNumber,
+  opts = {}
+) {
+  if (
+    !expectedLastCheckpointSha ||
+    !Number.isInteger(attemptNumber) ||
+    attemptNumber <= 0 ||
+    !Number.isInteger(waveNumber) ||
+    waveNumber <= 0
+  ) {
+    return null;
+  }
+
+  const headSha = await getHeadSha(repoPath, opts);
+  if (headSha === expectedLastCheckpointSha) {
+    return null;
+  }
+
+  const parentsResult = await runGit(
+    repoPath,
+    ["show", "-s", "--format=%P", headSha],
+    opts
+  );
+  const parents = parentsResult.stdoutText.trim().split(/\s+/).filter(Boolean);
+  if (parents.length !== 1 || parents[0] !== expectedLastCheckpointSha) {
+    return null;
+  }
+
+  const subjectResult = await runGit(
+    repoPath,
+    ["show", "-s", "--format=%s", headSha],
+    opts
+  );
+  const expectedSubject = `wip(guild): attempt ${attemptNumber} wave ${waveNumber}`;
+  if (subjectResult.stdoutText.trim() !== expectedSubject) {
+    return null;
+  }
+
+  return headSha;
+}
+
+function canonicalizeForContainment(targetPath) {
+  const resolved = path.resolve(targetPath);
+  let current = resolved;
+  const suffix = [];
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    suffix.unshift(path.basename(current));
+    current = parent;
+  }
+  let realBase = current;
+  try {
+    realBase = fs.realpathSync(current);
+  } catch {
+    realBase = current;
+  }
+  const joined = suffix.length > 0 ? path.join(realBase, ...suffix) : realBase;
+  const posix = joined.replace(/\\/g, "/").replace(/\/+$/, "");
+  return process.platform === "win32" ? posix.toLowerCase() : posix;
+}
+
+function defaultSleepAsync(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Creates a detached or named-branch `git worktree` checkout outside `repoPath`.
+ */
+export async function createWorktree(repoPath, worktreePath, baseRef, opts = {}) {
+  const normalized = normalizeOpts(opts);
+  if (typeof worktreePath !== "string" || worktreePath.trim().length === 0) {
+    throw createGitError("createWorktree requires a non-empty worktreePath.", "INVALID_WORKTREE_PATH");
+  }
+  if (fs.existsSync(worktreePath)) {
+    throw createGitError(
+      `Worktree path already exists: ${worktreePath}`,
+      "WORKTREE_EXISTS",
+      { worktreePath }
+    );
+  }
+
+  const canonRepo = canonicalizeForContainment(repoPath);
+  const canonWt = canonicalizeForContainment(worktreePath);
+  if (canonWt === canonRepo || canonWt.startsWith(`${canonRepo}/`)) {
+    throw createGitError(
+      `Worktree path "${worktreePath}" must not be inside target repository "${repoPath}".`,
+      "INVALID_WORKTREE_PATH",
+      { repoPath, worktreePath }
+    );
+  }
+
+  fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+
+  const args =
+    typeof normalized.branchName === "string" && normalized.branchName.trim().length > 0
+      ? ["worktree", "add", "-b", normalized.branchName.trim(), worktreePath, baseRef]
+      : ["worktree", "add", "--detach", worktreePath, baseRef];
+
+  await runGit(repoPath, args, normalized);
+  const headSha = await getHeadSha(worktreePath, normalized);
+  return {
+    worktreePath,
+    headSha,
+    branchName:
+      typeof normalized.branchName === "string" && normalized.branchName.trim().length > 0
+        ? normalized.branchName.trim()
+        : null,
+  };
+}
+
+/**
+ * Prunes stale worktree administrative metadata via `git worktree prune`.
+ */
+export async function pruneWorktrees(repoPath, opts = {}) {
+  await runGit(repoPath, ["worktree", "prune"], opts);
+  return { ok: true };
+}
+
+/**
+ * Lists all registered Git worktrees by parsing `git worktree list --porcelain`.
+ */
+export async function listWorktrees(repoPath, opts = {}) {
+  const result = await runGit(repoPath, ["worktree", "list", "--porcelain"], opts);
+  const raw = result.stdoutText.replace(/\r\n/g, "\n").trim();
+  if (!raw) {
+    return [];
+  }
+
+  const entries = [];
+  const blocks = raw.split(/\n\n+/);
+  for (const block of blocks) {
+    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 0) {
+      continue;
+    }
+    const item = {
+      path: "",
+      head: null,
+      branch: null,
+      detached: false,
+      bare: false,
+      prunable: false,
+    };
+    for (const line of lines) {
+      if (line.startsWith("worktree ")) {
+        item.path = line.slice("worktree ".length).trim();
+      } else if (line.startsWith("HEAD ")) {
+        item.head = line.slice("HEAD ".length).trim();
+      } else if (line.startsWith("branch ")) {
+        item.branch = line.slice("branch ".length).trim();
+      } else if (line === "detached") {
+        item.detached = true;
+      } else if (line === "bare") {
+        item.bare = true;
+      } else if (line === "prunable" || line.startsWith("prunable ")) {
+        item.prunable = true;
+      }
+    }
+    if (item.path) {
+      entries.push(item);
+    }
+  }
+  return entries;
+}
+
+/**
+ * Idempotently removes a Git worktree with Windows/NTFS transient lock retries,
+ * best-effort directory cleanup fallback, and unconditional `git worktree prune`.
+ */
+export async function removeWorktree(repoPath, worktreePath, opts = {}) {
+  const normalized = normalizeOpts(opts);
+  const sleepFn = typeof normalized.sleepFn === "function" ? normalized.sleepFn : defaultSleepAsync;
+  const execGit = typeof normalized.runGitFn === "function" ? normalized.runGitFn : runGit;
+  let lastError = null;
+  let warning = null;
+
+  for (let attempt = 0; attempt < WORKTREE_REMOVE_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      await execGit(repoPath, ["worktree", "remove", "--force", worktreePath], normalized);
+      lastError = null;
+      break;
+    } catch (err) {
+      lastError = err;
+      const detail = `${err?.stderr ?? ""} ${err?.message ?? ""}`;
+      const isTransient =
+        WORKTREE_TRANSIENT_LOCK_RE.test(detail) ||
+        err?.code === "EPERM" ||
+        err?.code === "EBUSY";
+      if (!isTransient || attempt >= WORKTREE_REMOVE_RETRY_DELAYS_MS.length - 1) {
+        break;
+      }
+      await sleepFn(WORKTREE_REMOVE_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+
+  if (worktreePath && fs.existsSync(worktreePath)) {
+    try {
+      fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch (rmErr) {
+      warning = rmErr?.message || String(rmErr);
+    }
+  }
+
+  let pruned = false;
+  try {
+    await execGit(repoPath, ["worktree", "prune"], normalized);
+    pruned = true;
+  } catch (pruneErr) {
+    warning = warning || pruneErr?.message || String(pruneErr);
+  }
+
+  const removed = !worktreePath || !fs.existsSync(worktreePath);
+  if (!removed && !warning && lastError) {
+    warning = lastError.message;
+  }
+
+  return {
+    removed,
+    pruned,
+    warning: removed ? null : (warning ?? `Worktree directory still exists: ${worktreePath}`),
+  };
+}
+
+/**
+ * Deterministically applies all tracked/untracked changes from an audited worker worktree
+ * onto `repoPath` via `git write-tree` + delete-before-checkout ordering (chunked for Windows).
+ */
+export async function applyWorktreeChanges(repoPath, worktreePath, baseSha, opts = {}) {
+  const normalized = normalizeOpts(opts);
+  await runGit(worktreePath, ["add", "-A"], normalized);
+
+  const diffResult = await runGit(
+    worktreePath,
+    ["diff", "--cached", "--name-status", "-z", "--no-renames", baseSha],
+    normalized,
+    { extraGlobalArgs: ["-c", "core.quotepath=false"] }
+  );
+
+  const tokens = diffResult.stdoutText.split("\0");
+  const deletedSet = new Set();
+  const addedOrModifiedSet = new Set();
+
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const statusCode = tokens[i];
+    const relPathRaw = tokens[i + 1];
+    if (!statusCode || !relPathRaw) {
+      continue;
+    }
+    const relPath = relPathRaw.replace(/\\/g, "/");
+    if (statusCode === "D") {
+      deletedSet.add(relPath);
+    } else {
+      addedOrModifiedSet.add(relPath);
+    }
+  }
+
+  const deleted = [...deletedSet].sort();
+  const addedOrModified = [...addedOrModifiedSet].sort();
+
+  const treeRes = await runGit(worktreePath, ["write-tree"], normalized);
+  const treeSha = treeRes.stdoutText.trim();
+
+  for (let i = 0; i < deleted.length; i += WORKTREE_APPLY_CHUNK_SIZE) {
+    const chunk = deleted.slice(i, i + WORKTREE_APPLY_CHUNK_SIZE);
+    await runGit(repoPath, ["rm", "-f", "--ignore-unmatch", "--", ...chunk], normalized);
+  }
+
+  for (let i = 0; i < addedOrModified.length; i += WORKTREE_APPLY_CHUNK_SIZE) {
+    const chunk = addedOrModified.slice(i, i + WORKTREE_APPLY_CHUNK_SIZE);
+    await runGit(repoPath, ["checkout", treeSha, "--", ...chunk], normalized);
+  }
+
+  return {
+    treeSha,
+    addedOrModified,
+    deleted,
+  };
 }
 
 /**

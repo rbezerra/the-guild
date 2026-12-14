@@ -133,8 +133,6 @@ export async function runPaladinReview({
       cwd: repoPath,
       permissionMode: "read_only",
       outputSchemaPath: schemaPath,
-      model: state.model ?? undefined,
-      effort: state.effort ?? undefined,
       timeoutMs,
       step: `paladin-${attempt}`,
     });

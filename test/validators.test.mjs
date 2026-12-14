@@ -6,23 +6,32 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   ALLOWED_LENSES,
+  ALLOWED_ROLE_OVERRIDE_KEYS,
+  DEFAULT_ARTIFICER_PARALLEL,
   DEFAULT_LENSES,
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_RETRY_LIMITS,
   DEFAULT_TEST_FILE_PATTERNS,
   DEFAULT_TIMEOUTS_SEC,
+  compileGlobMatcher,
   extractFirstH1Heading,
   findUnresolvedCheckpoints,
+  isOwnedPatternTargetingProtected,
+  matchesAnyOwnedPattern,
+  normalizeOwnedPattern,
+  patternsMayOverlap,
   sanitizeMarkdownArtifact,
   validateLocalConfig,
   validateManifest,
   validateMarkdownArtifact,
   validateReviewReport,
+  validateWavePlan,
 } from "../src/core/validators.mjs";
 import {
   canonicalizePath,
   resolveBranchName,
   resolveConfig,
+  resolveRoleModelEffort,
   slugifyTitle,
 } from "../src/config/manifest.mjs";
 
@@ -1071,6 +1080,383 @@ test("resolveConfig resolves repo via reverse path lookup and enforces strict ov
     assert.equal(resolvedNoLocal.effective.model, null);
     assert.equal(resolvedNoLocal.effective.paladinEnabled, false);
     assert.deepEqual(resolvedNoLocal.effective.lenses, ["zoom-out", "design"]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("validateManifest and validateLocalConfig validate artificerParallel and roleOverrides", () => {
+  assert.deepEqual(DEFAULT_ARTIFICER_PARALLEL, {
+    enabled: false,
+    maxWorkers: 2,
+    maxPlanRetries: 2,
+    plannerTimeoutSec: 180,
+    workerTimeoutSec: null,
+    fallbackToSingle: true,
+  });
+  assert.deepEqual(ALLOWED_ROLE_OVERRIDE_KEYS, [
+    "sage",
+    "goldfish",
+    "illusionist",
+    "artificer",
+    "artificerPlanner",
+    "artificerWorker",
+    "paladin",
+    "bard",
+  ]);
+
+  const manifestDefault = validateManifest(minimalManifest());
+  assert.equal(manifestDefault.ok, true);
+  assert.deepEqual(manifestDefault.value.artificerParallel, DEFAULT_ARTIFICER_PARALLEL);
+
+  const manifestCustom = validateManifest(
+    minimalManifest({
+      artificerParallel: {
+        enabled: true,
+        maxWorkers: 4,
+        maxPlanRetries: 3,
+        plannerTimeoutSec: 120,
+        workerTimeoutSec: 300,
+        fallbackToSingle: false,
+      },
+    })
+  );
+  assert.equal(manifestCustom.ok, true);
+  assert.equal(manifestCustom.value.artificerParallel.enabled, true);
+  assert.equal(manifestCustom.value.artificerParallel.maxWorkers, 4);
+  assert.equal(manifestCustom.value.artificerParallel.workerTimeoutSec, 300);
+
+  const manifestBad = validateManifest(
+    minimalManifest({
+      artificerParallel: {
+        enabled: "yes",
+        maxWorkers: 9,
+        maxPlanRetries: 6,
+        plannerTimeoutSec: 5,
+        workerTimeoutSec: 2,
+        unknownKey: true,
+      },
+    })
+  );
+  assert.equal(manifestBad.ok, false);
+  assert.equal(manifestBad.code, "SCHEMA_VIOLATION");
+  const mPaths = new Set(manifestBad.errors.map((e) => e.path));
+  assert.ok(mPaths.has("$.artificerParallel.enabled"));
+  assert.ok(mPaths.has("$.artificerParallel.maxWorkers"));
+  assert.ok(mPaths.has("$.artificerParallel.maxPlanRetries"));
+  assert.ok(mPaths.has("$.artificerParallel.plannerTimeoutSec"));
+  assert.ok(mPaths.has("$.artificerParallel.workerTimeoutSec"));
+  assert.ok(mPaths.has("$.artificerParallel.unknownKey"));
+
+  const localValid = validateLocalConfig({
+    schemaVersion: 1,
+    artificerParallel: { enabled: true, maxWorkers: 3 },
+    roleOverrides: {
+      sage: { model: "sage-model", effort: "high" },
+      artificerPlanner: { model: "planner-model" },
+      artificerWorker: { model: "worker-fast", effort: "low" },
+    },
+  });
+  assert.equal(localValid.ok, true);
+  assert.deepEqual(localValid.value.artificerParallel, { enabled: true, maxWorkers: 3 });
+  assert.deepEqual(localValid.value.roleOverrides.artificerWorker, {
+    model: "worker-fast",
+    effort: "low",
+  });
+
+  const localInvalid = validateLocalConfig({
+    schemaVersion: 1,
+    artificerParallel: { enabled: true, maxWorkers: 0, extra: 1 },
+    roleOverrides: {
+      invalidRole: { model: "x" },
+      artificerWorker: { model: "", unknownProp: "x" },
+    },
+  });
+  assert.equal(localInvalid.ok, false);
+  const lPaths = new Set(localInvalid.errors.map((e) => e.path));
+  assert.ok(lPaths.has("$.artificerParallel.maxWorkers"));
+  assert.ok(lPaths.has("$.artificerParallel.extra"));
+  assert.ok(lPaths.has("$.roleOverrides.invalidRole"));
+  assert.ok(lPaths.has("$.roleOverrides.artificerWorker.model"));
+  assert.ok(lPaths.has("$.roleOverrides.artificerWorker.unknownProp"));
+});
+
+test("validateWavePlan enforces schema parity, path normalization, protected-path separation, and sibling disjointness", () => {
+  const wavePlanSchema = JSON.parse(
+    fs.readFileSync(path.join(ROOT, "schemas", "wave-plan.schema.json"), "utf8")
+  );
+  assert.deepEqual(wavePlanSchema.properties.mode.enum, ["single", "waves"]);
+
+  // Valid single mode
+  const singleRes = validateWavePlan(
+    { mode: "single", rationale: "Small 2-file change.", waves: [] },
+    { protectedPaths: DEFAULT_PROTECTED_PATHS }
+  );
+  assert.equal(singleRes.ok, true);
+  assert.equal(singleRes.value.mode, "single");
+
+  // Valid multi-wave plan with subtree globs allowed despite DEFAULT_PROTECTED_PATHS containing **/Dockerfile*
+  const wavesRes = validateWavePlan(
+    {
+      mode: "waves",
+      rationale: "Clean foundation -> parallel -> integration split.",
+      waves: [
+        {
+          index: 1,
+          name: "foundation",
+          kind: "foundation",
+          tasks: [
+            {
+              id: "core-contracts",
+              title: "Define schemas and validators",
+              instructions: "Implement core validators.",
+              ownedPaths: ["./src/core/validators.mjs", "schemas\\wave-plan.schema.json"],
+            },
+          ],
+        },
+        {
+          index: 2,
+          name: "parallel-modules",
+          kind: "parallel",
+          tasks: [
+            {
+              id: "cli-work",
+              title: "Update CLI",
+              instructions: "Update CLI modules.",
+              ownedPaths: ["src/cli/**", "src/core/*.mjs"],
+            },
+            {
+              id: "observer-work",
+              title: "Update Observer",
+              instructions: "Update observer modules.",
+              ownedPaths: ["src/observer/", "src/core/*.json", "test/**"],
+              workerProfile: "leaf",
+            },
+          ],
+        },
+        {
+          index: 3,
+          name: "integration",
+          kind: "integration",
+          tasks: [
+            {
+              id: "wire-all",
+              title: "Final wiring",
+              instructions: "Wire everything.",
+              ownedPaths: ["bin/guild.mjs"],
+              workerProfile: "default",
+            },
+          ],
+        },
+      ],
+    },
+    { protectedPaths: DEFAULT_PROTECTED_PATHS }
+  );
+  assert.equal(wavesRes.ok, true, JSON.stringify(wavesRes.errors));
+  assert.deepEqual(wavesRes.value.waves[0].tasks[0].ownedPaths, [
+    "src/core/validators.mjs",
+    "schemas/wave-plan.schema.json",
+  ]);
+  assert.equal(wavesRes.value.waves[0].tasks[0].workerProfile, "default");
+  assert.equal(wavesRes.value.waves[1].tasks[0].workerProfile, "leaf");
+  assert.deepEqual(wavesRes.value.waves[1].tasks[1].ownedPaths, [
+    "src/observer/**",
+    "src/core/*.json",
+    "test/**",
+  ]);
+
+  // Path helper invariants
+  assert.equal(normalizeOwnedPattern("./src\\sub/"), "src/sub/**");
+  assert.throws(() => normalizeOwnedPattern("../outside.js"));
+  assert.throws(() => normalizeOwnedPattern("/etc/passwd"));
+  assert.throws(() => normalizeOwnedPattern("C:\\secret.txt"));
+  assert.throws(() => normalizeOwnedPattern(".git/config"));
+  assert.throws(() => normalizeOwnedPattern("a\0b"));
+  assert.equal(matchesAnyOwnedPattern("src/Observer/App.js", ["src/observer/**"]), true);
+  assert.equal(compileGlobMatcher("**/Dockerfile*").test("api/Dockerfile.dev"), true);
+
+  // Protected-path separation checks
+  assert.equal(isOwnedPatternTargetingProtected("src/observer/**", "**/Dockerfile*"), false);
+  assert.equal(isOwnedPatternTargetingProtected("test/**", "**/Dockerfile*"), false);
+  assert.equal(isOwnedPatternTargetingProtected("src/core/*.mjs", "**/Dockerfile*"), false);
+  assert.equal(isOwnedPatternTargetingProtected("src/core/*.mjs", "docker-compose*.yml"), false);
+  assert.equal(isOwnedPatternTargetingProtected("src/Dockerfile", "**/Dockerfile*"), true);
+  assert.equal(isOwnedPatternTargetingProtected("src/**/Dockerfile*", "**/Dockerfile*"), true);
+  assert.equal(isOwnedPatternTargetingProtected(".github/workflows/**", ".github/workflows/**"), true);
+  assert.equal(isOwnedPatternTargetingProtected("scripts/**", "scripts/**"), true);
+  assert.equal(isOwnedPatternTargetingProtected("Makefile", "Makefile"), true);
+  assert.equal(isOwnedPatternTargetingProtected("docker-compose.yml", "docker-compose*.yml"), true);
+  assert.equal(isOwnedPatternTargetingProtected("**", "Makefile"), true);
+
+  // Disjoint vs overlapping siblings
+  assert.equal(patternsMayOverlap("src/a.mjs", "src/b.mjs"), false);
+  assert.equal(patternsMayOverlap("src/cli/**", "src/observer/**"), false);
+  assert.equal(patternsMayOverlap("src/*.mjs", "src/*.json"), false);
+  assert.equal(patternsMayOverlap("src/a.mjs", "SRC/A.MJS"), true);
+  assert.equal(patternsMayOverlap("src/**", "src/a.mjs"), true);
+  assert.equal(patternsMayOverlap("src/*.mjs", "src/foo.mjs"), true);
+
+  // Reject invalid wave plan structures & sibling overlaps & protected paths
+  const invalidPlan = validateWavePlan(
+    {
+      mode: "waves",
+      rationale: "Broken plan",
+      extraTop: true,
+      waves: [
+        {
+          index: 2,
+          name: "bad-foundation",
+          kind: "foundation",
+          tasks: [
+            {
+              id: "bad.dot",
+              title: "T1",
+              instructions: "Do",
+              ownedPaths: [".github/workflows/ci.yml", "**"],
+            },
+            {
+              id: "bad.dot",
+              title: "T2",
+              instructions: "Do",
+              ownedPaths: ["../escape.js"],
+            },
+          ],
+        },
+        {
+          index: 2,
+          name: "overlap-wave",
+          kind: "parallel",
+          tasks: [
+            { id: "sib-a", title: "A", instructions: "Do A", ownedPaths: ["src/*.mjs"] },
+            { id: "sib-b", title: "B", instructions: "Do B", ownedPaths: ["SRC/foo.mjs"] },
+          ],
+        },
+      ],
+    },
+    { protectedPaths: DEFAULT_PROTECTED_PATHS }
+  );
+  assert.equal(invalidPlan.ok, false);
+  assert.equal(invalidPlan.code, "SCHEMA_VIOLATION");
+  assert.ok(invalidPlan.errors.some((e) => e.path === "$.extraTop"));
+  assert.ok(invalidPlan.errors.some((e) => e.message.includes("sequential")));
+  assert.ok(invalidPlan.errors.some((e) => e.message.includes("exactly 1 task")));
+  assert.ok(invalidPlan.errors.some((e) => e.path.endsWith(".id")));
+  assert.ok(invalidPlan.errors.some((e) => e.message.includes("protected path")));
+  assert.ok(invalidPlan.errors.some((e) => e.message.includes("overlapping ownedPaths")));
+});
+
+test("resolveConfig and resolveRoleModelEffort enforce CLI, roleOverrides, worker overrides, and legacy state provenance", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "guild-role-cfg-"));
+  try {
+    const reposDir = path.join(tmpDir, "repos");
+    fs.mkdirSync(reposDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(reposDir, "demo.json"),
+      JSON.stringify(
+        minimalManifest({
+          name: "demo",
+          artificerParallel: { enabled: true, maxWorkers: 3 },
+        })
+      ),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, "guild.local.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        defaultAdapter: "mock",
+        model: "local-default",
+        effort: "medium",
+        artificerParallel: { maxWorkers: 4 },
+        roleOverrides: {
+          sage: { model: "sage-special", effort: "high" },
+          artificer: { model: "artificer-base", effort: "high" },
+          artificerPlanner: { model: "planner-special", effort: "low" },
+          artificerWorker: { model: "worker-fast", effort: "low" },
+        },
+      }),
+      "utf8"
+    );
+
+    // No CLI --model: localConfig.model must NOT shadow roleOverrides
+    const resolvedNoCli = resolveConfig({ guildRoot: tmpDir, repoArg: "demo" });
+    assert.equal(resolvedNoCli.effective.artificerParallel.enabled, true);
+    assert.equal(resolvedNoCli.effective.artificerParallel.maxWorkers, 4);
+    assert.equal(resolvedNoCli.effective.cliModel, null);
+
+    const stateNoCli = {
+      model: resolvedNoCli.effective.model,
+      effort: resolvedNoCli.effective.effort,
+      cliModel: resolvedNoCli.effective.cliModel,
+      cliEffort: resolvedNoCli.effective.cliEffort,
+      artificerParallel: resolvedNoCli.effective.artificerParallel,
+    };
+    assert.deepEqual(
+      resolveRoleModelEffort({ role: "sage", state: stateNoCli, localConfig: resolvedNoCli.localConfig }),
+      { model: "sage-special", effort: "high" }
+    );
+    assert.deepEqual(
+      resolveRoleModelEffort({
+        role: "artificer",
+        profile: "planner",
+        state: stateNoCli,
+        localConfig: resolvedNoCli.localConfig,
+      }),
+      { model: "planner-special", effort: "low" }
+    );
+    assert.deepEqual(
+      resolveRoleModelEffort({
+        role: "artificer",
+        profile: "leaf",
+        state: stateNoCli,
+        localConfig: resolvedNoCli.localConfig,
+      }),
+      { model: "worker-fast", effort: "low" }
+    );
+
+    // CLI --model and --worker-model overrides + --max-workers 1 disabling parallel
+    const resolvedCli = resolveConfig({
+      guildRoot: tmpDir,
+      repoArg: "demo",
+      cliOverrides: {
+        model: "cli-override",
+        effort: "max",
+        workerModel: "cli-leaf",
+        workerEffort: "minimal",
+        maxWorkers: 1,
+      },
+    });
+    assert.equal(resolvedCli.effective.artificerParallel.enabled, false);
+    assert.equal(resolvedCli.effective.artificerParallel.maxWorkers, 1);
+    assert.equal(resolvedCli.effective.cliModel, "cli-override");
+
+    const stateCli = {
+      model: resolvedCli.effective.model,
+      effort: resolvedCli.effective.effort,
+      cliModel: resolvedCli.effective.cliModel,
+      cliEffort: resolvedCli.effective.cliEffort,
+      artificerParallel: resolvedCli.effective.artificerParallel,
+    };
+    assert.deepEqual(
+      resolveRoleModelEffort({ role: "sage", state: stateCli, localConfig: resolvedCli.localConfig }),
+      { model: "cli-override", effort: "max" }
+    );
+    assert.deepEqual(
+      resolveRoleModelEffort({
+        role: "artificer",
+        profile: "leaf",
+        state: stateCli,
+        localConfig: resolvedCli.localConfig,
+      }),
+      { model: "cli-leaf", effort: "minimal" }
+    );
+
+    // Legacy state.json lacking cliModel/cliEffort still honors roleOverrides when state.model === localConfig.model
+    const legacyState = { model: "local-default", effort: "medium" };
+    assert.deepEqual(
+      resolveRoleModelEffort({ role: "sage", state: legacyState, localConfig: resolvedNoCli.localConfig }),
+      { model: "sage-special", effort: "high" }
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

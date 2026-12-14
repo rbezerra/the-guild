@@ -204,8 +204,6 @@ export async function runBard({
       promptFile: promptArtifact.absPath,
       cwd: questDir,
       permissionMode: "read_only",
-      model: state.model ?? undefined,
-      effort: state.effort ?? undefined,
       timeoutMs,
       step: `bard-${lang}`,
     });
