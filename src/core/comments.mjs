@@ -1,3 +1,4 @@
+import { parseFailureSummaryFromExcerpt } from "./gauntlet-parser.mjs";
 import { collectSecretValues, redact } from "./redactor.mjs";
 import { computeStringSha256, writeArtifact } from "./store.mjs";
 import { addUsage, formatGold } from "./usage.mjs";
@@ -8,6 +9,9 @@ export const MAX_GAUNTLET_EXCERPT_CHARS = 500;
 export const MAX_LISTED_FILES = 15;
 export const MAX_LISTED_FINDINGS = 5;
 export const MAX_LISTED_GOLD_TASKS = 5;
+export const MAX_LISTED_GAUNTLET_FAILURES = 10;
+export const MAX_GAUNTLET_FAILURE_NAME_CHARS = 120;
+export const MAX_GAUNTLET_FAILURE_REASON_CHARS = 220;
 
 /**
  * Combines environment secrets (`collectSecretValues(env)`) with explicit caller secret values
@@ -506,6 +510,142 @@ export function formatArtificerComment({
   });
 }
 
+function isPlainObject(val) {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+/**
+ * Formats an inline code span safely according to CommonMark rules:
+ * picks a backtick delimiter strictly longer than any internal run and pads with
+ * single spaces when the value begins or ends with a backtick or space.
+ */
+function formatInlineCode(text) {
+  const normalized = String(text ?? "").replace(/[\r\n]+/g, " ");
+  const matches = normalized.match(/`+/g);
+  let maxRun = 0;
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxRun) {
+        maxRun = m.length;
+      }
+    }
+  }
+  const delim = "`".repeat(maxRun + 1);
+  const needsPad =
+    normalized.startsWith("`") ||
+    normalized.endsWith("`") ||
+    normalized.startsWith(" ") ||
+    normalized.endsWith(" ");
+  return needsPad ? `${delim} ${normalized} ${delim}` : `${delim}${normalized}${delim}`;
+}
+
+/**
+ * Collapses whitespace/newlines and escapes inline Markdown formatting characters
+ * so arbitrary test names or messages cannot break bold spans or inject raw HTML/links.
+ */
+function escapeInlineMarkdown(text) {
+  return String(text ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/([\\*_`[\]<>])/g, "\\$1");
+}
+
+/**
+ * Validates a persisted `report.failureSummary` defensively, falling back to
+ * on-the-fly parsing of legacy `report.excerpt` when absent or malformed.
+ */
+function resolveGauntletFailureSummary(report) {
+  const rawSummary = report?.failureSummary;
+  if (isPlainObject(rawSummary)) {
+    const hasValidShape =
+      (rawSummary.failures === undefined || Array.isArray(rawSummary.failures)) &&
+      (rawSummary.commandCounts === undefined || isPlainObject(rawSummary.commandCounts)) &&
+      (rawSummary.fallbackExcerpt === undefined || typeof rawSummary.fallbackExcerpt === "string");
+
+    const hasAnyRecognizedField =
+      Object.hasOwn(rawSummary, "failures") ||
+      Object.hasOwn(rawSummary, "commandCounts") ||
+      Object.hasOwn(rawSummary, "fallbackExcerpt") ||
+      Object.hasOwn(rawSummary, "totalFailures");
+
+    if (hasValidShape && hasAnyRecognizedField) {
+      const rawFailures = Array.isArray(rawSummary.failures) ? rawSummary.failures : [];
+      const failures = [];
+      for (const item of rawFailures) {
+        if (!isPlainObject(item)) {
+          continue;
+        }
+        const name = typeof item.name === "string" ? item.name.trim() : "";
+        if (!name) {
+          continue;
+        }
+        failures.push({
+          command:
+            typeof item.command === "string" && item.command.trim().length > 0
+              ? item.command.trim()
+              : "unknown",
+          runner: typeof item.runner === "string" ? item.runner : "generic",
+          name,
+          file:
+            typeof item.file === "string" && item.file.trim().length > 0
+              ? item.file.trim()
+              : null,
+          line: Number.isInteger(item.line) && item.line > 0 ? item.line : null,
+          reason:
+            typeof item.reason === "string" && item.reason.trim().length > 0
+              ? item.reason.trim()
+              : null,
+        });
+      }
+
+      const commandCounts = {};
+      if (isPlainObject(rawSummary.commandCounts)) {
+        for (const key of Object.keys(rawSummary.commandCounts)) {
+          const val = rawSummary.commandCounts[key];
+          if (isPlainObject(val)) {
+            Object.defineProperty(commandCounts, key, {
+              value: {
+                total: Number.isFinite(val.total) ? val.total : null,
+                passed: Number.isFinite(val.passed) ? val.passed : null,
+                failed: Number.isFinite(val.failed) ? val.failed : null,
+                skipped: Number.isFinite(val.skipped) ? val.skipped : null,
+              },
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+        }
+      }
+
+      const fallbackExcerpt =
+        typeof rawSummary.fallbackExcerpt === "string"
+          ? rawSummary.fallbackExcerpt.replace(/\r\n/g, "\n").trim()
+          : "";
+
+      const totalFailures =
+        Number.isInteger(rawSummary.totalFailures) && rawSummary.totalFailures >= failures.length
+          ? rawSummary.totalFailures
+          : failures.length;
+
+      return {
+        failures,
+        totalFailures,
+        commandCounts,
+        fallbackExcerpt,
+      };
+    }
+  }
+
+  const rawExcerpt =
+    typeof report?.excerpt === "string" ? report.excerpt.replace(/\r\n/g, "\n").trim() : "";
+  if (rawExcerpt.length > 0) {
+    return parseFailureSummaryFromExcerpt(rawExcerpt);
+  }
+
+  return null;
+}
+
 /**
  * Formats the Gauntlet verification trial comment.
  */
@@ -541,6 +681,7 @@ export function formatGauntletComment({
     flavor = "*The Gauntlet rejected the forge — sending diagnostics back to the Artificer.*";
   }
 
+  const summary = outcome !== "pass" ? resolveGauntletFailureSummary(report) : null;
   const lines = [heading, "", flavor];
 
   const commands = Array.isArray(report?.commands) ? report.commands : [];
@@ -550,17 +691,79 @@ export function formatGauntletComment({
       const statusLabel = cmd.passed ? "PASS" : "FAIL";
       const exitVal = cmd.exitCode !== undefined && cmd.exitCode !== null ? cmd.exitCode : "null";
       const cmdDur = formatOptionalDuration(cmd.durationMs);
+      let countSuffix = "";
+      if (
+        outcome !== "pass" &&
+        !cmd.passed &&
+        summary?.commandCounts &&
+        Object.hasOwn(summary.commandCounts, cmd.name)
+      ) {
+        const counts = summary.commandCounts[cmd.name];
+        if (counts && Number.isFinite(counts.failed) && counts.failed > 0) {
+          const totalPart = Number.isFinite(counts.total) ? ` / ${counts.total} total` : "";
+          countSuffix = ` — ${counts.failed} failed${totalPart}`;
+        }
+      }
       lines.push(
-        `- \`${cmd.name}\`: **${statusLabel}** (exit ${exitVal}${cmdDur ? `, ${cmdDur}` : ""})`
+        `- ${formatInlineCode(cmd.name)}: **${statusLabel}** (exit ${exitVal}${cmdDur ? `, ${cmdDur}` : ""})${countSuffix}`
       );
     }
   }
 
-  if (outcome !== "pass") {
-    const rawExcerpt =
-      typeof report?.excerpt === "string" ? report.excerpt.replace(/\r\n/g, "\n").trim() : "";
-    if (rawExcerpt.length > 0) {
-      const excerpt = truncateText(rawExcerpt, MAX_GAUNTLET_EXCERPT_CHARS);
+  if (outcome !== "pass" && summary) {
+    const failures = Array.isArray(summary.failures) ? summary.failures : [];
+    const fallbackExcerpt =
+      typeof summary.fallbackExcerpt === "string" ? summary.fallbackExcerpt.trim() : "";
+
+    if (failures.length > 0) {
+      const total =
+        Number.isInteger(summary.totalFailures) && summary.totalFailures >= failures.length
+          ? summary.totalFailures
+          : failures.length;
+
+      const distinctCommands = new Set(failures.map((f) => f.command));
+      const showCommandPrefix = distinctCommands.size > 1 || fallbackExcerpt.length > 0;
+
+      const listed = failures.slice(0, MAX_LISTED_GAUNTLET_FAILURES);
+      lines.push("", `**Broken Tests (${total}):**`, "");
+
+      for (const f of listed) {
+        const cmdPrefix = showCommandPrefix ? `[${formatInlineCode(f.command)}] ` : "";
+        const cleanName = String(f.name ?? "").replace(/\s+/g, " ").trim();
+        const formattedName = escapeInlineMarkdown(
+          truncateText(cleanName, MAX_GAUNTLET_FAILURE_NAME_CHARS, "…")
+        );
+        const locToken = f.file
+          ? formatInlineCode(
+              Number.isInteger(f.line) && f.line > 0 ? `${f.file}:${f.line}` : f.file
+            )
+          : null;
+        const cleanReason = f.reason ? String(f.reason).replace(/\s+/g, " ").trim() : "";
+        const formattedReason = cleanReason
+          ? escapeInlineMarkdown(
+              truncateText(cleanReason, MAX_GAUNTLET_FAILURE_REASON_CHARS, "…")
+            )
+          : null;
+
+        let bullet = `- ${cmdPrefix}`;
+        if (locToken) {
+          bullet += `${locToken} — **${formattedName}**`;
+        } else {
+          bullet += `**${formattedName}**`;
+        }
+        if (formattedReason) {
+          bullet += `: ${formattedReason}`;
+        }
+        lines.push(bullet);
+      }
+
+      if (total > listed.length) {
+        lines.push(`- _(+${total - listed.length} more failing test(s))_`);
+      }
+    }
+
+    if (fallbackExcerpt.length > 0) {
+      const excerpt = truncateText(fallbackExcerpt, MAX_GAUNTLET_EXCERPT_CHARS);
       const fence = chooseFence(excerpt);
       lines.push("", "**Failure Excerpt:**", "", `${fence}text`, excerpt, fence);
     }

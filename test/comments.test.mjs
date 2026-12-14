@@ -8,6 +8,7 @@ import {
   MAX_GAUNTLET_EXCERPT_CHARS,
   MAX_LISTED_FILES,
   MAX_LISTED_FINDINGS,
+  MAX_LISTED_GAUNTLET_FAILURES,
   MAX_LISTED_GOLD_TASKS,
   MAX_SUMMARY_EXCERPT_CHARS,
   appendMetadataFooter,
@@ -279,6 +280,211 @@ describe("core/comments formatters and helpers", () => {
     });
     assert.ok(limit.includes("### ⚔️ Gauntlet — Trial Failed (Attempt #3)"));
     assert.ok(limit.includes("retry limits are exhausted"));
+  });
+
+  it("renders structured broken tests cleanly, omits stack traces, ignores failureSummary on pass, caps overflow, and handles multi-command/legacy/malformed reports safely", () => {
+    // 1. Structured broken tests with command counts, no Failure Excerpt or stack traces
+    const structured = formatGauntletComment({
+      questId: "q-25",
+      commentKey: "gauntlet-attempt-1",
+      attempt: 1,
+      outcome: "retry",
+      report: {
+        commands: [{ name: "test", passed: false, exitCode: 1, durationMs: 420 }],
+        excerpt:
+          "[command: test exit=1]\n    at async Test.run (node:internal/test_runner/test:1054:7)",
+        failureSummary: {
+          failures: [
+            {
+              command: "test",
+              runner: "node-test",
+              name: "calculates tax accurately",
+              file: "test/tax.test.mjs",
+              line: 42,
+              reason: "AssertionError: Expected values to be strictly equal: 1 !== 2",
+            },
+          ],
+          totalFailures: 1,
+          commandCounts: {
+            test: { total: 45, passed: 44, failed: 1, skipped: 0 },
+          },
+          fallbackExcerpt: "",
+        },
+      },
+    });
+    assert.ok(structured.includes("- `test`: **FAIL** (exit 1, 420ms) — 1 failed / 45 total"));
+    assert.ok(structured.includes("**Broken Tests (1):**"));
+    assert.ok(
+      structured.includes(
+        "- `test/tax.test.mjs:42` — **calculates tax accurately**: AssertionError: Expected values to be strictly equal: 1 !== 2"
+      )
+    );
+    assert.equal(structured.includes("**Failure Excerpt:**"), false);
+    assert.equal(structured.includes("node:internal/test_runner"), false);
+
+    // 2. outcome === "pass" ignores failureSummary completely (even if required: false command failed)
+    const passWithOptionalFail = formatGauntletComment({
+      questId: "q-25",
+      commentKey: "gauntlet-attempt-2",
+      attempt: 2,
+      outcome: "pass",
+      report: {
+        commands: [
+          { name: "test", passed: true, exitCode: 0, durationMs: 300 },
+          { name: "format-check", passed: false, exitCode: 1, durationMs: 80 },
+        ],
+        excerpt: "[command: format-check exit=1]\nneeds formatting",
+        failureSummary: {
+          failures: [
+            {
+              command: "format-check",
+              runner: "generic",
+              name: "should not appear",
+              file: "src/a.mjs",
+              line: 1,
+              reason: "bad format",
+            },
+          ],
+          totalFailures: 1,
+          commandCounts: { "format-check": { total: 10, passed: 9, failed: 1, skipped: 0 } },
+          fallbackExcerpt: "needs formatting",
+        },
+      },
+    });
+    assert.ok(passWithOptionalFail.includes("- `format-check`: **FAIL** (exit 1, 80ms)"));
+    assert.equal(passWithOptionalFail.includes("1 failed"), false);
+    assert.equal(passWithOptionalFail.includes("Broken Tests"), false);
+    assert.equal(passWithOptionalFail.includes("Failure Excerpt"), false);
+    assert.equal(passWithOptionalFail.includes("should not appear"), false);
+
+    // 3. Capping at MAX_LISTED_GAUNTLET_FAILURES with overflow line and MAX_COMMENT_CHARS bound
+    const manyFailures = Array.from({ length: MAX_LISTED_GAUNTLET_FAILURES + 4 }, (_, i) => ({
+      command: "test",
+      runner: "node-test",
+      name: `broken test case #${i + 1}`,
+      file: `test/suite-${i + 1}.test.mjs`,
+      line: i + 10,
+      reason: `AssertionError: mismatch on case ${i + 1}`,
+    }));
+    const capped = formatGauntletComment({
+      questId: "q-25",
+      commentKey: "gauntlet-attempt-1",
+      attempt: 1,
+      outcome: "retry",
+      report: {
+        commands: [{ name: "test", passed: false, exitCode: 1 }],
+        failureSummary: {
+          failures: manyFailures,
+          totalFailures: MAX_LISTED_GAUNTLET_FAILURES + 4,
+          commandCounts: {},
+          fallbackExcerpt: "",
+        },
+      },
+    });
+    assert.ok(capped.includes(`**Broken Tests (${MAX_LISTED_GAUNTLET_FAILURES + 4}):**`));
+    assert.ok(capped.includes("- _(+4 more failing test(s))_"));
+    assert.equal(capped.includes(`broken test case #${MAX_LISTED_GAUNTLET_FAILURES + 1}`), false);
+    assert.ok(capped.length <= MAX_COMMENT_CHARS);
+    assert.ok(capped.endsWith("<!-- guild-comment: q-25:gauntlet-attempt-1 -->"));
+
+    // 4. Multi-command failure renders command-prefixed Broken Tests + prioritized Failure Excerpt (with hoisted timeout)
+    const multiCmd = formatGauntletComment({
+      questId: "q-25",
+      commentKey: "gauntlet-attempt-1",
+      attempt: 1,
+      outcome: "retry",
+      report: {
+        commands: [
+          { name: "test", passed: false, exitCode: 1 },
+          { name: "compile-strict", passed: false, exitCode: "timeout" },
+        ],
+        failureSummary: {
+          failures: [
+            {
+              command: "test",
+              runner: "node-test",
+              name: "validates input",
+              file: "test/input.test.mjs",
+              line: 14,
+              reason: "TypeError: invalid",
+            },
+          ],
+          totalFailures: 1,
+          commandCounts: {},
+          fallbackExcerpt: "[command: compile-strict exit=timeout]\n[timed out after 300000ms]\n" + "w".repeat(600),
+        },
+      },
+    });
+    assert.ok(multiCmd.includes("- [`test`] `test/input.test.mjs:14` — **validates input**"));
+    assert.ok(multiCmd.includes("**Failure Excerpt:**"));
+    assert.ok(multiCmd.includes("[timed out after 300000ms]"));
+
+    // 5. Legacy report (no failureSummary) parses on the fly; malformed failureSummary degrades safely
+    const legacyNodeReport = formatGauntletComment({
+      questId: "q-25",
+      commentKey: "gauntlet-attempt-1",
+      attempt: 1,
+      outcome: "retry",
+      report: {
+        commands: [{ name: "test", passed: false, exitCode: 1 }],
+        excerpt: [
+          "[command: test exit=1]",
+          "ℹ tests 3",
+          "ℹ pass 2",
+          "ℹ fail 1",
+          "✖ failing tests:",
+          "test at test/legacy.test.mjs:8:1",
+          "✖ legacy test breaks (1.0ms)",
+          "  AssertionError: expected ok",
+        ].join("\n"),
+      },
+    });
+    assert.ok(legacyNodeReport.includes("**Broken Tests (1):**"));
+    assert.ok(legacyNodeReport.includes("`test/legacy.test.mjs:8` — **legacy test breaks**"));
+    assert.equal(legacyNodeReport.includes("**Failure Excerpt:**"), false);
+
+    const malformed = formatGauntletComment({
+      questId: "q-25",
+      commentKey: "gauntlet-attempt-1",
+      attempt: 1,
+      outcome: "retry",
+      report: {
+        commands: [{ name: "test", passed: false, exitCode: 1 }],
+        failureSummary: { failures: "corrupted-not-an-array" },
+        excerpt: "fallback error line",
+      },
+    });
+    assert.ok(malformed.includes("**Failure Excerpt:**"));
+    assert.ok(malformed.includes("fallback error line"));
+
+    // 6. CommonMark inline-code safety and Markdown escaping in broken test names/paths/reasons
+    const specialChars = formatGauntletComment({
+      questId: "q-25",
+      commentKey: "gauntlet-attempt-1",
+      attempt: 1,
+      outcome: "retry",
+      report: {
+        commands: [{ name: "test", passed: false, exitCode: 1 }],
+        failureSummary: {
+          failures: [
+            {
+              command: "test",
+              runner: "node-test",
+              name: "handles *bold* _italic_\nline2",
+              file: "`weird``path`",
+              line: 3,
+              reason: "expected <b>ok</b> with `tick`",
+            },
+          ],
+          totalFailures: 1,
+          commandCounts: {},
+          fallbackExcerpt: "",
+        },
+      },
+    });
+    assert.ok(specialChars.includes("``` `weird``path`:3 ```"));
+    assert.ok(specialChars.includes("**handles \\*bold\\* \\_italic\\_ line2**"));
+    assert.ok(specialChars.includes("expected \\<b\\>ok\\</b\\> with \\`tick\\`"));
   });
 
   it("formats Paladin comments distinctly for approve, request_changes_retry, and request_changes_blocked", () => {

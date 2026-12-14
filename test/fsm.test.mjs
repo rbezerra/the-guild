@@ -16,9 +16,12 @@ import { getCurrentBranch, getHeadSha } from "../src/core/git.mjs";
 import {
   acquireProcessLock,
   computeSha256,
+  createInitialState,
+  initQuestStore,
   readCheckoutLease,
   readEvents,
   readState,
+  writeArtifact,
   writeState,
 } from "../src/core/store.mjs";
 import {
@@ -2783,5 +2786,132 @@ describe("Gold / token usage accounting, 1-to-1 reconciliation, CLI status, comm
     assert.equal(timedOut.usage.totalTokens, 250);
     assert.equal(recorded.length, 2);
     assert.equal(recorded[1].status, "timeout");
+  });
+
+  it("posts structured broken-test diagnostics (without stack-trace clutter) on Gauntlet failure and passes after Artificer Attempt 2 fix", async () => {
+    const { guildRoot, repoDir, repoSlug } = setupTestEnv({
+      repoSlug: "gauntlet-comments-repo",
+      manifestOverrides: {
+        gauntlet: {
+          commands: [
+            {
+              name: "test",
+              cmd: [process.execPath, "--test", "test/feature.test.mjs"],
+              required: true,
+            },
+          ],
+        },
+      },
+    });
+    const gh = makeFakeGithub();
+    const sleepFn = async () => {};
+
+    // Seed quest directly at AWAITING_SPEC_APPROVAL so we exercise IMPLEMENTING -> GAUNTLET -> retry -> PASS
+    // without repeating redundant Sage/Goldfish startup subprocesses in this integration suite.
+    const issueSnapshot = { ...gh.state.issue };
+    const questId = `${repoSlug}-issue-42-20261214-120000-0001`;
+    const initialState = createInitialState({
+      questId,
+      repoSlug,
+      adapter: "mock",
+      lenses: ["combined"],
+      baseBranch: "main",
+      branchName: "feature/issue-42-implement-phase-four-feature",
+      issueSnapshot,
+    });
+    initialState.state = "AWAITING_SPEC_APPROVAL";
+    initialState.substeps = {
+      1: {
+        mode: "initial",
+        draft: true,
+        lenses: { combined: { completed: true } },
+        synthesize: true,
+      },
+    };
+    const { questDir } = initQuestStore(guildRoot, initialState);
+    writeArtifact(questDir, "spec.md", VALID_SPEC_RESOLVED);
+    writeArtifact(questDir, "spec.baseline.md", VALID_SPEC_RESOLVED);
+    writeArtifact(
+      questDir,
+      "artifacts/context-pack.md",
+      `# Context Pack\n\n## 1. Issue Snapshot\n- Issue #42: ${issueSnapshot.title}\n`
+    );
+
+    // Attempt 1 introduces a failing node --test assertion; Attempt 2 fixes it
+    setMockScenario([
+      {
+        resultText: "Attempt 1 updated app.mjs and added test/feature.test.mjs.",
+        mutateFiles: {
+          "app.mjs": "export function value() { return 1; }\nexport function featureValue() { return 2; }\n",
+          "test/feature.test.mjs": [
+            'import test from "node:test";',
+            'import assert from "node:assert/strict";',
+            'import { featureValue } from "../app.mjs";',
+            "",
+            'test("featureValue returns updated result", () => {',
+            "  assert.strictEqual(featureValue(), 99);",
+            "});",
+            "",
+          ].join("\n"),
+        },
+      },
+      {
+        resultText: "Attempt 2 fixed assertion in test/feature.test.mjs.",
+        mutateFiles: {
+          "test/feature.test.mjs": [
+            'import test from "node:test";',
+            'import assert from "node:assert/strict";',
+            'import { featureValue } from "../app.mjs";',
+            "",
+            'test("featureValue returns updated result", () => {',
+            "  assert.strictEqual(featureValue(), 2);",
+            "});",
+            "",
+          ].join("\n"),
+        },
+      },
+    ]);
+
+    const res = await approveSpec({
+      guildRoot,
+      questId,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(res.ok, true, res.reason);
+    assert.equal(res.state.state, "AWAITING_PR_APPROVAL");
+    assert.equal(res.state.retryCounts.artificerAttempts, 2);
+    assert.equal(res.state.retryCounts.gauntlet, 1);
+
+    const gauntletFailComment = gh.state.issueComments.find((c) =>
+      c.bodyText.includes(`<!-- guild-comment: ${questId}:gauntlet-attempt-1 -->`)
+    );
+    assert.ok(gauntletFailComment, "Expected gauntlet-attempt-1 failure comment to be posted");
+    assert.ok(gauntletFailComment.bodyText.includes("**Broken Tests (1):**"));
+    assert.ok(gauntletFailComment.bodyText.includes("`test/feature.test.mjs:5`"));
+    assert.ok(gauntletFailComment.bodyText.includes("**featureValue returns updated result**"));
+    assert.ok(gauntletFailComment.bodyText.includes("Expected values to be strictly equal: 2 !== 99"));
+    assert.equal(gauntletFailComment.bodyText.includes("node:internal/test_runner"), false);
+    assert.equal(gauntletFailComment.bodyText.includes("**Failure Excerpt:**"), false);
+    assert.equal(gauntletFailComment.bodyText.includes(repoDir), false);
+
+    const gauntletPassComment = gh.state.issueComments.find((c) =>
+      c.bodyText.includes(`<!-- guild-comment: ${questId}:gauntlet-attempt-2 -->`)
+    );
+    assert.ok(gauntletPassComment, "Expected gauntlet-attempt-2 pass comment to be posted");
+    assert.ok(gauntletPassComment.bodyText.includes("Trial Passed (Attempt #2)"));
+    assert.equal(gauntletPassComment.bodyText.includes("Broken Tests"), false);
+
+    const report1 = JSON.parse(
+      fs.readFileSync(path.join(questDir, "artifacts", "gauntlet-report-1.json"), "utf8")
+    );
+    assert.equal(report1.failureSummary.failures.length, 1);
+    assert.equal(report1.failureSummary.failures[0].file, "test/feature.test.mjs");
+    assert.equal(report1.failureSummary.failures[0].line, 5);
+
+    const report2 = JSON.parse(
+      fs.readFileSync(path.join(questDir, "artifacts", "gauntlet-report-2.json"), "utf8")
+    );
+    assert.equal(Object.hasOwn(report2, "failureSummary"), false);
   });
 });
