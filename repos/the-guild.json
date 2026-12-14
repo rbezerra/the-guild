@@ -31,7 +31,7 @@
   "timeoutsSec": {
     "sage": 600,
     "goldfish": 480,
-    "artificer": 900,
+    "artificer": 1800,
     "paladin": 480,
     "gauntlet": 600,
     "bard": 480

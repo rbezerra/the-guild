@@ -276,6 +276,21 @@ export function parseAgyJsonEnvelope(stdoutText, { expectStructured = false } = 
     };
   }
 
+  if (
+    envelope.structured_output !== undefined &&
+    envelope.structured_output !== null &&
+    typeof envelope.structured_output === "object"
+  ) {
+    return {
+      ok: true,
+      envelope,
+      resultText,
+      structuredOutput: envelope.structured_output,
+      usage,
+      parseError: null,
+    };
+  }
+
   const cleaned = stripJsonFence(resultText);
   if (!cleaned) {
     return {
@@ -605,7 +620,7 @@ export function createAgyAdapter(localConfig = {}) {
         };
       }
 
-      if (!parsed.ok || parsed.resultText.trim().length === 0) {
+      if (!parsed.ok || (parsed.structuredOutput === undefined && parsed.resultText.trim().length === 0)) {
         return {
           ...baseOutput,
           status: "crash",

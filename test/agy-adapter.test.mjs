@@ -325,6 +325,56 @@ test("parseAgyJsonEnvelope unwraps fixtures, strips ```json fences, and flags in
   assert.match(badStructured.parseError, /Failed to parse structured JSON/);
 });
 
+test("parseAgyJsonEnvelope and agy.run prefer envelope.structured_output when response has prose preamble or is empty", async () => {
+  const payload = {
+    verdict: "APPROVE",
+    summary: "All checks look good.",
+    findings: [],
+  };
+  const preambleStdout = JSON.stringify({
+    conversation_id: "11111111-1111-1111-1111-111111111111",
+    status: "SUCCESS",
+    response: `I'll start by reading the instructions.\n${JSON.stringify(payload)}`,
+    structured_output: payload,
+    usage: { input_tokens: 100, output_tokens: 50 },
+    finished_reason: "stop",
+  });
+  const parsedPreamble = parseAgyJsonEnvelope(preambleStdout, { expectStructured: true });
+  assert.equal(parsedPreamble.ok, true);
+  assert.deepEqual(parsedPreamble.structuredOutput, payload);
+
+  const emptyRespStdout = JSON.stringify({
+    conversation_id: "22222222-2222-2222-2222-222222222222",
+    status: "SUCCESS",
+    response: "",
+    structured_output: payload,
+    usage: { input_tokens: 80, output_tokens: 40 },
+    finished_reason: "stop",
+  });
+  const parsedEmptyResp = parseAgyJsonEnvelope(emptyRespStdout, { expectStructured: true });
+  assert.equal(parsedEmptyResp.ok, true);
+  assert.deepEqual(parsedEmptyResp.structuredOutput, payload);
+
+  const adapter = createAgyAdapter({ adapters: { agy: { binaryPath: "/bin/agy" } } });
+  const res = await adapter.run({
+    role: "paladin",
+    promptFile: path.join(os.tmpdir(), "prompt-paladin.md"),
+    cwd: os.tmpdir(),
+    permissionMode: "read_only",
+    outputSchemaPath: "review-report.schema.json",
+    timeoutMs: 60_000,
+    exec: async () => ({
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 120,
+      stdoutText: emptyRespStdout,
+      stderrText: "",
+    }),
+  });
+  assert.equal(res.status, "ok");
+  assert.deepEqual(res.structuredOutput, payload);
+});
+
 test("classifyAgyFailure and agy.run map AGY_ERROR fixtures, regex fallbacks, and empty exit-0", async () => {
   const adapter = createAgyAdapter({ adapters: { agy: { binaryPath: "/bin/agy" } } });
   const promptFile = path.join(os.tmpdir(), "prompt.md");
