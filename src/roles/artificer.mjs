@@ -26,6 +26,7 @@ import {
   writeArtifact,
   writeStateSerialized,
 } from "../core/store.mjs";
+import { addUsage, summarizeUsageForScope } from "../core/usage.mjs";
 import {
   DEFAULT_ARTIFICER_PARALLEL,
   DEFAULT_RETRY_LIMITS,
@@ -184,7 +185,7 @@ function pickFailureOutcome(failedWorkers) {
  *
  * @param {object} params
  * @returns {Promise<
- *   | { ok: true, attempt: number, checkpointSha: string, patchPath: string, filesChanged: string[], modifiedPreexistingTests: string[], summaryText: string, durationMs: number, waveSummary?: object }
+ *   | { ok: true, attempt: number, checkpointSha: string, patchPath: string, filesChanged: string[], modifiedPreexistingTests: string[], summaryText: string, durationMs: number, usage: object | null, taskBreakdown: object, waveSummary?: object }
  *   | { ok: false, pauseOrBlock?: "PAUSED_QUOTA" | "BLOCKED_DM", reason: string, zeroDiff?: boolean, archivedDir?: string, attempt: number }
  * >}
  */
@@ -212,23 +213,32 @@ export async function runArtificerAttempt({
   }
 
   const persist = async (stateOrUpdater) => {
+    let saved;
     if (typeof stateOrUpdater === "function") {
       // Always keep in-memory `state` synchronized with updater mutations.
       stateOrUpdater(state);
       state.updatedAt = new Date().toISOString();
       if (typeof persistState === "function") {
         if (persistState.supportsUpdater) {
-          return await persistState(stateOrUpdater);
+          saved = await persistState(stateOrUpdater);
+        } else {
+          saved = await persistState(state);
         }
-        return await persistState(state);
+      } else {
+        saved = await writeStateSerialized(questDir, stateOrUpdater);
       }
-      return await writeStateSerialized(questDir, stateOrUpdater);
+    } else {
+      stateOrUpdater.updatedAt = new Date().toISOString();
+      if (typeof persistState === "function") {
+        saved = await persistState(stateOrUpdater);
+      } else {
+        saved = await writeStateSerialized(questDir, stateOrUpdater);
+      }
     }
-    stateOrUpdater.updatedAt = new Date().toISOString();
-    if (typeof persistState === "function") {
-      return await persistState(stateOrUpdater);
+    if (saved && typeof saved === "object" && saved.tokenUsage) {
+      state.tokenUsage = structuredClone(saved.tokenUsage);
     }
-    return await writeStateSerialized(questDir, stateOrUpdater);
+    return saved;
   };
 
   const emitEvent =
@@ -315,6 +325,10 @@ export async function runArtificerAttempt({
     maxWorkers,
     summaryText,
     durationMs,
+    step = `artificer-${attempt}`,
+    usage = undefined,
+    model = null,
+    effort = null,
   }) {
     const patchRelPath = `artifacts/attempt-${attempt}.patch`;
     const patchAbsPath = path.join(questDir, patchRelPath);
@@ -357,6 +371,7 @@ export async function runArtificerAttempt({
     await persist(state);
 
     const patchSha256 = computeSha256(patchAbsPath);
+    const hasUsage = usage !== undefined && usage !== null;
     await emitEvent({
       questId: state.questId,
       eventType: "attempt_checkpointed",
@@ -364,8 +379,16 @@ export async function runArtificerAttempt({
       toState: "GAUNTLET",
       actor: "artificer",
       adapter: state.adapter ?? null,
+      step,
       attempt,
       status: "ok",
+      ...(hasUsage
+        ? {
+            usage,
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
+          }
+        : {}),
       durationMs,
       gitShaBefore: attemptBaseSha,
       gitShaAfter: finalCheckpointSha,
@@ -379,13 +402,19 @@ export async function runArtificerAttempt({
         type: "step_completed",
         persona: "artificer",
         stage: "IMPLEMENTING",
-        step: `artificer-${attempt}`,
+        step,
         label: `Checkpointed attempt #${attempt} (${filesChanged.length} file(s), ${totalWaves} wave(s))`,
         durationMs,
         attempt,
+        ...(hasUsage ? { usage } : {}),
       },
       secretValues
     );
+
+    const artScope = summarizeUsageForScope(state.tokenUsage, {
+      persona: "artificer",
+      attempt,
+    });
 
     return {
       ok: true,
@@ -396,6 +425,8 @@ export async function runArtificerAttempt({
       modifiedPreexistingTests,
       summaryText: cleanSummary,
       durationMs,
+      usage: artScope.usage,
+      taskBreakdown: artScope.byTask,
       waveSummary: {
         mode,
         totalWaves,
@@ -410,13 +441,25 @@ export async function runArtificerAttempt({
     continuation = false,
     attemptBaseSha = expectedHeadSha,
   }) {
+    const stepId = continuation ? `artificer-${attempt}-continuation` : `artificer-${attempt}`;
+    const singleRoleMeta = resolveRoleModelEffort({
+      role: "artificer",
+      profile: "default",
+      state,
+      localConfig,
+      cliModel: effective?.cliModel,
+      cliEffort: effective?.cliEffort,
+      workerModel: effectiveParallel.workerModel,
+      workerEffort: effectiveParallel.workerEffort,
+    });
+
     safeNotify(
       onProgress,
       {
         type: "step_started",
         persona: "artificer",
         stage: "IMPLEMENTING",
-        step: `artificer-${attempt}`,
+        step: stepId,
         label: continuation
           ? `Continuing attempt #${attempt} (single mode)`
           : `Forging attempt #${attempt}`,
@@ -475,16 +518,21 @@ export async function runArtificerAttempt({
       adapterRes = await invokeAdapter({
         role: "artificer",
         modelProfile: "default",
+        stage: "IMPLEMENTING",
+        attempt,
         promptFile: promptArtifact.absPath,
         cwd: repoPath,
         permissionMode: "workspace_write",
         timeoutMs: artificerTimeoutMs,
-        step: continuation ? `artificer-${attempt}-continuation` : `artificer-${attempt}`,
+        step: stepId,
         logPrefix: continuation ? `artificer-a${attempt}-cont` : `artificer-a${attempt}`,
       });
     } catch (err) {
       adapterErr = err;
     }
+
+    const singleModel = adapterRes?.resolvedModel ?? singleRoleMeta.model ?? null;
+    const singleEffort = adapterRes?.resolvedEffort ?? singleRoleMeta.effort ?? null;
 
     let summaryText = "";
     if (adapterRes?.resultText !== undefined) {
@@ -504,17 +552,38 @@ export async function runArtificerAttempt({
       const archiveDir = path.join(questDir, "artifacts", `aborted-IMPLEMENTING-${attempt}`);
       await archiveAndRollback(repoPath, expectedHeadSha, archiveDir, preIgnoredSet, gitOpts);
 
+      await emitEvent({
+        questId: state.questId,
+        eventType: "invocation_failed",
+        fromState: "IMPLEMENTING",
+        toState: "IMPLEMENTING",
+        actor: "artificer",
+        adapter: state.adapter ?? null,
+        step: stepId,
+        attempt,
+        status,
+        model: singleModel,
+        effort: singleEffort,
+        durationMs: adapterRes?.durationMs ?? 0,
+        ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
+        gitShaBefore: expectedHeadSha,
+        gitShaAfter: expectedHeadSha,
+        summary: reason,
+        artifactRefs: [],
+      });
+
       safeNotify(
         onProgress,
         {
           type: "step_failed",
           persona: "artificer",
           stage: "IMPLEMENTING",
-          step: `artificer-${attempt}`,
+          step: stepId,
           label: `Attempt #${attempt}`,
           summary: reason,
           durationMs: adapterRes?.durationMs,
           attempt,
+          ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
         },
         secretValues
       );
@@ -552,17 +621,38 @@ export async function runArtificerAttempt({
         writeArtifact(questDir, `logs/artificer-zero-diff-${attempt}.log`, `${diagnostic}\n`);
         warn(diagnostic);
 
+        await emitEvent({
+          questId: state.questId,
+          eventType: "invocation_failed",
+          fromState: "IMPLEMENTING",
+          toState: "IMPLEMENTING",
+          actor: "artificer",
+          adapter: state.adapter ?? null,
+          step: stepId,
+          attempt,
+          status: "zero_diff",
+          model: singleModel,
+          effort: singleEffort,
+          durationMs: adapterRes.durationMs ?? 0,
+          ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: expectedHeadSha,
+          summary: auditErr.message,
+          artifactRefs: [],
+        });
+
         safeNotify(
           onProgress,
           {
             type: "step_failed",
             persona: "artificer",
             stage: "IMPLEMENTING",
-            step: `artificer-${attempt}`,
+            step: stepId,
             label: `Attempt #${attempt} (zero diff)`,
             summary: auditErr.message,
             durationMs: adapterRes.durationMs ?? 0,
             attempt,
+            ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
           },
           secretValues
         );
@@ -582,17 +672,39 @@ export async function runArtificerAttempt({
 
       const archiveDir = path.join(questDir, "artifacts", `aborted-IMPLEMENTING-${attempt}`);
       await archiveAndRollback(repoPath, expectedHeadSha, archiveDir, preIgnoredSet, gitOpts);
+
+      await emitEvent({
+        questId: state.questId,
+        eventType: "invocation_failed",
+        fromState: "IMPLEMENTING",
+        toState: "IMPLEMENTING",
+        actor: "artificer",
+        adapter: state.adapter ?? null,
+        step: stepId,
+        attempt,
+        status: "audit_failed",
+        model: singleModel,
+        effort: singleEffort,
+        durationMs: adapterRes.durationMs ?? 0,
+        ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
+        gitShaBefore: expectedHeadSha,
+        gitShaAfter: expectedHeadSha,
+        summary: auditErr.message,
+        artifactRefs: [],
+      });
+
       safeNotify(
         onProgress,
         {
           type: "step_failed",
           persona: "artificer",
           stage: "IMPLEMENTING",
-          step: `artificer-${attempt}`,
+          step: stepId,
           label: `Attempt #${attempt}`,
           summary: auditErr.message,
           durationMs: adapterRes.durationMs ?? 0,
           attempt,
+          ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
         },
         secretValues
       );
@@ -659,6 +771,10 @@ export async function runArtificerAttempt({
         maxWorkers: 1,
         summaryText,
         durationMs: adapterRes.durationMs ?? Date.now() - attemptStartMs,
+        step: stepId,
+        usage: adapterRes.usage,
+        model: singleModel,
+        effort: singleEffort,
       });
     }
 
@@ -684,8 +800,12 @@ export async function runArtificerAttempt({
       toState: "GAUNTLET",
       actor: "artificer",
       adapter: state.adapter ?? null,
+      step: stepId,
       attempt,
       status: "ok",
+      model: singleModel,
+      effort: singleEffort,
+      ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
       durationMs: adapterRes.durationMs ?? 0,
       gitShaBefore: expectedHeadSha,
       gitShaAfter: checkpointSha,
@@ -699,13 +819,19 @@ export async function runArtificerAttempt({
         type: "step_completed",
         persona: "artificer",
         stage: "IMPLEMENTING",
-        step: `artificer-${attempt}`,
+        step: stepId,
         label: `Checkpointed attempt #${attempt} (${auditResult.filesChanged.length} file(s))`,
         durationMs: adapterRes.durationMs ?? 0,
         attempt,
+        ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
       },
       secretValues
     );
+
+    const artScope = summarizeUsageForScope(state.tokenUsage, {
+      persona: "artificer",
+      attempt,
+    });
 
     return {
       ok: true,
@@ -716,6 +842,8 @@ export async function runArtificerAttempt({
       modifiedPreexistingTests: auditResult.modifiedPreexistingTests,
       summaryText,
       durationMs: adapterRes.durationMs ?? 0,
+      usage: artScope.usage,
+      taskBreakdown: artScope.byTask,
     };
   }
 
@@ -823,6 +951,16 @@ export async function runArtificerAttempt({
     const maxPlanRetries =
       effectiveParallel.maxPlanRetries ?? DEFAULT_ARTIFICER_PARALLEL.maxPlanRetries;
     const planStartMs = Date.now();
+    const plannerRoleMeta = resolveRoleModelEffort({
+      role: "artificer",
+      profile: "planner",
+      state,
+      localConfig,
+      cliModel: effective?.cliModel,
+      cliEffort: effective?.cliEffort,
+      workerModel: effectiveParallel.workerModel,
+      workerEffort: effectiveParallel.workerEffort,
+    });
 
     safeNotify(
       onProgress,
@@ -840,6 +978,9 @@ export async function runArtificerAttempt({
 
     let validationFeedback = "";
     let lastValidationReason = "";
+    let stepUsage = null;
+    let lastPlanUsage = undefined;
+    let winningPlanRes = null;
 
     for (let planTry = 0; planTry <= maxPlanRetries; planTry += 1) {
       const preIgnoredPlan = await snapshotIgnoredFiles(repoPath, gitOpts);
@@ -879,6 +1020,8 @@ export async function runArtificerAttempt({
         adapterRes = await invokeAdapter({
           role: "artificer",
           modelProfile: "planner",
+          stage: "IMPLEMENTING",
+          attempt,
           promptFile: planPromptArtifact.absPath,
           cwd: repoPath,
           permissionMode: "read_only",
@@ -893,6 +1036,11 @@ export async function runArtificerAttempt({
       } catch (err) {
         adapterErr = err;
       }
+
+      stepUsage = addUsage(stepUsage, adapterRes?.usage);
+      const planModel = adapterRes?.resolvedModel ?? plannerRoleMeta.model ?? null;
+      const planEffort = adapterRes?.resolvedEffort ?? plannerRoleMeta.effort ?? null;
+      const planCallDurationMs = adapterRes?.durationMs ?? 0;
 
       // Unconditional defense-in-depth read-only repository check
       try {
@@ -911,6 +1059,25 @@ export async function runArtificerAttempt({
         } catch {
           // Best-effort rollback
         }
+        await emitEvent({
+          questId: state.questId,
+          eventType: "invocation_failed",
+          fromState: "IMPLEMENTING",
+          toState: "IMPLEMENTING",
+          actor: "artificer",
+          adapter: state.adapter ?? null,
+          step: planStepId,
+          attempt,
+          status: "rollback",
+          model: planModel,
+          effort: planEffort,
+          durationMs: planCallDurationMs,
+          ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: expectedHeadSha,
+          summary: mutationErr.message,
+          artifactRefs: [],
+        });
         safeNotify(
           onProgress,
           {
@@ -920,7 +1087,10 @@ export async function runArtificerAttempt({
             step: planStepId,
             label: `Wave plan (attempt #${attempt})`,
             summary: mutationErr.message,
+            durationMs: planCallDurationMs,
             attempt,
+            ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
+            ...(stepUsage ? { stepUsage } : {}),
           },
           secretValues
         );
@@ -938,6 +1108,25 @@ export async function runArtificerAttempt({
         const reason = adapterErr
           ? `Artificer wave planner threw: ${adapterErr.message}`
           : `Artificer wave planner failed with status "${status}"${adapterRes?.error ? `: ${adapterRes.error}` : ""}`;
+        await emitEvent({
+          questId: state.questId,
+          eventType: "invocation_failed",
+          fromState: "IMPLEMENTING",
+          toState: "IMPLEMENTING",
+          actor: "artificer",
+          adapter: state.adapter ?? null,
+          step: planStepId,
+          attempt,
+          status,
+          model: planModel,
+          effort: planEffort,
+          durationMs: planCallDurationMs,
+          ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: expectedHeadSha,
+          summary: reason,
+          artifactRefs: [],
+        });
         safeNotify(
           onProgress,
           {
@@ -949,6 +1138,8 @@ export async function runArtificerAttempt({
             summary: reason,
             durationMs: adapterRes?.durationMs,
             attempt,
+            ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
+            ...(stepUsage ? { stepUsage } : {}),
           },
           secretValues
         );
@@ -965,10 +1156,38 @@ export async function runArtificerAttempt({
       });
       if (validation.ok) {
         plan = validation.value;
+        winningPlanRes = {
+          usage: adapterRes.usage,
+          model: planModel,
+          effort: planEffort,
+          durationMs: planCallDurationMs,
+        };
         break;
       }
 
       lastValidationReason = formatWavePlanErrors(validation.errors);
+      lastPlanUsage = adapterRes.usage;
+
+      await emitEvent({
+        questId: state.questId,
+        eventType: "invocation_failed",
+        fromState: "IMPLEMENTING",
+        toState: "IMPLEMENTING",
+        actor: "artificer",
+        adapter: state.adapter ?? null,
+        step: planStepId,
+        attempt,
+        status: "validation_failed",
+        model: planModel,
+        effort: planEffort,
+        durationMs: planCallDurationMs,
+        ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
+        gitShaBefore: expectedHeadSha,
+        gitShaAfter: expectedHeadSha,
+        summary: `Wave plan validation failed (try ${planTry + 1}/${maxPlanRetries + 1}): ${lastValidationReason}`,
+        artifactRefs: [],
+      });
+
       if (planTry < maxPlanRetries) {
         safeNotify(
           onProgress,
@@ -981,7 +1200,10 @@ export async function runArtificerAttempt({
             detail: `Validation retry ${planTry + 1}/${maxPlanRetries}`,
             retryAttempt: planTry + 1,
             retryMax: maxPlanRetries,
+            durationMs: planCallDurationMs,
             attempt,
+            ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
+            ...(stepUsage ? { stepUsage } : {}),
           },
           secretValues
         );
@@ -999,6 +1221,7 @@ export async function runArtificerAttempt({
       const reason = `Artificer wave planner failed validation after ${maxPlanRetries} retry(ies): ${lastValidationReason}`;
       if (effectiveParallel.fallbackToSingle) {
         warn(`[guild:warn] ${reason}; falling back to single-Artificer execution.`);
+        // Explicitly omit `usage` here: each failed planning try already emitted `invocation_failed`.
         await emitEvent({
           questId: state.questId,
           eventType: "wave_plan_ready",
@@ -1006,6 +1229,7 @@ export async function runArtificerAttempt({
           toState: "IMPLEMENTING",
           actor: "artificer",
           adapter: state.adapter ?? null,
+          step: planStepId,
           attempt,
           status: "fallback",
           mode: "single",
@@ -1027,6 +1251,8 @@ export async function runArtificerAttempt({
             label: "Wave plan fallback -> single mode",
             durationMs: planDurationMs,
             attempt,
+            ...(lastPlanUsage ? { usage: lastPlanUsage } : {}),
+            ...(stepUsage ? { stepUsage } : {}),
           },
           secretValues
         );
@@ -1044,6 +1270,8 @@ export async function runArtificerAttempt({
           summary: reason,
           durationMs: planDurationMs,
           attempt,
+          ...(lastPlanUsage ? { usage: lastPlanUsage } : {}),
+          ...(stepUsage ? { stepUsage } : {}),
         },
         secretValues
       );
@@ -1070,11 +1298,15 @@ export async function runArtificerAttempt({
         toState: "IMPLEMENTING",
         actor: "artificer",
         adapter: state.adapter ?? null,
+        step: planStepId,
         attempt,
         status: "single",
         mode: "single",
         totalWaves: 0,
         maxWorkers: effectiveParallel.maxWorkers,
+        model: winningPlanRes?.model ?? null,
+        effort: winningPlanRes?.effort ?? null,
+        ...(winningPlanRes?.usage ? { usage: winningPlanRes.usage } : {}),
         durationMs: planDurationMs,
         gitShaBefore: expectedHeadSha,
         gitShaAfter: expectedHeadSha,
@@ -1093,6 +1325,8 @@ export async function runArtificerAttempt({
           label: "Wave plan selected single mode",
           durationMs: planDurationMs,
           attempt,
+          ...(winningPlanRes?.usage ? { usage: winningPlanRes.usage } : {}),
+          ...(stepUsage ? { stepUsage } : {}),
         },
         secretValues
       );
@@ -1120,11 +1354,15 @@ export async function runArtificerAttempt({
       toState: "IMPLEMENTING",
       actor: "artificer",
       adapter: state.adapter ?? null,
+      step: planStepId,
       attempt,
       status: "ok",
       mode: "waves",
       totalWaves: plan.waves.length,
       maxWorkers: effectiveParallel.maxWorkers,
+      model: winningPlanRes?.model ?? null,
+      effort: winningPlanRes?.effort ?? null,
+      ...(winningPlanRes?.usage ? { usage: winningPlanRes.usage } : {}),
       durationMs: planDurationMs,
       gitShaBefore: expectedHeadSha,
       gitShaAfter: expectedHeadSha,
@@ -1144,6 +1382,8 @@ export async function runArtificerAttempt({
         label: `Planned ${plan.waves.length} wave(s) (maxWorkers=${effectiveParallel.maxWorkers})`,
         durationMs: planDurationMs,
         attempt,
+        ...(winningPlanRes?.usage ? { usage: winningPlanRes.usage } : {}),
+        ...(stepUsage ? { stepUsage } : {}),
       },
       secretValues
     );
@@ -1419,6 +1659,8 @@ export async function runArtificerAttempt({
             adapterRes = await invokeAdapter({
               role: "artificer",
               modelProfile,
+              stage: "IMPLEMENTING",
+              attempt,
               promptFile: promptArtifact.absPath,
               cwd: worktreePath,
               permissionMode: "workspace_write",
@@ -1432,6 +1674,9 @@ export async function runArtificerAttempt({
           }
 
           const durationMs = adapterRes?.durationMs ?? Date.now() - taskStartMs;
+          const workerModel = adapterRes?.resolvedModel ?? resolvedRoleMeta.model ?? null;
+          const workerEffort = adapterRes?.resolvedEffort ?? resolvedRoleMeta.effort ?? null;
+          const workerUsage = adapterRes?.usage ?? null;
           let notesArtifact = null;
           let workerSummary = "";
           if (adapterRes?.resultText !== undefined) {
@@ -1464,8 +1709,9 @@ export async function runArtificerAttempt({
                   status: workerStatus,
                   filesChanged: [],
                   durationMs,
-                  model: resolvedRoleMeta.model ?? null,
-                  effort: resolvedRoleMeta.effort ?? null,
+                  model: workerModel,
+                  effort: workerEffort,
+                  usage: workerUsage,
                 };
               }
               return latest;
@@ -1478,6 +1724,7 @@ export async function runArtificerAttempt({
               toState: "IMPLEMENTING",
               actor: "artificer",
               adapter: state.adapter ?? null,
+              step: stepName,
               attempt,
               waveIndex: wave.index,
               waveTotal: plan.waves.length,
@@ -1486,8 +1733,9 @@ export async function runArtificerAttempt({
               workersDone,
               workersTotal: wave.tasks.length,
               status: workerStatus,
-              model: resolvedRoleMeta.model ?? null,
-              effort: resolvedRoleMeta.effort ?? null,
+              model: workerModel,
+              effort: workerEffort,
+              ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
               filesChanged: [],
               durationMs,
               gitShaBefore: waveBaseSha,
@@ -1519,6 +1767,7 @@ export async function runArtificerAttempt({
                 waveTotal: plan.waves.length,
                 workersDone,
                 workersTotal: wave.tasks.length,
+                ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
                 keepActive: true,
               },
               secretValues
@@ -1562,8 +1811,9 @@ export async function runArtificerAttempt({
                   status: "fail",
                   filesChanged: [],
                   durationMs,
-                  model: resolvedRoleMeta.model ?? null,
-                  effort: resolvedRoleMeta.effort ?? null,
+                  model: workerModel,
+                  effort: workerEffort,
+                  usage: workerUsage,
                 };
               }
               return latest;
@@ -1576,6 +1826,7 @@ export async function runArtificerAttempt({
               toState: "IMPLEMENTING",
               actor: "artificer",
               adapter: state.adapter ?? null,
+              step: stepName,
               attempt,
               waveIndex: wave.index,
               waveTotal: plan.waves.length,
@@ -1584,8 +1835,9 @@ export async function runArtificerAttempt({
               workersDone,
               workersTotal: wave.tasks.length,
               status: "fail",
-              model: resolvedRoleMeta.model ?? null,
-              effort: resolvedRoleMeta.effort ?? null,
+              model: workerModel,
+              effort: workerEffort,
+              ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
               filesChanged: [],
               durationMs,
               gitShaBefore: waveBaseSha,
@@ -1617,6 +1869,7 @@ export async function runArtificerAttempt({
                 waveTotal: plan.waves.length,
                 workersDone,
                 workersTotal: wave.tasks.length,
+                ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
                 keepActive: true,
               },
               secretValues
@@ -1645,8 +1898,9 @@ export async function runArtificerAttempt({
                 status: "completed",
                 filesChanged: auditResult.filesChanged,
                 durationMs,
-                model: resolvedRoleMeta.model ?? null,
-                effort: resolvedRoleMeta.effort ?? null,
+                model: workerModel,
+                effort: workerEffort,
+                usage: workerUsage,
               };
             }
             return latest;
@@ -1659,6 +1913,7 @@ export async function runArtificerAttempt({
             toState: "IMPLEMENTING",
             actor: "artificer",
             adapter: state.adapter ?? null,
+            step: stepName,
             attempt,
             waveIndex: wave.index,
             waveTotal: plan.waves.length,
@@ -1667,8 +1922,9 @@ export async function runArtificerAttempt({
             workersDone: doneSnapshot,
             workersTotal: wave.tasks.length,
             status: "ok",
-            model: resolvedRoleMeta.model ?? null,
-            effort: resolvedRoleMeta.effort ?? null,
+            model: workerModel,
+            effort: workerEffort,
+            ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
             filesChanged: auditResult.filesChanged,
             durationMs,
             gitShaBefore: waveBaseSha,
@@ -1700,6 +1956,7 @@ export async function runArtificerAttempt({
               waveTotal: plan.waves.length,
               workersDone: doneSnapshot,
               workersTotal: wave.tasks.length,
+              ...(adapterRes?.usage ? { usage: adapterRes.usage } : {}),
               keepActive: true,
             },
             secretValues
@@ -1713,8 +1970,9 @@ export async function runArtificerAttempt({
             auditResult,
             summaryText: workerSummary,
             durationMs,
-            model: resolvedRoleMeta.model ?? null,
-            effort: resolvedRoleMeta.effort ?? null,
+            model: workerModel,
+            effort: workerEffort,
+            usage: workerUsage,
           };
         },
         () => waveAbortController.signal.aborted

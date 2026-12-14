@@ -13,6 +13,7 @@ import {
   writeArtifact,
   writeState,
 } from "../src/core/store.mjs";
+import { recordTokenUsageInState } from "../src/core/usage.mjs";
 import { openUrlInBrowser, runObserverCommand } from "../src/observer/command.mjs";
 import { createObserverServer } from "../src/observer/server.mjs";
 
@@ -326,6 +327,127 @@ describe("observer/server: HTTP security, static assets, and REST API", () => {
     // Verify quests/ files were never modified by any observer request
     assert.equal(fs.statSync(q1.statePath).mtimeMs, stateMtimeBefore);
     assert.equal(fs.readFileSync(q1.eventsPath, "utf8"), eventsBefore);
+  });
+
+  it("exposes Gold catalog and ViewModel ledger payloads on /api/quests and /api/quests/:questId read-only", async () => {
+    const guildRoot = makeTempDir();
+
+    const qMeasured = createSampleQuest(guildRoot, {
+      repoSlug: "the-guild",
+      issueNumber: 18,
+      questId: "the-guild-issue-18-gold-api",
+      title: "Gold API payload test",
+    });
+    recordTokenUsageInState(qMeasured.state, {
+      persona: "sage",
+      task: "sage-draft",
+      durationMs: 3200,
+      usage: {
+        inputTokens: 2000,
+        outputTokens: 600,
+        thinkingTokens: 200,
+        cacheReadTokens: 1200,
+        totalTokens: 4000,
+        estimated: false,
+      },
+    });
+    recordTokenUsageInState(qMeasured.state, {
+      persona: "artificer",
+      task: "artificer-a1-w1-ui",
+      durationMs: 9500,
+      usage: {
+        inputTokens: 5000,
+        outputTokens: 1500,
+        thinkingTokens: 500,
+        cacheReadTokens: 2000,
+        totalTokens: 9000,
+        estimated: false,
+      },
+    });
+    writeState(qMeasured.questDir, qMeasured.state);
+    appendEvent(qMeasured.questDir, {
+      eventType: "substep_completed",
+      actor: "sage",
+      step: "sage-draft",
+      durationMs: 3200,
+      usage: {
+        inputTokens: 2000,
+        outputTokens: 600,
+        thinkingTokens: 200,
+        cacheReadTokens: 1200,
+        totalTokens: 4000,
+        estimated: false,
+      },
+      summary: "Drafted spec",
+    });
+    appendEvent(qMeasured.questDir, {
+      eventType: "invocation_failed",
+      actor: "artificer",
+      step: "artificer-plan-1",
+      status: "rate_limited",
+      summary: "Hit rate limit",
+    });
+    appendEvent(qMeasured.questDir, {
+      eventType: "bard_completed",
+      actor: "bard",
+      step: "bard-en",
+      lang: "en",
+      artifactRefs: ["drafts/article-en.md"],
+      summary: "Drafted en ballad",
+    });
+
+    const qEstimated = createSampleQuest(guildRoot, {
+      repoSlug: "the-guild",
+      issueNumber: 19,
+      questId: "the-guild-issue-19-gold-est",
+      title: "Estimated Gold API test",
+    });
+    recordTokenUsageInState(qEstimated.state, {
+      persona: "sage",
+      task: "sage-draft",
+      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150, estimated: true },
+    });
+    writeState(qEstimated.questDir, qEstimated.state);
+
+    const stateMtimeBefore = fs.statSync(qMeasured.statePath).mtimeMs;
+    const eventsBefore = fs.readFileSync(qMeasured.eventsPath, "utf8");
+
+    const srv = createObserverServer({ guildRoot, host: "127.0.0.1", port: 0, pollIntervalMs: 60 });
+    activeServers.push(srv);
+    const { port } = await srv.start();
+
+    const listRes = await rawHttpRequest({ port, path: "/api/quests" });
+    assert.equal(listRes.status, 200);
+    const quests = JSON.parse(listRes.body).quests;
+    const measuredRow = quests.find((q) => q.questId === "the-guild-issue-18-gold-api");
+    const estimatedRow = quests.find((q) => q.questId === "the-guild-issue-19-gold-est");
+    assert.ok(measuredRow);
+    assert.equal(measuredRow.totalGold, 13000);
+    assert.equal(measuredRow.goldEstimated, false);
+    assert.ok(estimatedRow);
+    assert.equal(estimatedRow.totalGold, 150);
+    assert.equal(estimatedRow.goldEstimated, true);
+
+    const detailRes = await rawHttpRequest({ port, path: "/api/quests/the-guild-issue-18-gold-api" });
+    assert.equal(detailRes.status, 200);
+    const detail = JSON.parse(detailRes.body);
+    assert.equal(detail.viewModel.gold.total, 13000);
+    assert.equal(detail.viewModel.gold.calls, 2);
+    assert.equal(detail.viewModel.gold.estimated, false);
+    assert.equal(detail.viewModel.gold.bottleneckPersona, "artificer");
+    assert.equal(detail.viewModel.gold.bottleneckTask.task, "artificer-a1-w1-ui");
+    assert.equal(detail.viewModel.party.artificer.gold.totalTokens, 9000);
+    assert.equal(detail.viewModel.party.artificer.gold.isBottleneck, true);
+    assert.equal(detail.viewModel.party.gauntlet.gold.totalTokens, 0);
+    assert.equal(detail.events.length, 3);
+    assert.equal(detail.events[0].usage.totalTokens, 4000);
+    assert.equal(detail.events[1].eventType, "invocation_failed");
+    assert.equal(detail.events[2].eventType, "bard_completed");
+    assert.equal(detail.events[2].lang, "en");
+
+    // Strictly read-only verification
+    assert.equal(fs.statSync(qMeasured.statePath).mtimeMs, stateMtimeBefore);
+    assert.equal(fs.readFileSync(qMeasured.eventsPath, "utf8"), eventsBefore);
   });
 });
 

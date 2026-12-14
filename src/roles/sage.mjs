@@ -15,6 +15,7 @@ import {
   writeArtifact,
   writeState,
 } from "../core/store.mjs";
+import { addUsage, summarizeUsageForScope } from "../core/usage.mjs";
 import {
   DEFAULT_RETRY_LIMITS,
   DEFAULT_TIMEOUTS_SEC,
@@ -132,7 +133,7 @@ export function compileGoldfishSummary(lensOutputs) {
  *
  * @param {object} params
  * @returns {Promise<
- *   | { ok: true, state: object, specPath: string, baselinePath: string, unresolvedCheckpoints: string[] }
+ *   | { ok: true, state: object, specPath: string, baselinePath: string, unresolvedCheckpoints: string[], specMarkdown: string, durationMs?: number, usage: object | null, taskBreakdown: Record<string, object> }
  *   | { ok: false, pauseOrBlock: "PAUSED_QUOTA" | "BLOCKED_DM", reason: string, state: object, archivedDir?: string }
  * >}
  */
@@ -212,8 +213,10 @@ export async function runSagePhase({
     progressMeta = {},
   }) {
     let validationFeedback = "";
+    let stepUsage = null;
     const stepLabel = progressMeta.label || stepId;
     const completedLabel = progressMeta.completedLabel || stepLabel;
+    const lensMeta = progressMeta.lens !== undefined ? { lens: progressMeta.lens } : {};
     const extraMeta = {
       ...(progressMeta.lensIndex !== undefined ? { lensIndex: progressMeta.lensIndex } : {}),
       ...(progressMeta.lensTotal !== undefined ? { lensTotal: progressMeta.lensTotal } : {}),
@@ -249,10 +252,31 @@ export async function runSagePhase({
           cwd: repoPath,
           permissionMode: "read_only",
           timeoutMs,
+          stage: "ANALYZING",
+          revision: Number(rev),
           step: stepId,
         });
       } catch (err) {
         const reason = `${role} adapter invocation threw an error during ${stepId}: ${err?.message || String(err)}`;
+        await emitEvent({
+          questId: state.questId,
+          eventType: "invocation_failed",
+          fromState: "ANALYZING",
+          toState: "ANALYZING",
+          stage: "ANALYZING",
+          actor: role,
+          adapter: state.adapter ?? null,
+          step: stepId,
+          ...lensMeta,
+          attempt: Number(rev),
+          status: "crash",
+          model: null,
+          effort: null,
+          durationMs: 0,
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: expectedHeadSha,
+          summary: reason,
+        });
         safeNotify(
           onProgress,
           {
@@ -262,6 +286,7 @@ export async function runSagePhase({
             step: stepId,
             label: stepLabel,
             summary: reason,
+            ...(stepUsage ? { stepUsage } : {}),
             ...extraMeta,
           },
           secretValues
@@ -273,6 +298,11 @@ export async function runSagePhase({
         };
       }
 
+      stepUsage = addUsage(stepUsage, adapterRes?.usage);
+      const singleUsage = adapterRes?.usage;
+      const model = adapterRes?.resolvedModel ?? null;
+      const effort = adapterRes?.resolvedEffort ?? null;
+
       try {
         await assertUnchangedRepo(repoPath, expectedHeadSha, gitOpts);
       } catch (mutationErr) {
@@ -282,6 +312,26 @@ export async function runSagePhase({
         } catch {
           // Best-effort rollback if repo mutation check failed
         }
+        await emitEvent({
+          questId: state.questId,
+          eventType: "invocation_failed",
+          fromState: "ANALYZING",
+          toState: "ANALYZING",
+          stage: "ANALYZING",
+          actor: role,
+          adapter: state.adapter ?? null,
+          step: stepId,
+          ...lensMeta,
+          attempt: Number(rev),
+          status: "rollback",
+          model,
+          effort,
+          durationMs: adapterRes?.durationMs ?? 0,
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: expectedHeadSha,
+          ...(singleUsage ? { usage: singleUsage } : {}),
+          summary: mutationErr.message,
+        });
         safeNotify(
           onProgress,
           {
@@ -291,6 +341,9 @@ export async function runSagePhase({
             step: stepId,
             label: stepLabel,
             summary: mutationErr.message,
+            durationMs: adapterRes?.durationMs ?? 0,
+            ...(singleUsage ? { usage: singleUsage } : {}),
+            ...(stepUsage ? { stepUsage } : {}),
             ...extraMeta,
           },
           secretValues
@@ -307,6 +360,26 @@ export async function runSagePhase({
         const status = adapterRes?.status ?? "crash";
         const detail = adapterRes?.error ? `: ${adapterRes.error}` : "";
         const reason = `${role} step "${stepId}" failed with adapter status "${status}"${detail}`;
+        await emitEvent({
+          questId: state.questId,
+          eventType: "invocation_failed",
+          fromState: "ANALYZING",
+          toState: "ANALYZING",
+          stage: "ANALYZING",
+          actor: role,
+          adapter: state.adapter ?? null,
+          step: stepId,
+          ...lensMeta,
+          attempt: Number(rev),
+          status,
+          model,
+          effort,
+          durationMs: adapterRes?.durationMs ?? 0,
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: expectedHeadSha,
+          ...(singleUsage ? { usage: singleUsage } : {}),
+          summary: reason,
+        });
         safeNotify(
           onProgress,
           {
@@ -317,6 +390,8 @@ export async function runSagePhase({
             label: stepLabel,
             summary: reason,
             durationMs: adapterRes?.durationMs,
+            ...(singleUsage ? { usage: singleUsage } : {}),
+            ...(stepUsage ? { stepUsage } : {}),
             ...extraMeta,
           },
           secretValues
@@ -344,6 +419,8 @@ export async function runSagePhase({
             step: stepId,
             label: completedLabel,
             durationMs: adapterRes.durationMs ?? 0,
+            ...(singleUsage ? { usage: singleUsage } : {}),
+            ...(stepUsage ? { stepUsage } : {}),
             ...extraMeta,
             ...(extraCompleted && typeof extraCompleted === "object" ? extraCompleted : {}),
           },
@@ -354,6 +431,7 @@ export async function runSagePhase({
           markdown: cleanMarkdown,
           artifacts: writtenArtifacts,
           durationMs: adapterRes.durationMs ?? 0,
+          usage: stepUsage ?? singleUsage ?? null,
         };
       }
 
@@ -369,8 +447,32 @@ export async function runSagePhase({
       await persist(state);
 
       const errorSummary = validation.errors.join("; ");
-      if (nextRetryCount >= specRetryLimit) {
-        const reason = `Markdown validation failed in "${stepId}" (${errorSummary}); spec retry limit (${specRetryLimit}) reached.`;
+      const isCapExhausted = nextRetryCount >= specRetryLimit;
+      const failSummary = isCapExhausted
+        ? `Markdown validation failed in "${stepId}" (${errorSummary}); spec retry limit (${specRetryLimit}) reached.`
+        : `Markdown validation failed in "${stepId}" (${errorSummary}); retry ${nextRetryCount}/${specRetryLimit}.`;
+      await emitEvent({
+        questId: state.questId,
+        eventType: "invocation_failed",
+        fromState: "ANALYZING",
+        toState: "ANALYZING",
+        stage: "ANALYZING",
+        actor: role,
+        adapter: state.adapter ?? null,
+        step: stepId,
+        ...lensMeta,
+        attempt: Number(rev),
+        status: "invalid_markdown",
+        model,
+        effort,
+        durationMs: adapterRes.durationMs ?? 0,
+        gitShaBefore: expectedHeadSha,
+        gitShaAfter: expectedHeadSha,
+        ...(singleUsage ? { usage: singleUsage } : {}),
+        summary: failSummary,
+      });
+
+      if (isCapExhausted) {
         safeNotify(
           onProgress,
           {
@@ -379,8 +481,10 @@ export async function runSagePhase({
             stage: "ANALYZING",
             step: stepId,
             label: stepLabel,
-            summary: reason,
+            summary: failSummary,
             durationMs: adapterRes.durationMs ?? 0,
+            ...(singleUsage ? { usage: singleUsage } : {}),
+            ...(stepUsage ? { stepUsage } : {}),
             ...extraMeta,
           },
           secretValues
@@ -388,7 +492,7 @@ export async function runSagePhase({
         return {
           ok: false,
           pauseOrBlock: "BLOCKED_DM",
-          reason,
+          reason: failSummary,
         };
       }
 
@@ -403,6 +507,9 @@ export async function runSagePhase({
           detail: `Markdown retry ${nextRetryCount}/${specRetryLimit}`,
           retryAttempt: nextRetryCount,
           retryMax: specRetryLimit,
+          durationMs: adapterRes.durationMs ?? 0,
+          ...(singleUsage ? { usage: singleUsage } : {}),
+          ...(stepUsage ? { stepUsage } : {}),
           ...extraMeta,
         },
         secretValues
@@ -451,9 +558,11 @@ export async function runSagePhase({
         );
         lensOutputs.push({
           lens,
+          stepId,
           markdown: existingMd,
           counts,
           durationMs: undefined,
+          usage: null,
         });
         continue;
       }
@@ -473,6 +582,7 @@ export async function runSagePhase({
           label: "Auditing spec draft",
           detail: lensLabel,
           completedLabel: lensLabel,
+          lens,
           lensIndex,
           lensTotal,
         },
@@ -492,11 +602,16 @@ export async function runSagePhase({
             toState: "ANALYZING",
             actor: "goldfish",
             adapter: state.adapter ?? null,
+            step: stepId,
+            lens,
             attempt: Number(rev),
             status: "ok",
+            model: adapterRes.resolvedModel ?? null,
+            effort: adapterRes.resolvedEffort ?? null,
             durationMs: adapterRes.durationMs ?? 0,
             gitShaBefore: expectedHeadSha,
             gitShaAfter: expectedHeadSha,
+            ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
             summary: `Goldfish ${lens} completed (BLOCKER: ${counts.BLOCKER}, MAJOR: ${counts.MAJOR}, NIT: ${counts.NIT})`,
             artifactRefs: [{ name: `goldfish_${lens}`, path: written.path, sha256: written.sha256 }],
           });
@@ -509,9 +624,11 @@ export async function runSagePhase({
       }
       lensOutputs.push({
         lens,
+        stepId,
         markdown: stepRes.markdown,
         counts: countSeverities(stepRes.markdown),
         durationMs: stepRes.durationMs,
+        usage: stepRes.usage ?? null,
       });
     }
 
@@ -522,10 +639,24 @@ export async function runSagePhase({
     if (typeof onPersonaComplete !== "function") {
       return;
     }
-    const lensResults = lensOutputs.map((entry) => ({
-      lens: entry.lens,
-      counts: entry.counts ?? countSeverities(entry.markdown),
-    }));
+    const lensResults = lensOutputs.map((entry) => {
+      const stepId =
+        entry.stepId ?? (rev === "1" ? `goldfish-${entry.lens}` : `goldfish-${entry.lens}-rev${rev}`);
+      const lensUsage =
+        entry.usage ??
+        summarizeUsageForScope(state.tokenUsage, {
+          persona: "goldfish",
+          revision: Number(rev),
+          task: stepId,
+        }).usage ??
+        null;
+      return {
+        lens: entry.lens,
+        counts: entry.counts ?? countSeverities(entry.markdown),
+        usage: lensUsage,
+      };
+    });
+    const totalUsage = lensResults.reduce((acc, r) => addUsage(acc, r.usage), null);
     let totalDurationMs = 0;
     let hasMeasuredDuration = false;
     for (const entry of lensOutputs) {
@@ -538,6 +669,7 @@ export async function runSagePhase({
       role: "goldfish",
       specRevision: Number(rev),
       lensResults,
+      usage: totalUsage,
       durationMs: hasMeasuredDuration ? totalDurationMs : undefined,
     });
   }
@@ -671,11 +803,15 @@ export async function runSagePhase({
           toState: nextState,
           actor: "sage",
           adapter: state.adapter ?? null,
+          step: stepId,
           attempt: Number(rev),
           status: "ok",
+          model: adapterRes.resolvedModel ?? null,
+          effort: adapterRes.resolvedEffort ?? null,
           durationMs: adapterRes.durationMs ?? 0,
           gitShaBefore: expectedHeadSha,
           gitShaAfter: expectedHeadSha,
+          ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
           summary: mode === "initial"
             ? `Synthesized initial spec (revision ${rev})`
             : `Re-audited and synthesized spec (revision ${rev})`,
@@ -744,11 +880,15 @@ export async function runSagePhase({
             toState: "ANALYZING",
             actor: "sage",
             adapter: state.adapter ?? null,
+            step: draftStepId,
             attempt: Number(rev),
             status: "ok",
+            model: adapterRes.resolvedModel ?? null,
+            effort: adapterRes.resolvedEffort ?? null,
             durationMs: adapterRes.durationMs ?? 0,
             gitShaBefore: expectedHeadSha,
             gitShaAfter: expectedHeadSha,
+            ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
             summary: `Completed sage-draft for spec revision ${rev}`,
             artifactRefs: [{ name: "spec_draft", path: written.path, sha256: written.sha256 }],
           });
@@ -859,11 +999,15 @@ export async function runSagePhase({
               toState: nextState,
               actor: "sage",
               adapter: state.adapter ?? null,
+              step: reviseStepId,
               attempt: Number(rev),
               status: "ok",
+              model: adapterRes.resolvedModel ?? null,
+              effort: adapterRes.resolvedEffort ?? null,
               durationMs: adapterRes.durationMs ?? 0,
               gitShaBefore: expectedHeadSha,
               gitShaAfter: expectedHeadSha,
+              ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
               summary: `Applied DM revision to spec (revision ${rev})`,
               artifactRefs: [{ name: "spec", path: specWritten.path, sha256: specWritten.sha256 }],
             });
@@ -931,11 +1075,15 @@ export async function runSagePhase({
               toState: "ANALYZING",
               actor: "sage",
               adapter: state.adapter ?? null,
+              step: reviseStepId,
               attempt: Number(rev),
               status: "ok",
+              model: adapterRes.resolvedModel ?? null,
+              effort: adapterRes.resolvedEffort ?? null,
               durationMs: adapterRes.durationMs ?? 0,
               gitShaBefore: expectedHeadSha,
               gitShaAfter: expectedHeadSha,
+              ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
               summary: `Updated spec draft via sage-revise for re-audit (revision ${rev})`,
               artifactRefs: [{ name: "spec_draft", path: draftWritten.path, sha256: draftWritten.sha256 }],
             });
@@ -981,6 +1129,11 @@ export async function runSagePhase({
     }
   }
 
+  const sageScope = summarizeUsageForScope(state.tokenUsage, {
+    persona: "sage",
+    revision: Number(rev),
+  });
+
   return {
     ok: true,
     state,
@@ -989,5 +1142,7 @@ export async function runSagePhase({
     unresolvedCheckpoints: findUnresolvedCheckpoints(finalSpecMarkdown),
     specMarkdown: finalSpecMarkdown,
     durationMs: sageDurationMs,
+    usage: sageScope.usage,
+    taskBreakdown: sageScope.byTask,
   };
 }

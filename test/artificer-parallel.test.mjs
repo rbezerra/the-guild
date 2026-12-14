@@ -1037,4 +1037,213 @@ describe("parallel wave-based Artificer execution", () => {
     const cleanRes = await cleanupQuestWorktrees(guildRoot, repoDir, started.questId, { guildRoot });
     assert.deepEqual(cleanRes.removed, []);
   });
+
+  it("records all concurrent parallel worker Gold with zero lost updates and zero double-counting in waves mode", async () => {
+    const { guildRoot, repoSlug } = setupParallelEnv({
+      gauntletCode:
+        'import("./src/index.mjs").then((m) => { if (m.total !== 6) process.exit(1); }).catch((e) => { console.error(e); process.exit(1); });',
+    });
+    const github = makeFakeGithub();
+    const started = await startToCheckpoint1({ guildRoot, repoSlug, github });
+
+    // Barrier ensures Wave 2 workers execute concurrently while writing tokenUsage
+    let wave2Entered = 0;
+    let releaseBarrier;
+    const barrier = new Promise((resolve) => {
+      releaseBarrier = resolve;
+    });
+
+    const routeWithDistinctUsage = async (req) => {
+      if (req.step === "artificer-plan-1") {
+        return {
+          structuredOutput: makeThreeWavePlan(),
+          usage: { inputTokens: 350, outputTokens: 150, totalTokens: 500, estimated: false },
+        };
+      }
+      if (req.step === "artificer-a1-w1-contracts") {
+        return {
+          mutateFiles: { "src/contracts.mjs": "export const BASE = 0;\n" },
+          resultText: "Created contracts.",
+          usage: { inputTokens: 800, outputTokens: 300, totalTokens: 1100, estimated: false },
+        };
+      }
+      if (req.step.startsWith("artificer-a1-w2-")) {
+        wave2Entered += 1;
+        if (wave2Entered === 1) {
+          let t;
+          await Promise.race([
+            barrier,
+            new Promise((r) => {
+              t = setTimeout(r, 5000);
+            }),
+          ]);
+          clearTimeout(t);
+        } else if (wave2Entered === 2) {
+          releaseBarrier();
+        }
+        if (req.step.endsWith("-mod-a")) {
+          return {
+            mutateFiles: { "src/mod-a.mjs": "export const A = 1;\n" },
+            resultText: "Built mod A.",
+            usage: { inputTokens: 900, outputTokens: 400, totalTokens: 1300, estimated: false },
+          };
+        }
+        if (req.step.endsWith("-mod-b")) {
+          return {
+            mutateFiles: { "src/mod-b.mjs": "export const B = 2;\n" },
+            resultText: "Built mod B.",
+            usage: { inputTokens: 1200, outputTokens: 500, totalTokens: 1700, estimated: false },
+          };
+        }
+        if (req.step.endsWith("-mod-c")) {
+          return {
+            mutateFiles: { "src/mod-c.mjs": "export const C = 3;\n" },
+            resultText: "Built mod C.",
+            usage: { inputTokens: 1300, outputTokens: 600, totalTokens: 1900, estimated: false },
+          };
+        }
+      }
+      if (req.step === "artificer-a1-w3-wire-index") {
+        return {
+          mutateFiles: {
+            "src/index.mjs":
+              'import { A } from "./mod-a.mjs";\nimport { B } from "./mod-b.mjs";\nimport { C } from "./mod-c.mjs";\nexport const version = 2;\nexport const total = A + B + C;\n',
+          },
+          resultText: "Wired index.",
+          usage: { inputTokens: 1600, outputTokens: 700, totalTokens: 2300, estimated: false },
+        };
+      }
+      throw new Error(`Unexpected step: ${req.step}`);
+    };
+
+    setMockScenario(Array.from({ length: 6 }, () => routeWithDistinctUsage));
+
+    const approved = await approveSpec({
+      guildRoot,
+      questId: started.questId,
+      github,
+      offline: false,
+    });
+    assert.equal(approved.ok, true, approved.reason);
+
+    const persisted = readState(started.questDir);
+    const expectedArtificer = 500 + 1100 + 1300 + 1700 + 1900 + 2300;
+    const expectedTotal = 450 + expectedArtificer;
+
+    assert.equal(persisted.tokenUsage.totals.totalTokens, expectedTotal);
+    assert.equal(persisted.tokenUsage.totals.calls, 9);
+    assert.equal(persisted.tokenUsage.byPersona.artificer.totalTokens, expectedArtificer);
+    assert.equal(persisted.tokenUsage.byPersona.artificer.calls, 6);
+
+    const artTasks = persisted.tokenUsage.byPersona.artificer.tasks;
+    assert.equal(artTasks["artificer-plan-1"].totalTokens, 500);
+    assert.equal(artTasks["artificer-a1-w1-contracts"].totalTokens, 1100);
+    assert.equal(artTasks["artificer-a1-w2-mod-a"].totalTokens, 1300);
+    assert.equal(artTasks["artificer-a1-w2-mod-b"].totalTokens, 1700);
+    assert.equal(artTasks["artificer-a1-w2-mod-c"].totalTokens, 1900);
+    assert.equal(artTasks["artificer-a1-w3-wire-index"].totalTokens, 2300);
+
+    // Verify 1-to-1 chronicle reconciliation & zero double-counting on wave/attempt rollups
+    const events = readEvents(started.questDir);
+    const waveCheckpoints = events.filter((e) => e.eventType === "wave_checkpointed");
+    assert.equal(waveCheckpoints.length, 3);
+    for (const wc of waveCheckpoints) {
+      assert.equal(wc.usage, undefined, "wave_checkpointed rollup must omit usage");
+    }
+    const attemptCheckpoint = events.find((e) => e.eventType === "attempt_checkpointed");
+    assert.ok(attemptCheckpoint);
+    assert.equal(attemptCheckpoint.usage, undefined, "waves attempt_checkpointed must omit usage");
+
+    const eventTokenSum = events.reduce((acc, ev) => acc + (ev.usage?.totalTokens ?? 0), 0);
+    assert.equal(eventTokenSum, expectedTotal);
+
+    // Artificer comment lists top 5 tasks + (+1 more) and total Gold; PR body has Gold table
+    const artComment = github.comments.find((c) => c.body.includes("Artificer — Forge Attempt #1"));
+    assert.ok(artComment);
+    assert.ok(artComment.body.includes("- **Gold by Task:**"));
+    assert.ok(artComment.body.includes("(+1 more)"));
+    assert.ok(artComment.body.includes("Gold: 8,800 gold"));
+
+    assert.equal(github.prs.length, 1);
+    assert.ok(github.prs[0].body.includes("## Gold & Token Usage"));
+    assert.ok(github.prs[0].body.includes("`artificer-a1-w3-wire-index`"));
+  });
+
+  it("records only the continuation delta on attempt_checkpointed in waves+single-continuation mode", async () => {
+    const { guildRoot, repoSlug } = setupParallelEnv();
+    const github = makeFakeGithub();
+    const started = await startToCheckpoint1({ guildRoot, repoSlug, github });
+
+    const plan = {
+      mode: "waves",
+      rationale: "Two waves for continuation accounting test",
+      waves: [
+        {
+          index: 1,
+          name: "foundation",
+          kind: "foundation",
+          tasks: [{ id: "w1", title: "W1", instructions: "Edit index", ownedPaths: ["src/index.mjs"] }],
+        },
+        {
+          index: 2,
+          name: "parallel",
+          kind: "parallel",
+          tasks: [{ id: "w2", title: "W2", instructions: "Extra", ownedPaths: ["src/extra.mjs"] }],
+        },
+      ],
+    };
+
+    setMockScenario([
+      {
+        structuredOutput: plan,
+        usage: { inputTokens: 300, outputTokens: 100, totalTokens: 400, estimated: false },
+      },
+      {
+        mutateFiles: { "src/index.mjs": "export const version = 9;\n" },
+        usage: { inputTokens: 700, outputTokens: 300, totalTokens: 1000, estimated: false },
+      },
+      {
+        status: "quota_exhausted",
+        error: "Quota pause in wave 2",
+        usage: { inputTokens: 200, outputTokens: 50, totalTokens: 250, estimated: false },
+      },
+    ]);
+
+    const paused = await approveSpec({ guildRoot, questId: started.questId, github, offline: false });
+    assert.equal(paused.state.state, "PAUSED_QUOTA");
+
+    setMockScenario([
+      {
+        resultText: "Wave 1 already finished all required edits.",
+        usage: { inputTokens: 500, outputTokens: 250, totalTokens: 750, estimated: false },
+      },
+    ]);
+    const continued = await resumeQuest({
+      guildRoot,
+      questId: started.questId,
+      parallel: false,
+      github,
+      offline: false,
+    });
+    assert.equal(continued.ok, true, continued.reason);
+    assert.equal(continued.state.artificer.lastCompletedAttempt.mode, "waves+single-continuation");
+
+    const finalState = readState(started.questDir);
+    const expectedArtificer = 400 + 1000 + 250 + 750;
+    const expectedTotal = 450 + expectedArtificer;
+    assert.equal(finalState.tokenUsage.byPersona.artificer.totalTokens, expectedArtificer);
+    assert.equal(finalState.tokenUsage.totals.totalTokens, expectedTotal);
+
+    const events = readEvents(started.questDir);
+    for (const wc of events.filter((e) => e.eventType === "wave_checkpointed")) {
+      assert.equal(wc.usage, undefined);
+    }
+    const attemptCkpt = events.find((e) => e.eventType === "attempt_checkpointed");
+    assert.ok(attemptCkpt);
+    assert.equal(attemptCkpt.step, "artificer-1-continuation");
+    assert.equal(attemptCkpt.usage?.totalTokens, 750);
+
+    const eventTokenSum = events.reduce((acc, ev) => acc + (ev.usage?.totalTokens ?? 0), 0);
+    assert.equal(eventTokenSum, expectedTotal);
+  });
 });

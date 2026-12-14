@@ -1,5 +1,9 @@
 import {
   PARTY_ROLES,
+  formatGoldBreakdown,
+  formatGoldCompact,
+  formatGoldExact,
+  normalizeEventUsage,
   projectReplayViewModel,
   sanitizeHttpUrl,
 } from "/assets/viewmodel.js";
@@ -168,6 +172,7 @@ const state = {
     showRawJson: false,
     triggerEl: null,
   },
+  expandedGoldPersonas: new Set(),
   lastAnnouncedScene: "",
 };
 
@@ -213,6 +218,7 @@ const dom = {
   metaRepo: document.getElementById("meta-repo"),
   metaBranch: document.getElementById("meta-branch"),
   metaAdapter: document.getElementById("meta-adapter"),
+  metaGold: document.getElementById("meta-gold"),
   badgeCliLive: document.getElementById("badge-cli-live"),
   badgeStaleLock: document.getElementById("badge-stale-lock"),
   badgeCheckoutLease: document.getElementById("badge-checkout-lease"),
@@ -249,6 +255,14 @@ const dom = {
   activeActorLabel: document.getElementById("active-actor-label"),
   partyGrid: document.getElementById("party-grid"),
   retryMeters: document.getElementById("retry-meters"),
+  goldLedgerPanel: document.getElementById("gold-ledger-panel"),
+  goldTotalPill: document.getElementById("gold-total-pill"),
+  goldCallsPill: document.getElementById("gold-calls-pill"),
+  goldReplayBadge: document.getElementById("gold-replay-badge"),
+  goldBreakdownStrip: document.getElementById("gold-breakdown-strip"),
+  goldBottleneckCallout: document.getElementById("gold-bottleneck-callout"),
+  goldLedgerEmpty: document.getElementById("gold-ledger-empty"),
+  goldPersonaList: document.getElementById("gold-persona-list"),
   lowerSplit: document.querySelector(".lower-split"),
   tabBtnChronicle: document.getElementById("tab-btn-chronicle"),
   tabBtnArtifacts: document.getElementById("tab-btn-artifacts"),
@@ -490,6 +504,15 @@ function renderQuestRoster() {
     if (q.hasBardDraft) {
       rightMeta.appendChild(el("span", "badge badge-bard", "♫"));
     }
+    if (Number.isFinite(q.totalGold) && q.totalGold > 0) {
+      const goldBadge = el(
+        "span",
+        "badge badge-gold",
+        formatGoldCompact(q.totalGold, { estimated: Boolean(q.goldEstimated) })
+      );
+      goldBadge.title = `Total Gold: ${formatGoldExact(q.totalGold, { estimated: Boolean(q.goldEstimated) })}${q.goldEstimated ? " · estimated" : ""}`;
+      rightMeta.appendChild(goldBadge);
+    }
     rightMeta.appendChild(el("span", "quest-item-state", formatRelativeTime(q.updatedAt)));
     bottom.appendChild(rightMeta);
 
@@ -558,6 +581,21 @@ function renderEncounterAndBanner(vm) {
     dom.metaAdapter.classList.remove("hidden");
   } else {
     dom.metaAdapter.classList.add("hidden");
+  }
+
+  const gold = vm.gold;
+  if (gold && (gold.total > 0 || gold.calls > 0)) {
+    const compact = formatGoldCompact(gold.total, { estimated: gold.estimated, suffix: "" });
+    const callWord = gold.calls === 1 ? "call" : "calls";
+    dom.metaGold.textContent = `gold: ${compact} (${gold.calls} ${callWord})`;
+    const breakdown = formatGoldBreakdown(gold, { includeZero: true });
+    const estSuffix = gold.estimated ? " · estimated" : "";
+    const unmeasuredSuffix =
+      gold.unmeasuredCalls > 0 ? ` · ${gold.unmeasuredCalls} unmeasured` : "";
+    dom.metaGold.title = `${formatGoldExact(gold.total, { estimated: gold.estimated })} — ${breakdown}${estSuffix}${unmeasuredSuffix}`;
+    dom.metaGold.classList.remove("hidden");
+  } else {
+    dom.metaGold.classList.add("hidden");
   }
 
   dom.badgeCliLive.classList.toggle("hidden", !vm.live?.isLive);
@@ -673,6 +711,7 @@ function renderArenaAndHud(vm) {
 function renderPartyAndBudgets(vm) {
   dom.partyGrid.replaceChildren();
   const activeLabels = [];
+  const personasWithSpend = (vm.gold?.personas ?? []).filter((p) => p.totalTokens > 0).length;
 
   for (const role of PARTY_ROLES) {
     const member = vm.party?.[role];
@@ -681,14 +720,57 @@ function renderPartyAndBudgets(vm) {
       activeLabels.push(member.name);
     }
 
+    const memberGold = member.gold ?? {
+      totalTokens: 0,
+      sharePct: 0,
+      calls: 0,
+      isBottleneck: false,
+      estimated: false,
+    };
+    const showBottleneck = Boolean(
+      role !== "gauntlet" &&
+        memberGold.isBottleneck &&
+        memberGold.totalTokens > 0 &&
+        personasWithSpend >= 2
+    );
+
     const card = el("div", `party-card party-status-${member.status}`);
+    if (showBottleneck) {
+      card.classList.add("party-card-bottleneck");
+    }
     const top = el("div", "party-card-top");
     top.appendChild(el("span", "party-name", member.name));
     top.appendChild(el("span", "party-status", member.badge || member.status));
 
     const detail = el("div", "party-detail", member.detail || member.title);
     detail.title = member.detail || member.title;
-    card.append(top, detail);
+
+    let goldRow;
+    if (role === "gauntlet") {
+      goldRow = el("div", "party-gold party-gold-muted");
+      goldRow.appendChild(el("span", "", "0g (host)"));
+      goldRow.title = "Deterministic host QA gate (0 LLM tokens)";
+    } else if (memberGold.totalTokens > 0) {
+      goldRow = el("div", "party-gold");
+      const compactGold = formatGoldCompact(memberGold.totalTokens, {
+        estimated: memberGold.estimated,
+      });
+      const pctText = `${memberGold.sharePct.toFixed(1)}%`;
+      goldRow.appendChild(el("span", "", `${compactGold} ${pctText}`));
+      const callWord = memberGold.calls === 1 ? "call" : "calls";
+      goldRow.title = `${formatGoldExact(memberGold.totalTokens, { estimated: memberGold.estimated })} (${pctText}, ${memberGold.calls} ${callWord})${memberGold.estimated ? " · estimated" : ""}`;
+      if (showBottleneck) {
+        goldRow.appendChild(el("span", "badge badge-bottleneck", "TOP"));
+      }
+    } else if (member.status === "benched") {
+      goldRow = el("div", "party-gold party-gold-muted");
+      goldRow.appendChild(el("span", "", "—"));
+    } else {
+      goldRow = el("div", "party-gold party-gold-muted");
+      goldRow.appendChild(el("span", "", "0g"));
+    }
+
+    card.append(top, detail, goldRow);
     dom.partyGrid.appendChild(card);
   }
 
@@ -735,6 +817,237 @@ function renderPartyAndBudgets(vm) {
   }
 }
 
+const KNOWN_GOLD_ACCENT_PERSONAS = new Set([
+  "sage",
+  "goldfish",
+  "illusionist",
+  "artificer",
+  "paladin",
+  "bard",
+]);
+
+function renderGoldLedger(vm) {
+  let focusedPersonaId = null;
+  const activeEl = document.activeElement;
+  if (
+    activeEl &&
+    dom.goldPersonaList.contains(activeEl) &&
+    activeEl.tagName?.toUpperCase() === "SUMMARY" &&
+    activeEl.dataset?.personaId
+  ) {
+    focusedPersonaId = activeEl.dataset.personaId;
+  }
+
+  dom.goldLedgerPanel.classList.toggle("replay-active", state.replay.active);
+  dom.goldReplayBadge.classList.toggle("hidden", !state.replay.active);
+
+  const gold = vm.gold ?? {
+    total: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    cacheReadTokens: 0,
+    calls: 0,
+    estimated: false,
+    unmeasuredCalls: 0,
+    bottleneckPersona: null,
+    bottleneckTask: null,
+    personas: [],
+  };
+
+  if (gold.total > 0 || gold.calls > 0) {
+    dom.goldTotalPill.textContent = formatGoldExact(gold.total, { estimated: gold.estimated });
+    dom.goldTotalPill.classList.remove("hidden");
+
+    const callWord = gold.calls === 1 ? "call" : "calls";
+    if (gold.unmeasuredCalls > 0) {
+      dom.goldCallsPill.textContent = `${gold.calls} ${callWord} · ${gold.unmeasuredCalls} unmeasured`;
+      dom.goldCallsPill.className = "count-pill count-pill-amber";
+      dom.goldCallsPill.title = `Adapter did not emit token usage on ${gold.unmeasuredCalls} invocation${gold.unmeasuredCalls === 1 ? "" : "s"}`;
+    } else {
+      dom.goldCallsPill.textContent = `${gold.calls} ${callWord}`;
+      dom.goldCallsPill.className = "count-pill";
+      dom.goldCallsPill.title = "";
+    }
+    dom.goldCallsPill.classList.remove("hidden");
+
+    if (gold.total > 0) {
+      const breakdown = formatGoldBreakdown(gold, { includeZero: true });
+      dom.goldBreakdownStrip.textContent = `Breakdown: ${breakdown}${gold.estimated ? " · estimated" : ""}`;
+      dom.goldBreakdownStrip.classList.remove("hidden");
+    } else {
+      dom.goldBreakdownStrip.classList.add("hidden");
+    }
+  } else {
+    dom.goldTotalPill.classList.add("hidden");
+    dom.goldCallsPill.classList.add("hidden");
+    dom.goldBreakdownStrip.classList.add("hidden");
+  }
+
+  if (gold.total === 0 && gold.personas.length === 0) {
+    dom.goldBottleneckCallout.classList.add("hidden");
+    dom.goldPersonaList.replaceChildren();
+
+    let emptyMsg;
+    if (state.replay.active) {
+      const evNum = (vm.replayMeta?.index ?? 0) + 1;
+      emptyMsg = `0 gold spent at Event #${evNum} — step forward to watch Gold accumulate.`;
+    } else if (gold.calls > 0) {
+      emptyMsg = `${gold.calls} invocation(s) recorded without adapter token metrics.`;
+    } else if (vm.state === "INIT" || vm.eventCount === 0) {
+      emptyMsg = "No Gold spent yet — awaiting first LLM invocation.";
+    } else {
+      emptyMsg = "No token usage recorded for this quest (legacy quest or unmeasured adapter).";
+    }
+    dom.goldLedgerEmpty.replaceChildren(el("p", "", emptyMsg));
+    dom.goldLedgerEmpty.classList.remove("hidden");
+    return;
+  }
+
+  if (gold.total === 0 && gold.calls > 0) {
+    dom.goldLedgerEmpty.replaceChildren(
+      el("p", "", `${gold.calls} invocation(s) recorded without adapter token metrics.`)
+    );
+    dom.goldLedgerEmpty.classList.remove("hidden");
+  } else {
+    dom.goldLedgerEmpty.classList.add("hidden");
+  }
+
+  // Bottleneck callout
+  const topPersona = gold.bottleneckPersona
+    ? gold.personas.find((p) => p.id === gold.bottleneckPersona)
+    : null;
+  if (topPersona && gold.total > 0) {
+    dom.goldBottleneckCallout.replaceChildren();
+    dom.goldBottleneckCallout.appendChild(el("span", "gold-callout-tag", "! TOP BOTTLENECK:"));
+    dom.goldBottleneckCallout.appendChild(
+      el("strong", "gold-callout-persona", `${topPersona.name} (${topPersona.sharePct.toFixed(1)}%)`)
+    );
+    if (gold.bottleneckTask) {
+      dom.goldBottleneckCallout.appendChild(el("span", "gold-callout-sep", "→"));
+      dom.goldBottleneckCallout.appendChild(
+        el(
+          "strong",
+          "gold-callout-task",
+          `${gold.bottleneckTask.task} (${formatGoldExact(gold.bottleneckTask.totalTokens, { estimated: gold.estimated, suffix: "g" })})`
+        )
+      );
+    }
+    dom.goldBottleneckCallout.classList.remove("hidden");
+  } else {
+    dom.goldBottleneckCallout.classList.add("hidden");
+  }
+
+  // Persona accordion rows
+  dom.goldPersonaList.replaceChildren();
+  for (const persona of gold.personas) {
+    const accentClass = KNOWN_GOLD_ACCENT_PERSONAS.has(persona.id)
+      ? ` gold-persona-${persona.id}`
+      : "";
+    const details = el("details", `gold-persona-row${accentClass}`);
+    details.dataset.personaId = persona.id;
+    details.open = state.expandedGoldPersonas.has(persona.id);
+    details.addEventListener("toggle", () => {
+      if (details.open) {
+        state.expandedGoldPersonas.add(persona.id);
+      } else {
+        state.expandedGoldPersonas.delete(persona.id);
+      }
+    });
+
+    const summary = el("summary", "gold-persona-summary");
+    summary.dataset.personaId = persona.id;
+
+    const identity = el("span", "gold-persona-identity");
+    const caret = el("span", "gold-caret", "▶");
+    caret.setAttribute("aria-hidden", "true");
+    const swatch = el("span", "gold-swatch");
+    swatch.setAttribute("aria-hidden", "true");
+    identity.append(caret, swatch, el("span", "gold-persona-name", persona.name));
+    if (persona.isBottleneck && persona.totalTokens > 0) {
+      identity.appendChild(el("span", "badge badge-bottleneck", "TOP"));
+    }
+
+    const exactGoldLabel = formatGoldExact(persona.totalTokens, { estimated: persona.estimated });
+    const pctVal = Math.max(0, Math.min(100, Number(persona.sharePct) || 0));
+    const barTrack = el("div", "gold-bar-track");
+    barTrack.setAttribute("role", "progressbar");
+    barTrack.setAttribute("aria-label", `${persona.name} share of quest Gold`);
+    barTrack.setAttribute("aria-valuemin", "0");
+    barTrack.setAttribute("aria-valuemax", "100");
+    barTrack.setAttribute("aria-valuenow", String(pctVal));
+    barTrack.setAttribute("aria-valuetext", `${pctVal.toFixed(1)}% (${exactGoldLabel})`);
+    const barFill = el(
+      "div",
+      persona.totalTokens > 0 ? "gold-bar-fill" : "gold-bar-fill gold-bar-fill-zero"
+    );
+    barFill.style.width = `${persona.totalTokens > 0 ? pctVal : 0}%`;
+    barTrack.appendChild(barFill);
+
+    const metrics = el("span", "gold-persona-metrics");
+    metrics.appendChild(
+      el("span", "gold-amount", formatGoldExact(persona.totalTokens, { estimated: persona.estimated, suffix: "g" }))
+    );
+    metrics.appendChild(el("span", "gold-share", `${pctVal.toFixed(1)}%`));
+    const pCallWord = persona.calls === 1 ? "call" : "calls";
+    metrics.appendChild(el("span", "gold-calls", `${persona.calls} ${pCallWord}`));
+
+    summary.append(identity, barTrack, metrics);
+    details.appendChild(summary);
+
+    const taskPanel = el("div", "gold-task-panel");
+    const compParts = [formatGoldBreakdown(persona, { includeZero: true })];
+    if (persona.estimated) compParts.push("estimated");
+    if (persona.unmeasuredCalls > 0) compParts.push(`${persona.unmeasuredCalls} unmeasured`);
+    taskPanel.appendChild(el("div", "gold-task-components", compParts.filter(Boolean).join(" · ")));
+
+    const taskList = el("div", "gold-task-list");
+    for (const t of persona.tasks ?? []) {
+      const taskRow = el("div", "gold-task-row");
+      const taskNameEl = el("span", "gold-task-name", t.task);
+      const taskBreakdown = formatGoldBreakdown(t, { includeZero: true });
+      taskNameEl.title = `${t.task} — ${taskBreakdown}${t.estimated ? " · estimated" : ""}`;
+
+      const tPct = Math.max(0, Math.min(100, Number(t.sharePct) || 0));
+      const miniTrack = el("div", "gold-bar-track gold-bar-track-sm");
+      miniTrack.setAttribute("aria-hidden", "true");
+      const miniFill = el(
+        "div",
+        t.totalTokens > 0 ? "gold-bar-fill" : "gold-bar-fill gold-bar-fill-zero"
+      );
+      miniFill.style.width = `${t.totalTokens > 0 ? tPct : 0}%`;
+      miniTrack.appendChild(miniFill);
+
+      const tMetrics = el("span", "gold-task-metrics");
+      tMetrics.appendChild(
+        el("span", "gold-task-amount", formatGoldExact(t.totalTokens, { estimated: t.estimated, suffix: "g" }))
+      );
+      tMetrics.appendChild(el("span", "gold-task-share", `${tPct.toFixed(1)}%`));
+      tMetrics.appendChild(el("span", "gold-task-calls", `${t.calls}c`));
+      if (Number.isFinite(t.durationMs) && t.durationMs > 0) {
+        tMetrics.appendChild(el("span", "gold-task-duration", formatDurationMs(t.durationMs)));
+      }
+
+      taskRow.append(taskNameEl, miniTrack, tMetrics);
+      taskList.appendChild(taskRow);
+    }
+
+    taskPanel.appendChild(taskList);
+    details.appendChild(taskPanel);
+    dom.goldPersonaList.appendChild(details);
+  }
+
+  if (focusedPersonaId) {
+    const summaries = dom.goldPersonaList.querySelectorAll("summary[data-persona-id]");
+    for (const node of summaries) {
+      if (node.dataset.personaId === focusedPersonaId && typeof node.focus === "function") {
+        node.focus({ preventScroll: true });
+        break;
+      }
+    }
+  }
+}
+
 function matchesChronicleFilter(ev, filterVal) {
   if (!filterVal) return true;
   const actor = String(ev.actor ?? "").toLowerCase();
@@ -745,6 +1058,7 @@ function matchesChronicleFilter(ev, filterVal) {
   if (filterVal === "artificer") return actor.includes("artificer") || type.includes("attempt");
   if (filterVal === "gauntlet") return actor.includes("gauntlet") || type.includes("gauntlet");
   if (filterVal === "paladin") return actor.includes("paladin") || type.includes("paladin");
+  if (filterVal === "bard") return actor.includes("bard") || type.includes("bard");
   if (filterVal === "pr") return type.startsWith("pr_") || type.startsWith("quest_");
   return true;
 }
@@ -776,12 +1090,27 @@ function renderChronicle() {
     const left = el("div", "chronicle-row-left");
     left.appendChild(el("span", "event-seq", `#${ev.seq ?? i + 1}`));
     left.appendChild(el("span", "muted-mono", formatShortTime(ev.ts)));
-    left.appendChild(el("span", "event-type-pill", ev.eventType || "event"));
+    const typePillClass =
+      ev.eventType === "invocation_failed"
+        ? "event-type-pill event-type-pill-fail"
+        : "event-type-pill";
+    left.appendChild(el("span", typePillClass, ev.eventType || "event"));
     if (ev.actor) {
       left.appendChild(el("span", "muted-mono", String(ev.actor)));
     }
     if (Number.isFinite(ev.durationMs)) {
       left.appendChild(el("span", "muted-mono", formatDurationMs(ev.durationMs)));
+    }
+    const evUsage = normalizeEventUsage(ev.usage);
+    if (evUsage && evUsage.totalTokens > 0) {
+      const goldPill = el(
+        "span",
+        "event-gold-pill",
+        formatGoldExact(evUsage.totalTokens, { estimated: evUsage.estimated, suffix: "g" })
+      );
+      const breakdown = formatGoldBreakdown(evUsage, { includeZero: true });
+      goldPill.title = `${formatGoldExact(evUsage.totalTokens, { estimated: evUsage.estimated })} — ${breakdown}${evUsage.estimated ? " · estimated" : ""}`;
+      left.appendChild(goldPill);
     }
     if (ev.gitSha) {
       left.appendChild(el("span", "muted-mono", `sha ${String(ev.gitSha).slice(0, 7)}`));
@@ -947,6 +1276,7 @@ function renderWorkspace() {
   renderReplayTransport();
   renderArenaAndHud(vm);
   renderPartyAndBudgets(vm);
+  renderGoldLedger(vm);
   renderChronicle();
   renderArtifacts();
 }
@@ -1254,6 +1584,7 @@ function selectQuest(next) {
   state.selectedQuest = next ? { questId: next.questId, repoSlug: next.repoSlug || null } : null;
   state.liveSnapshot = { viewModel: null, artifacts: [], lastSeq: 0, removed: false };
   state.eventsBySeq.clear();
+  state.expandedGoldPersonas.clear();
   syncUrlWithSelectedQuest();
   renderQuestRoster();
   connectStream();
@@ -1733,6 +2064,13 @@ function bindControls() {
 
     if (state.replay.active) {
       if (e.key === " ") {
+        if (
+          tag === "SUMMARY" ||
+          tag === "BUTTON" ||
+          Boolean(e.target?.closest?.("summary, button"))
+        ) {
+          return;
+        }
         e.preventDefault();
         if (state.replay.playing) {
           stopReplayTimer();

@@ -284,6 +284,9 @@ test("parseAgyJsonEnvelope unwraps fixtures, strips ```json fences, and flags in
   assert.deepEqual(plain.usage, {
     inputTokens: 1200,
     outputTokens: 350,
+    thinkingTokens: 100,
+    cacheReadTokens: 800,
+    totalTokens: 2450,
     estimated: false,
   });
   assert.equal(plain.structuredOutput, undefined);
@@ -300,6 +303,9 @@ test("parseAgyJsonEnvelope unwraps fixtures, strips ```json fences, and flags in
   assert.deepEqual(fenced.usage, {
     inputTokens: 900,
     outputTokens: 120,
+    thinkingTokens: 0,
+    cacheReadTokens: 0,
+    totalTokens: 1020,
     estimated: false,
   });
 
@@ -669,5 +675,181 @@ test("mock adapter executes scripted scenarios, GUILD_MOCK_SCENARIO_FILE, file e
       process.env.GUILD_MOCK_SCENARIO_FILE = prevScenarioEnv;
     }
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("agy.run preserves full normalized usage on timeout and ERROR envelopes", async () => {
+  const adapter = createAgyAdapter({ adapters: { agy: { binaryPath: "/bin/agy" } } });
+  const promptFile = path.join(os.tmpdir(), "prompt-timeout-usage.md");
+
+  const partialTimeoutStdout = JSON.stringify({
+    conversation_id: "88888888-8888-8888-8888-888888888888",
+    status: "ERROR",
+    response: "",
+    error: "print timeout after 45s",
+    duration_seconds: 45,
+    num_turns: 1,
+    usage: {
+      input_tokens: 1500,
+      output_tokens: 240,
+      thinking_tokens: 180,
+      cache_read_tokens: 400,
+      total_tokens: 2320,
+      cost_usd: 0.125,
+    },
+    finished_reason: "print_timeout",
+  });
+
+  const timeoutRes = await adapter.run({
+    role: "artificer",
+    promptFile,
+    cwd: os.tmpdir(),
+    permissionMode: "workspace_write",
+    timeoutMs: 60_000,
+    exec: async () => ({
+      exitCode: 1,
+      timedOut: false,
+      durationMs: 45_000,
+      stdoutText: partialTimeoutStdout,
+      stderrText:
+        'AGY_ERROR: {"short_error":"print timeout","status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}',
+    }),
+  });
+
+  assert.equal(timeoutRes.status, "timeout");
+  assert.deepEqual(timeoutRes.usage, {
+    inputTokens: 1500,
+    outputTokens: 240,
+    thinkingTokens: 180,
+    cacheReadTokens: 400,
+    totalTokens: 2320,
+    costUsd: 0.125,
+    estimated: false,
+  });
+
+  const rateLimitBurnStdout = JSON.stringify({
+    conversation_id: "88888888-8888-8888-8888-888888888889",
+    status: "ERROR",
+    response: "",
+    error: "HTTP 429 rate limit exceeded",
+    usage: {
+      input_tokens: 600,
+      output_tokens: 20,
+      thinking_tokens: 0,
+      cache_read_tokens: 0,
+      total_tokens: 0,
+    },
+    finished_reason: "error",
+  });
+
+  const rlRes = await adapter.run({
+    role: "sage",
+    promptFile,
+    cwd: os.tmpdir(),
+    permissionMode: "read_only",
+    timeoutMs: 60_000,
+    exec: async () => ({
+      exitCode: 1,
+      timedOut: false,
+      durationMs: 1200,
+      stdoutText: rateLimitBurnStdout,
+      stderrText:
+        'AGY_ERROR: {"short_error":"HTTP 429","status":"RESOURCE_EXHAUSTED","retryable":true,"reason":"rate_limited"}',
+    }),
+  });
+
+  assert.equal(rlRes.status, "rate_limited");
+  assert.deepEqual(rlRes.usage, {
+    inputTokens: 600,
+    outputTokens: 20,
+    thinkingTokens: 0,
+    cacheReadTokens: 0,
+    totalTokens: 620,
+    estimated: false,
+  });
+});
+
+test("mock adapter normalizes ok default usage, omits usage on non-ok steps by default, and honors explicit step.usage", async () => {
+  const mock = getAdapter("mock");
+  resetMockScenario();
+
+  try {
+    // Default no-step fallback returns normalized 150 estimated tokens
+    const fallbackRes = await mock.run({ role: "sage", cwd: os.tmpdir() });
+    assert.equal(fallbackRes.status, "ok");
+    assert.deepEqual(fallbackRes.usage, {
+      inputTokens: 100,
+      outputTokens: 50,
+      thinkingTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 150,
+      estimated: true,
+    });
+
+    setMockScenario([
+      { status: "ok", resultText: "default ok" },
+      { status: "rate_limited", resultText: "" },
+      { status: "quota_exhausted", resultText: "" },
+      { status: "timeout", resultText: "" },
+      { status: "auth_error", resultText: "" },
+      { status: "crash", resultText: "" },
+      {
+        status: "rate_limited",
+        resultText: "",
+        usage: { input_tokens: 300, output_tokens: 40, thinking_tokens: 10 },
+      },
+      { status: "ok", resultText: "unmeasured ok", usage: null },
+      {
+        status: "ok",
+        resultText: "measured ok",
+        usage: { inputTokens: 500, outputTokens: 100, estimated: false },
+      },
+    ]);
+
+    const okDefault = await mock.run({ role: "sage", cwd: os.tmpdir() });
+    assert.deepEqual(okDefault.usage, {
+      inputTokens: 100,
+      outputTokens: 50,
+      thinkingTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 150,
+      estimated: true,
+    });
+
+    for (const expectedStatus of ["rate_limited", "quota_exhausted", "timeout", "auth_error", "crash"]) {
+      const errRes = await mock.run({ role: "sage", cwd: os.tmpdir() });
+      assert.equal(errRes.status, expectedStatus);
+      assert.equal(errRes.usage, undefined);
+      assert.equal(Object.hasOwn(errRes, "usage"), false);
+    }
+
+    const explicitErrUsage = await mock.run({ role: "sage", cwd: os.tmpdir() });
+    assert.equal(explicitErrUsage.status, "rate_limited");
+    assert.deepEqual(explicitErrUsage.usage, {
+      inputTokens: 300,
+      outputTokens: 40,
+      thinkingTokens: 10,
+      cacheReadTokens: 0,
+      totalTokens: 350,
+      estimated: true,
+    });
+
+    const explicitNull = await mock.run({ role: "sage", cwd: os.tmpdir() });
+    assert.equal(explicitNull.status, "ok");
+    assert.equal(explicitNull.usage, undefined);
+    assert.equal(Object.hasOwn(explicitNull, "usage"), false);
+
+    const explicitMeasured = await mock.run({ role: "sage", cwd: os.tmpdir() });
+    assert.equal(explicitMeasured.status, "ok");
+    assert.deepEqual(explicitMeasured.usage, {
+      inputTokens: 500,
+      outputTokens: 100,
+      thinkingTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 600,
+      estimated: false,
+    });
+  } finally {
+    resetMockScenario();
   }
 });

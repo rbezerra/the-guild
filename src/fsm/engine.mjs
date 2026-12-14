@@ -64,6 +64,12 @@ import {
   writeArtifact,
   writeStateSerialized,
 } from "../core/store.mjs";
+import {
+  formatGold,
+  normalizeUsage,
+  recordTokenUsageInState,
+  summarizeTokenUsage,
+} from "../core/usage.mjs";
 import { extractFirstH1Heading, findUnresolvedCheckpoints } from "../core/validators.mjs";
 import { runArtificerAttempt } from "../roles/artificer.mjs";
 import { runIllusionistDesign } from "../roles/illusionist.mjs";
@@ -124,9 +130,37 @@ function createCodeError(message, code, extra = {}) {
   return err;
 }
 
-function buildQuestMeta(state) {
+const PERSONA_DISPLAY_NAMES = Object.freeze({
+  sage: "Sage",
+  goldfish: "Goldfish",
+  illusionist: "Illusionist",
+  artificer: "Artificer",
+  paladin: "Paladin",
+  bard: "Bard",
+  gauntlet: "Gauntlet",
+  guild: "Guild",
+});
+
+function formatPersonaDisplayName(personaId) {
+  const key = String(personaId ?? "").trim().toLowerCase();
+  if (Object.hasOwn(PERSONA_DISPLAY_NAMES, key)) {
+    return PERSONA_DISPLAY_NAMES[key];
+  }
+  return key ? key.charAt(0).toUpperCase() + key.slice(1) : "Guild";
+}
+
+export function buildQuestMeta(state) {
   const labels = Array.isArray(state?.issueSnapshot?.labels) ? state.issueSnapshot.labels : [];
   const isBoss = labels.some((l) => String(l).toLowerCase() === "boss");
+  const totals = state?.tokenUsage?.totals;
+  const initialGold =
+    typeof totals?.totalTokens === "number" &&
+    Number.isFinite(totals.totalTokens) &&
+    totals.totalTokens > 0
+      ? Math.round(totals.totalTokens)
+      : 0;
+  const goldEstimated =
+    (totals?.calls ?? 0) > 0 && (totals?.estimatedCalls ?? 0) > 0;
   return {
     questId: state?.questId ?? null,
     issueNumber: state?.issueSnapshot?.number ?? null,
@@ -135,6 +169,53 @@ function buildQuestMeta(state) {
     illusionistEnabled: Boolean(state?.illusionistEnabled),
     paladinEnabled: Boolean(state?.paladinEnabled),
     lenses: Array.isArray(state?.lenses) ? [...state.lenses] : [],
+    initialGold,
+    goldEstimated,
+  };
+}
+
+/**
+ * Concurrency-safe disk-first usage recorder backed by serialized state writes.
+ * Mutates `latest` inside `persistState`'s FIFO lock and mirrors `saved.tokenUsage`
+ * back onto in-memory `state` only after disk persistence succeeds.
+ */
+export function createUsageRecorder(state, persistState) {
+  return async function onUsageRecorded(entry) {
+    const saved = await persistState((latest) => {
+      recordTokenUsageInState(latest, entry);
+      return latest;
+    });
+    if (saved?.tokenUsage) {
+      state.tokenUsage = structuredClone(saved.tokenUsage);
+    }
+  };
+}
+
+/**
+ * Emits an `invocation_failed` chronicle event when an intermediate `rate_limited`
+ * retry burned non-zero tokens before cooling down, keeping Live and Replay 1-to-1.
+ */
+export function createRateLimitEventRecorder(state, recordEvent) {
+  return async function onRateLimitUsageEvent(entry) {
+    if (!entry?.usage || !(entry.usage.totalTokens > 0)) {
+      return;
+    }
+    await recordEvent({
+      questId: state.questId,
+      eventType: "invocation_failed",
+      fromState: entry.stage ?? state.state,
+      toState: entry.stage ?? state.state,
+      actor: entry.persona,
+      adapter: entry.adapter,
+      step: entry.task,
+      attempt: entry.attempt ?? entry.revision ?? undefined,
+      status: "rate_limited",
+      model: entry.model,
+      effort: entry.effort,
+      durationMs: entry.durationMs,
+      usage: entry.usage,
+      summary: `${entry.task} hit rate limit before retry (${formatGold(entry.usage.totalTokens, { estimated: entry.usage.estimated })})`,
+    });
   };
 }
 
@@ -392,6 +473,37 @@ function buildPrBody({ questDir, state, gauntletReport, modifiedTests, secretVal
     lines.push("- _None_");
   }
 
+  if (state?.tokenUsage?.totals?.totalTokens > 0) {
+    const summary = summarizeTokenUsage(state.tokenUsage);
+    const fmtInt = (n) => formatGold(n, { suffix: "" });
+    lines.push(
+      "",
+      "## Gold & Token Usage",
+      "",
+      "| Persona | Calls | Input | Output | Thinking | Cache Read | Gold | Share |",
+      "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
+    );
+    for (const p of summary.personas) {
+      lines.push(
+        `| ${formatPersonaDisplayName(p.persona)} | ${p.calls} | ${fmtInt(p.inputTokens)} | ${fmtInt(p.outputTokens)} | ${fmtInt(p.thinkingTokens)} | ${fmtInt(p.cacheReadTokens)} | ${formatGold(p.totalTokens, { estimated: p.estimated })} | ${p.sharePct.toFixed(1)}% |`
+      );
+    }
+    const totals = summary.totals;
+    lines.push(
+      `| **Total** | **${totals.calls}** | **${fmtInt(totals.inputTokens)}** | **${fmtInt(totals.outputTokens)}** | **${fmtInt(totals.thinkingTokens)}** | **${fmtInt(totals.cacheReadTokens)}** | **${formatGold(totals.totalTokens, { estimated: summary.estimated })}** | **100.0%** |`
+    );
+    if (summary.bottleneckTask) {
+      const bt = summary.bottleneckTask;
+      const btPersona = summary.personas.find((p) => p.persona === bt.persona);
+      const btTask = btPersona?.tasks?.find((t) => t.task === bt.task);
+      const btEstimated = btTask ? Boolean(btTask.estimated) : summary.estimated;
+      lines.push(
+        "",
+        `- **Top Bottleneck Task:** \`${bt.task}\` (${formatPersonaDisplayName(bt.persona)} — ${formatGold(bt.totalTokens, { estimated: btEstimated })}, ${bt.sharePct.toFixed(1)}%)`
+      );
+    }
+  }
+
   lines.push("");
   return redact(lines.join("\n"), secretValues);
 }
@@ -419,6 +531,8 @@ export function createRateLimitedRunner({
   sleepFn = defaultSleep,
   onVerboseLine = null,
   onProgress = null,
+  onUsageRecorded = null,
+  onRateLimitUsageEvent = null,
   signalContext = null,
 }) {
   const resolvedAdapter = adapterName ?? state?.adapter ?? localConfig?.defaultAdapter ?? "agy";
@@ -497,25 +611,80 @@ export function createRateLimitedRunner({
         };
       }
 
+      const effectiveModel = request.model ?? roleResolved.model ?? null;
+      const effectiveEffort = request.effort ?? roleResolved.effort ?? null;
+
       const result = await adapter.run({
         ...request,
-        model: request.model ?? roleResolved.model ?? undefined,
-        effort: request.effort ?? roleResolved.effort ?? undefined,
+        model: effectiveModel ?? undefined,
+        effort: effectiveEffort ?? undefined,
         timeoutMs,
         exec,
         signal,
       });
 
+      const normalizedUsage = normalizeUsage(result?.usage);
+      const makeUsageEntry = (effectiveStatus) => ({
+        ts: new Date().toISOString(),
+        persona,
+        task: request.step || role,
+        stage: request.stage ?? state?.state ?? null,
+        revision: request.revision ?? null,
+        attempt: request.attempt ?? null,
+        adapter: resolvedAdapter,
+        model: effectiveModel,
+        effort: effectiveEffort,
+        status: effectiveStatus,
+        durationMs: result?.durationMs ?? 0,
+        usage: normalizedUsage,
+      });
+
       if (result.status !== "rate_limited") {
-        return result;
+        if (
+          typeof onUsageRecorded === "function" &&
+          (result.status !== "aborted" ||
+            (normalizedUsage && normalizedUsage.totalTokens > 0))
+        ) {
+          await onUsageRecorded(makeUsageEntry(result.status));
+        }
+        return {
+          ...result,
+          resolvedModel: effectiveModel,
+          resolvedEffort: effectiveEffort,
+          ...(normalizedUsage ? { usage: normalizedUsage } : { usage: undefined }),
+        };
       }
 
       if (retryIdx >= RATE_LIMIT_MAX_RETRIES) {
-        return {
+        const exhaustedResult = {
           ...result,
           status: "quota_exhausted",
           rateLimitExhausted: true,
+          resolvedModel: effectiveModel,
+          resolvedEffort: effectiveEffort,
+          ...(normalizedUsage ? { usage: normalizedUsage } : { usage: undefined }),
         };
+        if (
+          typeof onUsageRecorded === "function" &&
+          normalizedUsage &&
+          normalizedUsage.totalTokens > 0
+        ) {
+          await onUsageRecorded(makeUsageEntry("quota_exhausted"));
+        }
+        return exhaustedResult;
+      }
+
+      const hasRateLimitTokens = Boolean(
+        normalizedUsage && normalizedUsage.totalTokens > 0
+      );
+      if (hasRateLimitTokens) {
+        const rateLimitEntry = makeUsageEntry("rate_limited");
+        if (typeof onUsageRecorded === "function") {
+          await onUsageRecorded(rateLimitEntry);
+        }
+        if (typeof onRateLimitUsageEvent === "function") {
+          await onRateLimitUsageEvent(rateLimitEntry);
+        }
       }
 
       const baseDelay = RATE_LIMIT_BASE_DELAYS_MS[retryIdx];
@@ -533,6 +702,7 @@ export function createRateLimitedRunner({
           retryAttempt: retryIdx + 1,
           retryMax: RATE_LIMIT_MAX_RETRIES,
           delayMs,
+          ...(hasRateLimitTokens ? { usage: normalizedUsage } : {}),
         },
         mergedSecrets
       );
@@ -701,6 +871,8 @@ async function runExecutionLoop({
           summaryText: artRes.summaryText ?? "",
           durationMs: artRes.durationMs,
           waveSummary: artRes.waveSummary,
+          usage: artRes.usage,
+          taskBreakdown: artRes.taskBreakdown,
         });
         await postPersonaComment({
           questDir,
@@ -1172,6 +1344,7 @@ async function runExecutionLoop({
             report: palRes.report,
             outcome: "approve",
             durationMs: palRes.durationMs,
+            usage: palRes.usage,
           }),
           secretValues,
           persistState,
@@ -1205,6 +1378,7 @@ async function runExecutionLoop({
             report: palRes.report,
             outcome: "request_changes_retry",
             durationMs: palRes.durationMs,
+            usage: palRes.usage,
           }),
           secretValues,
           persistState,
@@ -1256,6 +1430,7 @@ async function runExecutionLoop({
           report: palRes.report,
           outcome: "request_changes_blocked",
           durationMs: palRes.durationMs,
+          usage: palRes.usage,
         }),
         secretValues,
         persistState,
@@ -1663,6 +1838,8 @@ async function runDesigningAndHandleOutcome({
     sleepFn,
     onVerboseLine,
     onProgress,
+    onUsageRecorded: createUsageRecorder(state, persistState),
+    onRateLimitUsageEvent: createRateLimitEventRecorder(state, recordEvent),
     signalContext,
   });
 
@@ -1712,6 +1889,8 @@ async function runDesigningAndHandleOutcome({
         designTitle: extractFirstH1Heading(designRes.designMarkdown),
         unresolvedCheckpoints: designUnresolved,
         durationMs: designRes.durationMs,
+        usage: designRes.usage,
+        taskBreakdown: designRes.taskBreakdown,
       }),
       secretValues,
       persistState,
@@ -1827,6 +2006,8 @@ async function runAnalyzingAndHandleOutcome({
     sleepFn,
     onVerboseLine,
     onProgress,
+    onUsageRecorded: createUsageRecorder(state, persistState),
+    onRateLimitUsageEvent: createRateLimitEventRecorder(state, recordEvent),
     signalContext,
   });
 
@@ -1862,6 +2043,7 @@ async function runAnalyzingAndHandleOutcome({
         commentKey,
         specRevision: specRev,
         lensResults: payload.lensResults ?? [],
+        usage: payload.usage,
         durationMs: payload.durationMs,
       }),
       secretValues,
@@ -1914,6 +2096,8 @@ async function runAnalyzingAndHandleOutcome({
           lenses: mode === "revise" ? [] : (state.lenses ?? []),
           nextStage: "designing",
           durationMs: sageRes.durationMs,
+          usage: sageRes.usage,
+          taskBreakdown: sageRes.taskBreakdown,
         }),
         secretValues,
         persistState,
@@ -1968,6 +2152,8 @@ async function runAnalyzingAndHandleOutcome({
         unresolvedCheckpoints: sageRes.unresolvedCheckpoints ?? [],
         lenses: mode === "revise" ? [] : (state.lenses ?? []),
         durationMs: sageRes.durationMs,
+        usage: sageRes.usage,
+        taskBreakdown: sageRes.taskBreakdown,
       }),
       secretValues,
       persistState,
@@ -2903,6 +3089,8 @@ export async function approveSpec({
       sleepFn,
       onVerboseLine,
       onProgress,
+      onUsageRecorded: createUsageRecorder(state, persistState),
+      onRateLimitUsageEvent: createRateLimitEventRecorder(state, recordEvent),
       signalContext,
     });
 
@@ -3571,6 +3759,8 @@ export async function resumeQuest({
       sleepFn,
       onVerboseLine,
       onProgress,
+      onUsageRecorded: createUsageRecorder(state, persistState),
+      onRateLimitUsageEvent: createRateLimitEventRecorder(state, recordEvent),
       signalContext,
     });
 

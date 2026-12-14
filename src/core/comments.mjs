@@ -1,11 +1,13 @@
 import { collectSecretValues, redact } from "./redactor.mjs";
 import { computeStringSha256, writeArtifact } from "./store.mjs";
+import { addUsage, formatGold } from "./usage.mjs";
 
 export const MAX_COMMENT_CHARS = 4000;
 export const MAX_SUMMARY_EXCERPT_CHARS = 1200;
 export const MAX_GAUNTLET_EXCERPT_CHARS = 500;
 export const MAX_LISTED_FILES = 15;
 export const MAX_LISTED_FINDINGS = 5;
+export const MAX_LISTED_GOLD_TASKS = 5;
 
 /**
  * Combines environment secrets (`collectSecretValues(env)`) with explicit caller secret values
@@ -119,14 +121,65 @@ export function buildCommentMarker(questId, commentKey) {
 }
 
 /**
+ * Formats a concise `- **Gold by Task:** ...` line when `taskBreakdown` has at least
+ * two tasks with `totalTokens > 0`, sorted descending by `totalTokens` and capped at
+ * `MAX_LISTED_GOLD_TASKS`.
+ */
+function formatGoldByTaskLine(taskBreakdown) {
+  if (!taskBreakdown || typeof taskBreakdown !== "object" || Array.isArray(taskBreakdown)) {
+    return null;
+  }
+
+  const entries = [];
+  for (const [taskName, metrics] of Object.entries(taskBreakdown)) {
+    const totalTokens = metrics?.totalTokens;
+    if (Number.isFinite(totalTokens) && totalTokens > 0) {
+      const cleanName = String(taskName).replace(/\s+/g, " ").trim();
+      entries.push({
+        taskName: cleanName || "task",
+        totalTokens: Math.round(totalTokens),
+        estimated: Boolean(metrics?.estimated),
+      });
+    }
+  }
+
+  if (entries.length < 2) {
+    return null;
+  }
+
+  entries.sort((a, b) => {
+    if (b.totalTokens !== a.totalTokens) {
+      return b.totalTokens - a.totalTokens;
+    }
+    return a.taskName.localeCompare(b.taskName);
+  });
+
+  const listed = entries
+    .slice(0, MAX_LISTED_GOLD_TASKS)
+    .map(
+      (entry) =>
+        `${entry.taskName} (${formatGold(entry.totalTokens, { estimated: entry.estimated })})`
+    );
+  const extra =
+    entries.length > MAX_LISTED_GOLD_TASKS ? entries.length - MAX_LISTED_GOLD_TASKS : 0;
+
+  return `- **Gold by Task:** ${listed.join(", ")}${extra > 0 ? ` (+${extra} more)` : ""}`;
+}
+
+/**
  * Appends a concise Guild metadata footer line and trailing HTML comment marker.
  */
-export function appendMetadataFooter(body, { questId, commentKey, durationMs } = {}) {
+export function appendMetadataFooter(body, { questId, commentKey, durationMs, usage } = {}) {
   const trimmed = String(body ?? "").replace(/\r\n/g, "\n").trimEnd();
   const dur = formatOptionalDuration(durationMs);
   const metaParts = [`Quest: \`${String(questId ?? "")}\``];
   if (dur) {
     metaParts.push(`Duration: ${dur}`);
+  }
+  if (Number.isFinite(usage?.totalTokens) && usage.totalTokens > 0) {
+    metaParts.push(
+      `Gold: ${formatGold(usage.totalTokens, { estimated: Boolean(usage.estimated) })}`
+    );
   }
   const footer = `_${metaParts.join(" · ")}_`;
   const marker = buildCommentMarker(questId, commentKey);
@@ -177,13 +230,20 @@ export function formatGoldfishComment({
   commentKey,
   specRevision = 1,
   lensResults = [],
+  usage,
   durationMs,
 } = {}) {
   const key = commentKey ?? `goldfish-rev${specRevision}`;
+  const safeResults = Array.isArray(lensResults) ? lensResults : [];
+  const hasLensGold = safeResults.some(
+    (entry) => Number.isFinite(entry?.usage?.totalTokens) && entry.usage.totalTokens > 0
+  );
+
   const totals = { BLOCKER: 0, MAJOR: 0, NIT: 0 };
+  let summedLensUsage = null;
   const rows = [];
 
-  for (const entry of Array.isArray(lensResults) ? lensResults : []) {
+  for (const entry of safeResults) {
     const lens = String(entry?.lens ?? entry?.name ?? "unknown");
     const counts = entry?.counts ?? entry ?? {};
     const blocker = Number(counts.BLOCKER) || 0;
@@ -192,24 +252,55 @@ export function formatGoldfishComment({
     totals.BLOCKER += blocker;
     totals.MAJOR += major;
     totals.NIT += nit;
-    rows.push(`| ${lens} | ${blocker} | ${major} | ${nit} |`);
+
+    if (entry?.usage) {
+      summedLensUsage = addUsage(summedLensUsage, entry.usage);
+    }
+
+    if (hasLensGold) {
+      const lensGold =
+        Number.isFinite(entry?.usage?.totalTokens) && entry.usage.totalTokens > 0
+          ? formatGold(entry.usage.totalTokens, { estimated: Boolean(entry.usage.estimated) })
+          : "—";
+      rows.push(`| ${lens} | ${blocker} | ${major} | ${nit} | ${lensGold} |`);
+    } else {
+      rows.push(`| ${lens} | ${blocker} | ${major} | ${nit} |`);
+    }
   }
+
+  const effectiveUsage =
+    Number.isFinite(usage?.totalTokens) && usage.totalTokens > 0 ? usage : summedLensUsage;
+
+  const tableLines = hasLensGold
+    ? [
+        "| Lens | BLOCKER | MAJOR | NIT | Gold |",
+        "| :--- | :---: | :---: | :---: | :---: |",
+        ...rows,
+        `| **Total** | **${totals.BLOCKER}** | **${totals.MAJOR}** | **${totals.NIT}** | **${formatGold(
+          effectiveUsage?.totalTokens ?? 0,
+          { estimated: Boolean(effectiveUsage?.estimated) }
+        )}** |`,
+      ]
+    : [
+        "| Lens | BLOCKER | MAJOR | NIT |",
+        "| :--- | :---: | :---: | :---: |",
+        ...rows,
+        `| **Total** | **${totals.BLOCKER}** | **${totals.MAJOR}** | **${totals.NIT}** |`,
+      ];
 
   const lines = [
     `### ⚖️🐠 Goldfish Council — Fresh-Eyes Audit Complete (Rev ${specRevision})`,
     "",
     "*The Goldfish Council has convened with fresh eyes and no prior bias to audit the Battle Plan.*",
     "",
-    "| Lens | BLOCKER | MAJOR | NIT |",
-    "| :--- | :---: | :---: | :---: |",
-    ...rows,
-    `| **Total** | **${totals.BLOCKER}** | **${totals.MAJOR}** | **${totals.NIT}** |`,
+    ...tableLines,
   ];
 
   return appendMetadataFooter(lines.join("\n"), {
     questId,
     commentKey: key,
     durationMs,
+    usage: effectiveUsage,
   });
 }
 
@@ -226,6 +317,8 @@ export function formatSageComment({
   lenses = [],
   nextStage = "checkpoint1",
   durationMs,
+  usage,
+  taskBreakdown,
 } = {}) {
   const key = commentKey ?? `sage-rev${specRevision}`;
   const heading =
@@ -271,10 +364,16 @@ export function formatSageComment({
     checkpointLine,
   ];
 
+  const goldByTaskLine = formatGoldByTaskLine(taskBreakdown);
+  if (goldByTaskLine) {
+    lines.push(goldByTaskLine);
+  }
+
   return appendMetadataFooter(lines.join("\n"), {
     questId,
     commentKey: key,
     durationMs,
+    usage,
   });
 }
 
@@ -288,6 +387,8 @@ export function formatIllusionistComment({
   designTitle = "",
   unresolvedCheckpoints = [],
   durationMs,
+  usage,
+  taskBreakdown,
 } = {}) {
   const key = commentKey ?? `illusionist-rev${specRevision}`;
   const title =
@@ -312,10 +413,16 @@ export function formatIllusionistComment({
     checkpointLine,
   ];
 
+  const goldByTaskLine = formatGoldByTaskLine(taskBreakdown);
+  if (goldByTaskLine) {
+    lines.push(goldByTaskLine);
+  }
+
   return appendMetadataFooter(lines.join("\n"), {
     questId,
     commentKey: key,
     durationMs,
+    usage,
   });
 }
 
@@ -333,6 +440,8 @@ export function formatArtificerComment({
   summaryText = "",
   durationMs,
   waveSummary = null,
+  usage,
+  taskBreakdown,
 } = {}) {
   const key = commentKey ?? `artificer-attempt-${attempt}`;
   const shortSha =
@@ -374,6 +483,11 @@ export function formatArtificerComment({
     lines.push(`- **Pre-existing Test Files Modified:** ${modTests.length}`);
   }
 
+  const goldByTaskLine = formatGoldByTaskLine(taskBreakdown);
+  if (goldByTaskLine) {
+    lines.push(goldByTaskLine);
+  }
+
   const trimmedSummary =
     typeof summaryText === "string" ? summaryText.replace(/\r\n/g, "\n").trim() : "";
   if (trimmedSummary.length === 0) {
@@ -388,6 +502,7 @@ export function formatArtificerComment({
     questId,
     commentKey: key,
     durationMs,
+    usage,
   });
 }
 
@@ -468,6 +583,8 @@ export function formatPaladinComment({
   report = {},
   outcome = "approve",
   durationMs,
+  usage,
+  taskBreakdown,
 } = {}) {
   const key = commentKey ?? `paladin-attempt-${attempt}`;
   const verdict = String(report?.verdict ?? "UNKNOWN");
@@ -507,6 +624,11 @@ export function formatPaladinComment({
     `- **Severity Tally:** ${counts.blocker} blocker, ${counts.major} major, ${counts.nit} nit`,
   ];
 
+  const goldByTaskLine = formatGoldByTaskLine(taskBreakdown);
+  if (goldByTaskLine) {
+    lines.push(goldByTaskLine);
+  }
+
   const listed = findings.slice(0, MAX_LISTED_FINDINGS);
   for (const f of listed) {
     const loc = f?.line ? `${f.file}:${f.line}` : String(f?.file ?? "");
@@ -525,6 +647,7 @@ export function formatPaladinComment({
     questId,
     commentKey: key,
     durationMs,
+    usage,
   });
 }
 

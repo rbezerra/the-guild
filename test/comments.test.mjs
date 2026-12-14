@@ -8,7 +8,9 @@ import {
   MAX_GAUNTLET_EXCERPT_CHARS,
   MAX_LISTED_FILES,
   MAX_LISTED_FINDINGS,
+  MAX_LISTED_GOLD_TASKS,
   MAX_SUMMARY_EXCERPT_CHARS,
+  appendMetadataFooter,
   boundCommentBody,
   buildCommentMarker,
   chooseFence,
@@ -352,6 +354,191 @@ describe("core/comments formatters and helpers", () => {
     const sliced = sliceCharsSafe("🧙🧙🧙", 3);
     assert.equal(sliced, "🧙");
     assert.equal(hasLoneSurrogate(sliced), false);
+  });
+
+  it("appends optional Gold to metadata footer and omits it when absent or zero", () => {
+    assert.equal(MAX_LISTED_GOLD_TASKS, 5);
+
+    const measured = appendMetadataFooter("Body", {
+      questId: "q-18",
+      commentKey: "sage-rev1",
+      durationMs: 12400,
+      usage: { totalTokens: 2450, estimated: false },
+    });
+    assert.ok(measured.includes("_Quest: `q-18` · Duration: 12.4s · Gold: 2,450 gold_"));
+
+    const estimated = appendMetadataFooter("Body", {
+      questId: "q-18",
+      commentKey: "sage-rev1",
+      usage: { totalTokens: 150, estimated: true },
+    });
+    assert.ok(estimated.includes("_Quest: `q-18` · Gold: ~150 gold_"));
+
+    for (const emptyUsage of [undefined, null, { totalTokens: 0 }, { totalTokens: Number.NaN }]) {
+      const noGold = appendMetadataFooter("Body", {
+        questId: "q-18",
+        commentKey: "sage-rev1",
+        durationMs: 1000,
+        usage: emptyUsage,
+      });
+      assert.equal(noGold.includes("Gold:"), false);
+    }
+  });
+
+  it("renders 5-column Goldfish table when any lens reports Gold and sums usage via addUsage fallback", () => {
+    const withLensGold = formatGoldfishComment({
+      questId: "q-18",
+      commentKey: "goldfish-rev1",
+      specRevision: 1,
+      lensResults: [
+        {
+          lens: "zoom-out",
+          counts: { BLOCKER: 1, MAJOR: 2, NIT: 0 },
+          usage: { inputTokens: 2000, outputTokens: 800, totalTokens: 2800, estimated: false },
+        },
+        {
+          lens: "design",
+          counts: { BLOCKER: 0, MAJOR: 1, NIT: 3 },
+          usage: { inputTokens: 2100, outputTokens: 850, totalTokens: 2950, estimated: false },
+        },
+        {
+          lens: "readiness",
+          counts: { BLOCKER: 0, MAJOR: 0, NIT: 1 },
+          usage: null,
+        },
+      ],
+      durationMs: 12400,
+    });
+
+    assert.ok(withLensGold.includes("| Lens | BLOCKER | MAJOR | NIT | Gold |"));
+    assert.ok(withLensGold.includes("| :--- | :---: | :---: | :---: | :---: |"));
+    assert.ok(withLensGold.includes("| zoom-out | 1 | 2 | 0 | 2,800 gold |"));
+    assert.ok(withLensGold.includes("| design | 0 | 1 | 3 | 2,950 gold |"));
+    assert.ok(withLensGold.includes("| readiness | 0 | 0 | 1 | — |"));
+    assert.ok(withLensGold.includes("| **Total** | **1** | **3** | **4** | **5,750 gold** |"));
+    assert.ok(withLensGold.includes("_Quest: `q-18` · Duration: 12.4s · Gold: 5,750 gold_"));
+
+    // Estimated OR-semantics across lenses
+    const estimatedGoldfish = formatGoldfishComment({
+      questId: "q-18",
+      specRevision: 2,
+      lensResults: [
+        {
+          lens: "zoom-out",
+          counts: { BLOCKER: 0, MAJOR: 0, NIT: 1 },
+          usage: { totalTokens: 1000, estimated: false },
+        },
+        {
+          lens: "design",
+          counts: { BLOCKER: 0, MAJOR: 0, NIT: 0 },
+          usage: { totalTokens: 500, estimated: true },
+        },
+      ],
+    });
+    assert.ok(estimatedGoldfish.includes("| design | 0 | 0 | 0 | ~500 gold |"));
+    assert.ok(estimatedGoldfish.includes("| **Total** | **0** | **0** | **1** | **~1,500 gold** |"));
+    assert.ok(estimatedGoldfish.includes("Gold: ~1,500 gold"));
+
+    // No lens usage keeps exact 4-column table even when explicit total usage is passed
+    const fourColWithFooterUsage = formatGoldfishComment({
+      questId: "q-18",
+      specRevision: 3,
+      lensResults: [{ lens: "combined", counts: { BLOCKER: 0, MAJOR: 1, NIT: 2 } }],
+      usage: { totalTokens: 3200, estimated: false },
+    });
+    assert.ok(fourColWithFooterUsage.includes("| Lens | BLOCKER | MAJOR | NIT |"));
+    assert.equal(fourColWithFooterUsage.includes("| Gold |"), false);
+    assert.ok(fourColWithFooterUsage.includes("Gold: 3,200 gold"));
+  });
+
+  it("renders sorted, capped Gold by Task breakdown and footer Gold on Sage, Illusionist, Artificer, and Paladin comments", () => {
+    const sageWithBreakdown = formatSageComment({
+      questId: "q-18",
+      commentKey: "sage-rev1",
+      specRevision: 1,
+      mode: "initial",
+      specTitle: "Issue #18: Gold Tracking",
+      lenses: ["zoom-out", "design"],
+      durationMs: 14200,
+      usage: { totalTokens: 11400, estimated: false },
+      taskBreakdown: {
+        "sage-synthesize": { totalTokens: 5200, estimated: false },
+        "sage-draft": { totalTokens: 6200, estimated: false },
+      },
+    });
+    assert.ok(
+      sageWithBreakdown.includes("- **Gold by Task:** sage-draft (6,200 gold), sage-synthesize (5,200 gold)")
+    );
+    assert.ok(sageWithBreakdown.includes("Gold: 11,400 gold"));
+
+    // Single positive task omits Gold by Task line
+    const illusionistSingleTask = formatIllusionistComment({
+      questId: "q-18",
+      commentKey: "illusionist-rev1",
+      specRevision: 1,
+      designTitle: "Visual Spec",
+      durationMs: 5000,
+      usage: { totalTokens: 4100, estimated: false },
+      taskBreakdown: {
+        illusionist: { totalTokens: 4100, estimated: false },
+        "ignored-zero": { totalTokens: 0, estimated: false },
+      },
+    });
+    assert.equal(illusionistSingleTask.includes("Gold by Task"), false);
+    assert.ok(illusionistSingleTask.includes("Gold: 4,100 gold"));
+
+    // Artificer with > MAX_LISTED_GOLD_TASKS (7 tasks) sorts descending, caps at 5 + (+2 more), stays within MAX_COMMENT_CHARS
+    const artificerWithManyTasks = formatArtificerComment({
+      questId: "q-18",
+      commentKey: "artificer-attempt-1",
+      attempt: 1,
+      branchName: "feature/issue-18",
+      checkpointSha: "a1b2c3d4e5",
+      filesChanged: Array.from({ length: 12 }, (_, i) => `src/file-${i}.mjs`),
+      summaryText: "A".repeat(MAX_SUMMARY_EXCERPT_CHARS + 200),
+      durationMs: 84000,
+      waveSummary: { totalWaves: 2, totalWorkers: 6 },
+      usage: { totalTokens: 28100, estimated: false },
+      taskBreakdown: {
+        "artificer-plan-1": { totalTokens: 3100, estimated: false },
+        "artificer-a1-w1-core": { totalTokens: 9400, estimated: false },
+        "artificer-a1-w2-ui": { totalTokens: 7600, estimated: false },
+        "artificer-a1-w2-cli": { totalTokens: 4200, estimated: false },
+        "artificer-a1-w2-comments": { totalTokens: 2100, estimated: false },
+        "artificer-a1-w3-docs": { totalTokens: 1100, estimated: false },
+        "artificer-a1-w3-tests": { totalTokens: 600, estimated: true },
+      },
+    });
+    assert.ok(
+      artificerWithManyTasks.includes(
+        "- **Gold by Task:** artificer-a1-w1-core (9,400 gold), artificer-a1-w2-ui (7,600 gold), artificer-a1-w2-cli (4,200 gold), artificer-plan-1 (3,100 gold), artificer-a1-w2-comments (2,100 gold) (+2 more)"
+      )
+    );
+    assert.equal(artificerWithManyTasks.includes("artificer-a1-w3-docs"), false);
+    assert.ok(artificerWithManyTasks.includes("Gold: 28,100 gold"));
+    assert.ok(artificerWithManyTasks.length < MAX_COMMENT_CHARS);
+    assert.ok(artificerWithManyTasks.endsWith("<!-- guild-comment: q-18:artificer-attempt-1 -->"));
+
+    // Paladin passes usage and supports optional multi-task breakdown
+    const paladinWithGold = formatPaladinComment({
+      questId: "q-18",
+      commentKey: "paladin-attempt-1",
+      attempt: 1,
+      outcome: "approve",
+      report: { verdict: "APPROVE", summary: "Clean craft.", findings: [] },
+      durationMs: 3200,
+      usage: { totalTokens: 3200, estimated: true },
+      taskBreakdown: {
+        "paladin-1-initial": { totalTokens: 2000, estimated: true },
+        "paladin-1-retry": { totalTokens: 1200, estimated: false },
+      },
+    });
+    assert.ok(
+      paladinWithGold.includes(
+        "- **Gold by Task:** paladin-1-initial (~2,000 gold), paladin-1-retry (1,200 gold)"
+      )
+    );
+    assert.ok(paladinWithGold.includes("Gold: ~3,200 gold"));
   });
 });
 
