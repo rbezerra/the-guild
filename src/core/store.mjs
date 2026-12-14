@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { redact } from "./redactor.mjs";
+import { createEmptyTokenUsage } from "./usage.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -30,6 +31,8 @@ export const EVENT_TYPES = Object.freeze([
   "quest_paused",
   "quest_blocked",
   "quest_terminal",
+  "invocation_failed",
+  "bard_completed",
 ]);
 
 const EVENT_TYPE_SET = new Set(EVENT_TYPES);
@@ -324,6 +327,7 @@ export function createInitialState({
       url: null,
       state: null,
     },
+    tokenUsage: createEmptyTokenUsage(),
     createdAt: isoNow,
     updatedAt: isoNow,
   };
@@ -415,7 +419,7 @@ export function findQuestDir(guildRoot, questId) {
 /**
  * List all quests stored under the-guild/quests/.
  * @param {string} guildRoot
- * @returns {Array<{ questId: string, repoSlug: string, state: string, updatedAt: string, questDir: string }>}
+ * @returns {Array<{ questId: string, repoSlug: string, state: string, updatedAt: string, questDir: string, totalGold: number, goldEstimated: boolean }>}
  */
 export function listQuests(guildRoot) {
   const questsRoot = path.join(guildRoot, "quests");
@@ -450,6 +454,10 @@ export function listQuests(guildRoot) {
           state: parsed.state,
           updatedAt: parsed.updatedAt ?? fs.statSync(statePath).mtime.toISOString(),
           questDir,
+          totalGold: parsed.tokenUsage?.totals?.totalTokens ?? 0,
+          goldEstimated:
+            (parsed.tokenUsage?.totals?.calls ?? 0) > 0 &&
+            (parsed.tokenUsage?.totals?.estimatedCalls ?? 0) > 0,
         });
       }
     }

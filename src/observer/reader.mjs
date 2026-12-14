@@ -481,6 +481,20 @@ export async function listQuestsEnriched(
         const encounterKind = labels.some((l) => l.toLowerCase() === "boss") ? "boss" : "monster";
         const prUrl = sanitizeHttpUrl(stateObj.pr?.url || stateObj.publishing?.prUrl || "");
         const prNumber = stateObj.pr?.number ?? stateObj.publishing?.prNumber ?? null;
+        const rawTotalGold = stateObj.tokenUsage?.totals?.totalTokens;
+        const totalGold =
+          typeof rawTotalGold === "number" && Number.isFinite(rawTotalGold) && rawTotalGold > 0
+            ? Math.round(rawTotalGold)
+            : 0;
+        const rawCalls = stateObj.tokenUsage?.totals?.calls;
+        const rawEstimatedCalls = stateObj.tokenUsage?.totals?.estimatedCalls;
+        const goldEstimated =
+          typeof rawCalls === "number" &&
+          Number.isFinite(rawCalls) &&
+          rawCalls > 0 &&
+          typeof rawEstimatedCalls === "number" &&
+          Number.isFinite(rawEstimatedCalls) &&
+          rawEstimatedCalls > 0;
 
         summaries.push(
           redactValueDeep(
@@ -503,6 +517,8 @@ export async function listQuestsEnriched(
               bardLanguages,
               prUrl,
               prNumber,
+              totalGold,
+              goldEstimated,
             },
             secrets
           )

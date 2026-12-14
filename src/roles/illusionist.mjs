@@ -16,6 +16,7 @@ import {
   writeArtifact,
   writeState,
 } from "../core/store.mjs";
+import { addUsage, summarizeUsageForScope } from "../core/usage.mjs";
 import {
   DEFAULT_RETRY_LIMITS,
   DEFAULT_TIMEOUTS_SEC,
@@ -133,7 +134,7 @@ function buildArchiveDirPath(questDir, rev) {
  *
  * @param {object} params
  * @returns {Promise<
- *   | { ok: true, state: object, designPath: string, baselinePath: string, designMarkdown: string, unresolvedCheckpoints: string[], durationMs?: number, skipped?: boolean }
+ *   | { ok: true, state: object, designPath: string, baselinePath: string, designMarkdown: string, unresolvedCheckpoints: string[], durationMs?: number, skipped?: boolean, usage: object | null, taskBreakdown: Record<string, object> }
  *   | { ok: false, pauseOrBlock: "PAUSED_QUOTA" | "BLOCKED_DM", reason: string, state: object, archivedDir?: string }
  * >}
  */
@@ -203,6 +204,10 @@ export async function runIllusionistDesign({
       secretValues
     );
     const existingDesign = fs.readFileSync(designPath, "utf8").replace(/\r\n/g, "\n");
+    const scope = summarizeUsageForScope(state.tokenUsage, {
+      persona: "illusionist",
+      revision: Number(rev),
+    });
     return {
       ok: true,
       state,
@@ -212,6 +217,8 @@ export async function runIllusionistDesign({
       unresolvedCheckpoints: findUnresolvedCheckpoints(existingDesign),
       durationMs: undefined,
       skipped: true,
+      usage: scope.usage,
+      taskBreakdown: scope.byTask,
     };
   }
 
@@ -250,6 +257,7 @@ export async function runIllusionistDesign({
     secretValues
   );
   let validationFeedback = "";
+  let stepUsage = null;
 
   while (true) {
     let promptBody = renderPromptTemplate(templatePath, {
@@ -275,11 +283,18 @@ export async function runIllusionistDesign({
         cwd: repoPath,
         permissionMode: "read_only",
         timeoutMs,
+        stage: "DESIGNING",
+        revision: Number(rev),
         step: stepId,
       });
     } catch (err) {
       adapterErr = err;
     }
+
+    stepUsage = addUsage(stepUsage, adapterRes?.usage);
+    const singleUsage = adapterRes?.usage;
+    const model = adapterRes?.resolvedModel ?? null;
+    const effort = adapterRes?.resolvedEffort ?? null;
 
     // Unconditional defense-in-depth read-only boundary check (runs even if adapter threw or failed)
     try {
@@ -291,6 +306,25 @@ export async function runIllusionistDesign({
       } catch {
         // Best-effort rollback if repo mutation check failed
       }
+      await emitEvent({
+        questId: state.questId,
+        eventType: "invocation_failed",
+        fromState: "DESIGNING",
+        toState: "DESIGNING",
+        stage: "DESIGNING",
+        actor: "illusionist",
+        adapter: state.adapter ?? null,
+        step: stepId,
+        attempt: Number(rev),
+        status: "rollback",
+        model,
+        effort,
+        durationMs: adapterRes?.durationMs ?? 0,
+        gitShaBefore: expectedHeadSha,
+        gitShaAfter: expectedHeadSha,
+        ...(singleUsage ? { usage: singleUsage } : {}),
+        summary: mutationErr.message,
+      });
       safeNotify(
         onProgress,
         {
@@ -300,6 +334,9 @@ export async function runIllusionistDesign({
           step: stepId,
           label: startLabel,
           summary: mutationErr.message,
+          durationMs: adapterRes?.durationMs ?? 0,
+          ...(singleUsage ? { usage: singleUsage } : {}),
+          ...(stepUsage ? { stepUsage } : {}),
         },
         secretValues
       );
@@ -314,6 +351,24 @@ export async function runIllusionistDesign({
 
     if (adapterErr) {
       const reason = `illusionist adapter invocation threw an error during ${stepId}: ${adapterErr?.message || String(adapterErr)}`;
+      await emitEvent({
+        questId: state.questId,
+        eventType: "invocation_failed",
+        fromState: "DESIGNING",
+        toState: "DESIGNING",
+        stage: "DESIGNING",
+        actor: "illusionist",
+        adapter: state.adapter ?? null,
+        step: stepId,
+        attempt: Number(rev),
+        status: "crash",
+        model: null,
+        effort: null,
+        durationMs: 0,
+        gitShaBefore: expectedHeadSha,
+        gitShaAfter: expectedHeadSha,
+        summary: reason,
+      });
       safeNotify(
         onProgress,
         {
@@ -323,6 +378,7 @@ export async function runIllusionistDesign({
           step: stepId,
           label: startLabel,
           summary: reason,
+          ...(stepUsage ? { stepUsage } : {}),
         },
         secretValues
       );
@@ -338,6 +394,25 @@ export async function runIllusionistDesign({
       const status = adapterRes?.status ?? "crash";
       const detail = adapterRes?.error ? `: ${adapterRes.error}` : "";
       const reason = `illusionist step "${stepId}" failed with adapter status "${status}"${detail}`;
+      await emitEvent({
+        questId: state.questId,
+        eventType: "invocation_failed",
+        fromState: "DESIGNING",
+        toState: "DESIGNING",
+        stage: "DESIGNING",
+        actor: "illusionist",
+        adapter: state.adapter ?? null,
+        step: stepId,
+        attempt: Number(rev),
+        status,
+        model,
+        effort,
+        durationMs: adapterRes?.durationMs ?? 0,
+        gitShaBefore: expectedHeadSha,
+        gitShaAfter: expectedHeadSha,
+        ...(singleUsage ? { usage: singleUsage } : {}),
+        summary: reason,
+      });
       safeNotify(
         onProgress,
         {
@@ -348,6 +423,8 @@ export async function runIllusionistDesign({
           label: startLabel,
           summary: reason,
           durationMs: adapterRes?.durationMs,
+          ...(singleUsage ? { usage: singleUsage } : {}),
+          ...(stepUsage ? { stepUsage } : {}),
         },
         secretValues
       );
@@ -379,11 +456,15 @@ export async function runIllusionistDesign({
         toState: "AWAITING_SPEC_APPROVAL",
         actor: "illusionist",
         adapter: state.adapter ?? null,
+        step: stepId,
         attempt: Number(rev),
         status: "ok",
+        model,
+        effort,
         durationMs: adapterRes.durationMs ?? 0,
         gitShaBefore: expectedHeadSha,
         gitShaAfter: expectedHeadSha,
+        ...(singleUsage ? { usage: singleUsage } : {}),
         summary: `Generated visual design spec (revision ${rev})`,
         artifactRefs: [{ name: "design", path: designWritten.path, sha256: designWritten.sha256 }],
       });
@@ -398,9 +479,16 @@ export async function runIllusionistDesign({
           label: "Conjured design.md",
           detail: `rev ${rev}`,
           durationMs: adapterRes.durationMs ?? 0,
+          ...(singleUsage ? { usage: singleUsage } : {}),
+          ...(stepUsage ? { stepUsage } : {}),
         },
         secretValues
       );
+
+      const scope = summarizeUsageForScope(state.tokenUsage, {
+        persona: "illusionist",
+        revision: Number(rev),
+      });
 
       return {
         ok: true,
@@ -410,6 +498,8 @@ export async function runIllusionistDesign({
         designMarkdown: cleanMarkdown,
         unresolvedCheckpoints: findUnresolvedCheckpoints(cleanMarkdown),
         durationMs: adapterRes.durationMs ?? 0,
+        usage: scope.usage,
+        taskBreakdown: scope.byTask,
       };
     }
 
@@ -431,8 +521,32 @@ export async function runIllusionistDesign({
     await persist(state);
 
     const errorSummary = validation.errors.join("; ");
-    if (nextRetryCount >= retryLimit) {
-      const reason = `Markdown validation failed in "${stepId}" (${errorSummary}); illusionist retry limit (${retryLimit}) reached.`;
+    const isCapExhausted = nextRetryCount >= retryLimit;
+    const failSummary = isCapExhausted
+      ? `Markdown validation failed in "${stepId}" (${errorSummary}); illusionist retry limit (${retryLimit}) reached.`
+      : `Markdown validation failed in "${stepId}" (${errorSummary}); retry ${nextRetryCount}/${retryLimit}.`;
+
+    await emitEvent({
+      questId: state.questId,
+      eventType: "invocation_failed",
+      fromState: "DESIGNING",
+      toState: "DESIGNING",
+      stage: "DESIGNING",
+      actor: "illusionist",
+      adapter: state.adapter ?? null,
+      step: stepId,
+      attempt: Number(rev),
+      status: "invalid_markdown",
+      model,
+      effort,
+      durationMs: adapterRes.durationMs ?? 0,
+      gitShaBefore: expectedHeadSha,
+      gitShaAfter: expectedHeadSha,
+      ...(singleUsage ? { usage: singleUsage } : {}),
+      summary: failSummary,
+    });
+
+    if (isCapExhausted) {
       safeNotify(
         onProgress,
         {
@@ -441,15 +555,17 @@ export async function runIllusionistDesign({
           stage: "DESIGNING",
           step: stepId,
           label: startLabel,
-          summary: reason,
+          summary: failSummary,
           durationMs: adapterRes.durationMs ?? 0,
+          ...(singleUsage ? { usage: singleUsage } : {}),
+          ...(stepUsage ? { stepUsage } : {}),
         },
         secretValues
       );
       return {
         ok: false,
         pauseOrBlock: "BLOCKED_DM",
-        reason,
+        reason: failSummary,
         state,
       };
     }
@@ -465,6 +581,9 @@ export async function runIllusionistDesign({
         detail: `Markdown retry ${nextRetryCount}/${retryLimit}`,
         retryAttempt: nextRetryCount,
         retryMax: retryLimit,
+        durationMs: adapterRes.durationMs ?? 0,
+        ...(singleUsage ? { usage: singleUsage } : {}),
+        ...(stepUsage ? { stepUsage } : {}),
       },
       secretValues
     );

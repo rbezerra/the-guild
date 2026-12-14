@@ -73,7 +73,7 @@ function sampleState(guildRoot, overrides = {}) {
 }
 
 describe("EVENT_TYPES", () => {
-  it("exports the exact 22 event type strings", () => {
+  it("exports the exact 24 event type strings", () => {
     assert.deepEqual(EVENT_TYPES, [
       "quest_started",
       "substep_completed",
@@ -97,8 +97,10 @@ describe("EVENT_TYPES", () => {
       "quest_paused",
       "quest_blocked",
       "quest_terminal",
+      "invocation_failed",
+      "bard_completed",
     ]);
-    assert.equal(EVENT_TYPES.length, 22);
+    assert.equal(EVENT_TYPES.length, 24);
   });
 });
 
@@ -176,6 +178,20 @@ describe("quest ID, paths, state initialization, lookup, and listing", () => {
       url: null,
       state: null,
     });
+    assert.deepEqual(initial.tokenUsage, {
+      totals: {
+        inputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        cacheReadTokens: 0,
+        totalTokens: 0,
+        calls: 0,
+        estimatedCalls: 0,
+        unmeasuredCalls: 0,
+      },
+      byPersona: {},
+      invocations: [],
+    });
     assert.equal(initial.issueBodySha256, computeStringSha256(initial.issueSnapshot.body));
 
     assert.throws(() => initQuestStore(guildRoot, initial), /already exists/);
@@ -203,7 +219,69 @@ describe("quest ID, paths, state initialization, lookup, and listing", () => {
     assert.equal(listed[0].questId, second.questId);
     assert.equal(listed[0].repoSlug, "other-repo");
     assert.equal(listed[0].state, "INIT");
+    assert.equal(listed[0].totalGold, 0);
+    assert.equal(listed[0].goldEstimated, false);
     assert.equal(listed[1].questId, initial.questId);
+    assert.equal(listed[1].totalGold, 0);
+    assert.equal(listed[1].goldEstimated, false);
+  });
+
+  it("surfaces totalGold and goldEstimated in listQuests for measured, estimated, and legacy quests", () => {
+    const guildRoot = makeTempDir();
+
+    const measured = sampleState(guildRoot, {
+      repoSlug: "the-guild",
+      issueNumber: 18,
+      now: new Date("2026-12-03T10:00:00.000Z"),
+    });
+    measured.tokenUsage.totals = {
+      inputTokens: 1200,
+      outputTokens: 350,
+      thinkingTokens: 100,
+      cacheReadTokens: 800,
+      totalTokens: 2450,
+      calls: 1,
+      estimatedCalls: 0,
+      unmeasuredCalls: 0,
+    };
+    initQuestStore(guildRoot, measured);
+
+    const estimated = sampleState(guildRoot, {
+      repoSlug: "the-guild",
+      issueNumber: 19,
+      now: new Date("2026-12-03T11:00:00.000Z"),
+    });
+    estimated.tokenUsage.totals = {
+      inputTokens: 100,
+      outputTokens: 50,
+      thinkingTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 150,
+      calls: 1,
+      estimatedCalls: 1,
+      unmeasuredCalls: 0,
+    };
+    initQuestStore(guildRoot, estimated);
+
+    const legacy = sampleState(guildRoot, {
+      repoSlug: "the-guild",
+      issueNumber: 12,
+      now: new Date("2026-12-03T09:00:00.000Z"),
+    });
+    delete legacy.tokenUsage;
+    initQuestStore(guildRoot, legacy);
+
+    const listed = listQuests(guildRoot);
+    assert.equal(listed.length, 3);
+    assert.equal(listed[0].questId, estimated.questId);
+    assert.equal(listed[0].totalGold, 150);
+    assert.equal(listed[0].goldEstimated, true);
+    assert.equal(listed[1].questId, measured.questId);
+    assert.equal(listed[1].totalGold, 2450);
+    assert.equal(listed[1].goldEstimated, false);
+    assert.equal(listed[2].questId, legacy.questId);
+    assert.equal(listed[2].totalGold, 0);
+    assert.equal(listed[2].goldEstimated, false);
   });
 
   it("throws an ambiguity error if duplicate questId directories exist", () => {
@@ -410,6 +488,47 @@ describe("chronicle repair, appendEvent redaction, and readEvents", () => {
 
     const persisted = readEvents(questDir);
     assert.deepEqual(persisted, [record]);
+  });
+
+  it("accepts invocation_failed and bard_completed events while preserving usage payloads", () => {
+    const questDir = makeTempDir();
+    const usage = {
+      inputTokens: 1200,
+      outputTokens: 350,
+      thinkingTokens: 100,
+      cacheReadTokens: 800,
+      totalTokens: 2450,
+      estimated: false,
+    };
+
+    const failRec = appendEvent(questDir, {
+      questId: "q-1",
+      eventType: "invocation_failed",
+      fromState: "ANALYZING",
+      toState: "ANALYZING",
+      actor: "sage",
+      step: "sage-draft",
+      status: "rate_limited",
+      usage,
+      summary: "sage-draft hit rate limit before retry",
+    });
+    const bardRec = appendEvent(questDir, {
+      questId: "q-1",
+      eventType: "bard_completed",
+      fromState: "COMPLETED",
+      toState: "COMPLETED",
+      actor: "bard",
+      step: "bard-en",
+      lang: "en",
+      usage,
+      summary: "Drafted drafts/article-en.md",
+    });
+
+    assert.equal(failRec.seq, 1);
+    assert.deepEqual(failRec.usage, usage);
+    assert.equal(bardRec.seq, 2);
+    assert.deepEqual(bardRec.usage, usage);
+    assert.deepEqual(readEvents(questDir), [failRec, bardRec]);
   });
 });
 

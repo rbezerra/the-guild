@@ -10,6 +10,7 @@ import {
 import { safeNotify } from "../core/progress.mjs";
 import { redact } from "../core/redactor.mjs";
 import { appendEvent, writeArtifact } from "../core/store.mjs";
+import { summarizeUsageForScope } from "../core/usage.mjs";
 import { DEFAULT_TIMEOUTS_SEC, validateReviewReport } from "../core/validators.mjs";
 
 function mapAdapterFailureToPauseOrBlock(status) {
@@ -52,7 +53,7 @@ function redactStringsDeep(value, secretValues) {
  *
  * @param {object} params
  * @returns {Promise<
- *   | { ok: true, report: object, reportPath: string }
+ *   | { ok: true, report: object, reportPath: string, durationMs: number, usage: object | null }
  *   | { ok: false, pauseOrBlock: "PAUSED_QUOTA" | "BLOCKED_DM", reason: string, invalidSchema?: boolean, archivedDir?: string }
  * >}
  */
@@ -81,6 +82,7 @@ export async function runPaladinReview({
   const gitOpts = { guildRoot, gitGlobalArgs, secretValues };
   const expectedHeadSha = state.lastCheckpointSha || (await getHeadSha(repoPath, gitOpts));
   const preIgnoredSet = await snapshotIgnoredFiles(repoPath, gitOpts);
+  const stepId = `paladin-${attempt}`;
 
   safeNotify(
     onProgress,
@@ -88,7 +90,7 @@ export async function runPaladinReview({
       type: "step_started",
       persona: "paladin",
       stage: "PALADIN",
-      step: `paladin-${attempt}`,
+      step: stepId,
       label: `Reviewing diff (attempt #${attempt})`,
       detail: `attempt #${attempt}`,
       attempt,
@@ -134,17 +136,37 @@ export async function runPaladinReview({
       permissionMode: "read_only",
       outputSchemaPath: schemaPath,
       timeoutMs,
-      step: `paladin-${attempt}`,
+      stage: "PALADIN",
+      attempt,
+      step: stepId,
     });
   } catch (err) {
     const reason = `Paladin adapter threw an error: ${err?.message || String(err)}`;
+    await emitEvent({
+      questId: state.questId,
+      eventType: "invocation_failed",
+      fromState: "PALADIN",
+      toState: "PALADIN",
+      stage: "PALADIN",
+      actor: "paladin",
+      adapter: state.adapter ?? null,
+      step: stepId,
+      attempt,
+      status: "crash",
+      model: null,
+      effort: null,
+      durationMs: 0,
+      gitShaBefore: expectedHeadSha,
+      gitShaAfter: expectedHeadSha,
+      summary: reason,
+    });
     safeNotify(
       onProgress,
       {
         type: "step_failed",
         persona: "paladin",
         stage: "PALADIN",
-        step: `paladin-${attempt}`,
+        step: stepId,
         label: `Review attempt #${attempt}`,
         summary: reason,
         attempt,
@@ -158,6 +180,10 @@ export async function runPaladinReview({
     };
   }
 
+  const singleUsage = adapterRes?.usage;
+  const model = adapterRes?.resolvedModel ?? null;
+  const effort = adapterRes?.resolvedEffort ?? null;
+
   try {
     await assertUnchangedRepo(repoPath, expectedHeadSha, gitOpts);
   } catch (mutationErr) {
@@ -167,15 +193,36 @@ export async function runPaladinReview({
     } catch {
       // Best-effort rollback if read-only check failed
     }
+    await emitEvent({
+      questId: state.questId,
+      eventType: "invocation_failed",
+      fromState: "PALADIN",
+      toState: "PALADIN",
+      stage: "PALADIN",
+      actor: "paladin",
+      adapter: state.adapter ?? null,
+      step: stepId,
+      attempt,
+      status: "rollback",
+      model,
+      effort,
+      durationMs: adapterRes?.durationMs ?? 0,
+      gitShaBefore: expectedHeadSha,
+      gitShaAfter: expectedHeadSha,
+      ...(singleUsage ? { usage: singleUsage } : {}),
+      summary: mutationErr.message,
+    });
     safeNotify(
       onProgress,
       {
         type: "step_failed",
         persona: "paladin",
         stage: "PALADIN",
-        step: `paladin-${attempt}`,
+        step: stepId,
         label: `Review attempt #${attempt}`,
         summary: mutationErr.message,
+        durationMs: adapterRes?.durationMs ?? 0,
+        ...(singleUsage ? { usage: singleUsage } : {}),
         attempt,
       },
       secretValues
@@ -191,16 +238,36 @@ export async function runPaladinReview({
   if (!adapterRes || adapterRes.status !== "ok") {
     const status = adapterRes?.status ?? "crash";
     const reason = `Paladin review attempt ${attempt} failed with adapter status "${status}"${adapterRes?.error ? `: ${adapterRes.error}` : ""}`;
+    await emitEvent({
+      questId: state.questId,
+      eventType: "invocation_failed",
+      fromState: "PALADIN",
+      toState: "PALADIN",
+      stage: "PALADIN",
+      actor: "paladin",
+      adapter: state.adapter ?? null,
+      step: stepId,
+      attempt,
+      status,
+      model,
+      effort,
+      durationMs: adapterRes?.durationMs ?? 0,
+      gitShaBefore: expectedHeadSha,
+      gitShaAfter: expectedHeadSha,
+      ...(singleUsage ? { usage: singleUsage } : {}),
+      summary: reason,
+    });
     safeNotify(
       onProgress,
       {
         type: "step_failed",
         persona: "paladin",
         stage: "PALADIN",
-        step: `paladin-${attempt}`,
+        step: stepId,
         label: `Review attempt #${attempt}`,
         summary: reason,
         durationMs: adapterRes?.durationMs,
+        ...(singleUsage ? { usage: singleUsage } : {}),
         attempt,
       },
       secretValues
@@ -218,16 +285,36 @@ export async function runPaladinReview({
       .map((e) => `${e.path}: ${e.message}`)
       .join("; ");
     const reason = `Paladin output violated review-report schema: ${errorDetail}`;
+    await emitEvent({
+      questId: state.questId,
+      eventType: "invocation_failed",
+      fromState: "PALADIN",
+      toState: "PALADIN",
+      stage: "PALADIN",
+      actor: "paladin",
+      adapter: state.adapter ?? null,
+      step: stepId,
+      attempt,
+      status: "invalid_schema",
+      model,
+      effort,
+      durationMs: adapterRes.durationMs ?? 0,
+      gitShaBefore: expectedHeadSha,
+      gitShaAfter: expectedHeadSha,
+      ...(singleUsage ? { usage: singleUsage } : {}),
+      summary: reason,
+    });
     safeNotify(
       onProgress,
       {
         type: "step_failed",
         persona: "paladin",
         stage: "PALADIN",
-        step: `paladin-${attempt}`,
+        step: stepId,
         label: `Review attempt #${attempt}`,
         summary: reason,
         durationMs: adapterRes.durationMs ?? 0,
+        ...(singleUsage ? { usage: singleUsage } : {}),
         attempt,
       },
       secretValues
@@ -255,11 +342,15 @@ export async function runPaladinReview({
     toState: sanitizedReport.verdict === "APPROVE" ? "PR_PUBLISHING" : "PALADIN",
     actor: "paladin",
     adapter: state.adapter ?? null,
+    step: stepId,
     attempt,
     status: sanitizedReport.verdict.toLowerCase(),
+    model,
+    effort,
     durationMs: adapterRes.durationMs ?? 0,
     gitShaBefore: expectedHeadSha,
     gitShaAfter: expectedHeadSha,
+    ...(singleUsage ? { usage: singleUsage } : {}),
     summary: `Paladin verdict ${sanitizedReport.verdict}: ${sanitizedReport.summary}`,
     artifactRefs: [
       {
@@ -284,11 +375,12 @@ export async function runPaladinReview({
       type: "step_completed",
       persona: "paladin",
       stage: "PALADIN",
-      step: `paladin-${attempt}`,
+      step: stepId,
       label: `Reviewed attempt #${attempt}`,
       verdict: sanitizedReport.verdict,
       counts,
       durationMs: adapterRes.durationMs ?? 0,
+      ...(singleUsage ? { usage: singleUsage } : {}),
       attempt,
     },
     secretValues
@@ -299,5 +391,9 @@ export async function runPaladinReview({
     report: sanitizedReport,
     reportPath: reportArtifact.absPath,
     durationMs: adapterRes.durationMs ?? 0,
+    usage:
+      summarizeUsageForScope(state.tokenUsage, { persona: "paladin", attempt }).usage ??
+      adapterRes.usage ??
+      null,
   };
 }

@@ -834,4 +834,221 @@ describe("End-to-end CLI animation integration", () => {
     const state = readState(res.result.questDir);
     assert.equal(state.issueSnapshot.number, 19);
   });
+
+  it("seeds initialGold on quest_init across start -> approve -> bard, renders live Gold with zero double-counting, and prints plain stdout Gold summaries", async () => {
+    const { guildRoot, repoSlug } = setupTestEnv();
+    const github = makeFakeGithub({
+      issue: {
+        number: 18,
+        title: "Include token counting as gold",
+        body: "Track tokens as gold across all personas.",
+        labels: ["boss"],
+        state: "OPEN",
+        url: "https://github.com/example/sample-repo/issues/18",
+      },
+    });
+
+    // 1. startQuest: Sage draft (with 1 invalid retry) + 2 Goldfish lenses + Sage synthesize
+    const startEvents = [];
+    const startStdout = createBufferStream({ isTTY: false });
+    const startStderr = createBufferStream({ isTTY: true, columns: 80 });
+    setMockScenario([
+      {
+        status: "ok",
+        durationMs: 30,
+        resultText: "bad",
+        usage: { inputTokens: 150, outputTokens: 50, totalTokens: 200, estimated: false },
+      },
+      {
+        status: "ok",
+        durationMs: 60,
+        resultText: "# Spec Draft\n\nDetailed specification draft for token counting as gold.",
+        usage: { inputTokens: 700, outputTokens: 300, totalTokens: 1000, estimated: false },
+      },
+      {
+        status: "ok",
+        durationMs: 40,
+        resultText: "# Goldfish Zoom-Out\n\n- [NIT] Looks clean and minimal.",
+        usage: { inputTokens: 400, outputTokens: 100, totalTokens: 500, estimated: false },
+      },
+      {
+        status: "ok",
+        durationMs: 45,
+        resultText: "# Goldfish Design\n\n- [NIT] Clear layout hierarchy.",
+        usage: { inputTokens: 450, outputTokens: 150, totalTokens: 600, estimated: false },
+      },
+      {
+        status: "ok",
+        durationMs: 55,
+        resultText: "# Final Spec\n\nSynthesized final specification with zero unresolved checkpoints.",
+        usage: { inputTokens: 600, outputTokens: 200, totalTokens: 800, estimated: false },
+      },
+    ]);
+
+    const startRes = await runQuestCommand({
+      guildRoot,
+      positionals: ["quest", "start"],
+      values: { repo: repoSlug, issue: "18", "no-comments": true },
+      stdout: startStdout,
+      stderr: startStderr,
+      github,
+      onProgress: (ev) => startEvents.push(ev),
+    });
+    assert.equal(startRes.exitCode, 0);
+    assert.equal(/\x1b/.test(startStdout.output()), false);
+    assert.ok(startStdout.output().includes("Gold spent: 3,100 gold"));
+
+    const startQuestInit = startEvents.find((e) => e.type === "quest_init");
+    assert.ok(startQuestInit);
+    assert.equal(startQuestInit.questMeta.initialGold, 0);
+    assert.equal(startQuestInit.questMeta.goldEstimated, false);
+
+    // Sum single-invocation progress usage deltas from startQuest -> must equal 3,100 (zero double-counting!)
+    const startDeltaSum = startEvents
+      .filter(
+        (e) =>
+          (e.type === "step_completed" && !e.cached) ||
+          e.type === "step_failed" ||
+          e.type === "step_retry" ||
+          e.type === "rate_limit_wait"
+      )
+      .reduce((sum, e) => sum + (e.usage?.totalTokens ?? 0), 0);
+    assert.equal(startDeltaSum, 3100);
+
+    const startPlainStderr = stripAnsi(startStderr.output());
+    assert.ok(startPlainStderr.includes("1,200 gold"), "Milestone for retried sage-draft should display cumulative stepUsage (200 + 1000)");
+    assert.ok(startPlainStderr.includes("Gold: "), "Rich card Line 6 should render live Gold counter");
+
+    const questId = startRes.result.questId;
+
+    // 2. approveSpec: quest_init seeds initialGold = 3,100; Artificer burns 2,400 -> total 5,500
+    const approveEvents = [];
+    const approveStdout = createBufferStream({ isTTY: false });
+    const approveStderr = createBufferStream({ isTTY: true, columns: 80 });
+    setMockScenario([
+      {
+        status: "ok",
+        durationMs: 120,
+        resultText: "Implemented gold tracking.",
+        mutateFiles: {
+          "app.mjs": "export function value() { return 1; }\nexport const gold = true;\n",
+        },
+        usage: { inputTokens: 1600, outputTokens: 800, totalTokens: 2400, estimated: false },
+      },
+    ]);
+
+    const approveRes = await runQuestCommand({
+      guildRoot,
+      positionals: ["quest", "approve", questId],
+      values: { "no-comments": true },
+      stdout: approveStdout,
+      stderr: approveStderr,
+      github,
+      onProgress: (ev) => approveEvents.push(ev),
+    });
+    assert.equal(approveRes.exitCode, 0);
+    assert.equal(/\x1b/.test(approveStdout.output()), false);
+    assert.ok(approveStdout.output().includes("Gold spent: 5,500 gold"));
+
+    const approveInit = approveEvents.find((e) => e.type === "quest_init");
+    assert.ok(approveInit);
+    assert.equal(approveInit.questMeta.initialGold, 3100);
+    assert.equal(approveInit.questMeta.goldEstimated, false);
+
+    const approveDeltaSum = approveEvents
+      .filter(
+        (e) =>
+          (e.type === "step_completed" && !e.cached) ||
+          e.type === "step_failed" ||
+          e.type === "step_retry" ||
+          e.type === "rate_limit_wait"
+      )
+      .reduce((sum, e) => sum + (e.usage?.totalTokens ?? 0), 0);
+    assert.equal(approveDeltaSum, 2400);
+    assert.equal(approveInit.questMeta.initialGold + approveDeltaSum, 5500);
+
+    // 3. Bard: quest_init seeds initialGold = 5,500; Bard burns 900 -> quest total 6,400
+    const bardEvents = [];
+    const bardStdout = createBufferStream({ isTTY: false });
+    const bardStderr = createBufferStream({ isTTY: true, columns: 80 });
+    setMockScenario([
+      {
+        status: "ok",
+        durationMs: 65,
+        resultText: "# Counting Gold in The Guild\n\nChronicle of lossless token accounting across personas.",
+        usage: { inputTokens: 600, outputTokens: 300, totalTokens: 900, estimated: false },
+      },
+    ]);
+
+    const bardRes = await runBardCommand({
+      guildRoot,
+      positionals: ["bard", questId],
+      values: { lang: "en" },
+      stdout: bardStdout,
+      stderr: bardStderr,
+      onProgress: (ev) => bardEvents.push(ev),
+    });
+    assert.equal(bardRes.exitCode, 0);
+    assert.equal(/\x1b/.test(bardStdout.output()), false);
+    assert.ok(bardStdout.output().includes("Bard gold: 900 gold (quest total: 6,400 gold)"));
+
+    const bardInit = bardEvents.find((e) => e.type === "quest_init");
+    assert.ok(bardInit);
+    assert.equal(bardInit.questMeta.initialGold, 5500);
+    assert.equal(bardInit.questMeta.goldEstimated, false);
+
+    const bardDeltaSum = bardEvents
+      .filter(
+        (e) =>
+          (e.type === "step_completed" && !e.cached) ||
+          e.type === "step_failed" ||
+          e.type === "step_retry" ||
+          e.type === "rate_limit_wait"
+      )
+      .reduce((sum, e) => sum + (e.usage?.totalTokens ?? 0), 0);
+    assert.equal(bardDeltaSum, 900);
+    assert.equal(bardInit.questMeta.initialGold + bardDeltaSum, 6400);
+
+    const finalState = readState(startRes.result.questDir);
+    assert.equal(finalState.tokenUsage.totals.totalTokens, 6400);
+  });
+
+  it("attaches usage to rate_limit_wait only when rate-limit burned tokens and omits usage on step_retry", async () => {
+    const { guildRoot, manifest, localConfig } = setupTestEnv();
+    const events = [];
+
+    setMockScenario([
+      {
+        status: "rate_limited",
+        exitCode: 1,
+        error: "429 Too Many Requests",
+        usage: { inputTokens: 250, outputTokens: 70, totalTokens: 320, estimated: false },
+      },
+      {
+        status: "ok",
+        exitCode: 0,
+        resultText: "# Recovered\n\nRecovered cleanly after rate limit.",
+        usage: { inputTokens: 400, outputTokens: 100, totalTokens: 500, estimated: false },
+      },
+    ]);
+
+    const invoke = createRateLimitedRunner({
+      guildRoot,
+      questDir: null,
+      state: { adapter: "mock" },
+      manifest,
+      localConfig,
+      sleepFn: async () => {},
+      onProgress: (ev) => events.push(ev),
+    });
+
+    const res = await invoke({ role: "sage", step: "sage-draft" });
+    assert.equal(res.status, "ok");
+    assert.equal(res.usage?.totalTokens, 500);
+    assert.equal(events.length, 2);
+    assert.equal(events[0].type, "rate_limit_wait");
+    assert.equal(events[0].usage?.totalTokens, 320);
+    assert.equal(events[1].type, "step_retry");
+    assert.equal(events[1].usage, undefined);
+  });
 });

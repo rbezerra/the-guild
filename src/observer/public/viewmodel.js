@@ -58,6 +58,15 @@ const ROLE_METADATA = Object.freeze({
 });
 
 const BARD_DRAFT_RE = /^drafts\/article-([A-Za-z0-9_-]+)\.md$/i;
+const BARD_ELIGIBLE_STATES = new Set(["COMPLETED", "AWAITING_PR_APPROVAL", "ABORTED"]);
+const GOLD_PERSONA_ORDER = Object.freeze([
+  "sage",
+  "goldfish",
+  "illusionist",
+  "artificer",
+  "paladin",
+  "bard",
+]);
 const IN_ATTEMPT_EVENT_TYPES = new Set([
   "attempt_started",
   "wave_plan_ready",
@@ -65,6 +74,493 @@ const IN_ATTEMPT_EVENT_TYPES = new Set([
   "worker_completed",
   "wave_checkpointed",
 ]);
+
+function isPlainObject(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function getOwnProp(obj, key) {
+  return obj && Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function readBucketNum(bucket, key) {
+  if (!isPlainObject(bucket)) {
+    return 0;
+  }
+  const val = getOwnProp(bucket, key);
+  return typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : 0;
+}
+
+function pickFiniteNumber(obj, camelKey, snakeKey) {
+  if (Object.hasOwn(obj, camelKey)) {
+    const val = obj[camelKey];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      return val;
+    }
+  }
+  if (Object.hasOwn(obj, snakeKey)) {
+    const val = obj[snakeKey];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      return val;
+    }
+  }
+  return null;
+}
+
+function clampTokenCount(value) {
+  if (value === null || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.round(value));
+}
+
+function formatIntWithCommas(value) {
+  const safe =
+    typeof value === "number" && Number.isFinite(value) && value > 0
+      ? Math.round(value)
+      : 0;
+  return String(safe).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function computeSharePct(tokens, totalTokens) {
+  if (totalTokens <= 0 || tokens <= 0) {
+    return 0;
+  }
+  return Math.round((tokens / totalTokens) * 1000) / 10;
+}
+
+function goldPersonaRank(personaId) {
+  const idx = GOLD_PERSONA_ORDER.indexOf(personaId);
+  return idx === -1 ? GOLD_PERSONA_ORDER.length : idx;
+}
+
+function normalizeGoldPersonaId(raw) {
+  if (typeof raw !== "string") {
+    return "guild";
+  }
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : "guild";
+}
+
+function formatPersonaDisplayName(personaId) {
+  if (Object.hasOwn(ROLE_METADATA, personaId)) {
+    return ROLE_METADATA[personaId].name;
+  }
+  if (personaId === "guild") {
+    return "Guild";
+  }
+  return personaId ? personaId.charAt(0).toUpperCase() + personaId.slice(1) : "Guild";
+}
+
+function resolveEventTaskName(ev, fallbackPersona) {
+  for (const candidate of [ev?.step, ev?.taskId, ev?.lens, ev?.eventType]) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return fallbackPersona || "unknown";
+}
+
+/**
+ * Normalizes a raw event or adapter usage payload (camelCase or snake_case) into
+ * canonical non-negative token counters. Returns `null` when invalid or empty.
+ */
+export function normalizeEventUsage(rawUsage, { defaultEstimated = false } = {}) {
+  if (!isPlainObject(rawUsage)) {
+    return null;
+  }
+
+  const rawInput = pickFiniteNumber(rawUsage, "inputTokens", "input_tokens");
+  const rawOutput = pickFiniteNumber(rawUsage, "outputTokens", "output_tokens");
+  const rawThinking = pickFiniteNumber(rawUsage, "thinkingTokens", "thinking_tokens");
+  const rawCacheRead = pickFiniteNumber(rawUsage, "cacheReadTokens", "cache_read_tokens");
+  const rawTotal = pickFiniteNumber(rawUsage, "totalTokens", "total_tokens");
+
+  const hasValidMetric = [rawInput, rawOutput, rawThinking, rawCacheRead, rawTotal].some(
+    (v) => v !== null && v >= 0
+  );
+  if (!hasValidMetric) {
+    return null;
+  }
+
+  const inputTokens = clampTokenCount(rawInput);
+  const outputTokens = clampTokenCount(rawOutput);
+  const thinkingTokens = clampTokenCount(rawThinking);
+  const cacheReadTokens = clampTokenCount(rawCacheRead);
+  const componentSum = inputTokens + outputTokens + thinkingTokens + cacheReadTokens;
+
+  let totalTokens = componentSum;
+  if (rawTotal !== null && rawTotal >= 0) {
+    const roundedTotal = Math.round(rawTotal);
+    if (roundedTotal > 0 || componentSum === 0) {
+      totalTokens = roundedTotal;
+    }
+  }
+
+  const rawCost = pickFiniteNumber(rawUsage, "costUsd", "cost_usd");
+  const estimated =
+    typeof rawUsage.estimated === "boolean"
+      ? rawUsage.estimated
+      : Boolean(defaultEstimated);
+
+  return {
+    inputTokens,
+    outputTokens,
+    thinkingTokens,
+    cacheReadTokens,
+    totalTokens,
+    ...(rawCost !== null && rawCost >= 0 ? { costUsd: rawCost } : {}),
+    estimated,
+  };
+}
+
+/**
+ * Formats a token count as compact Gold (`850g`, `12.4k g`, `1.25M g`, or `~150g`).
+ */
+export function formatGoldCompact(n, { estimated = false, suffix = "g" } = {}) {
+  const safe =
+    typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  const prefix = estimated ? "~" : "";
+  const unit = suffix === "gold" ? "g" : suffix;
+
+  if (safe < 1000) {
+    if (!unit) {
+      return `${prefix}${safe}`;
+    }
+    return unit === "g" ? `${prefix}${safe}g` : `${prefix}${safe} ${unit}`;
+  }
+
+  if (safe < 999_950) {
+    const scaled = `${(safe / 1000).toFixed(1)}k`;
+    return unit ? `${prefix}${scaled} ${unit}` : `${prefix}${scaled}`;
+  }
+
+  const scaled = `${(safe / 1_000_000).toFixed(2)}M`;
+  return unit ? `${prefix}${scaled} ${unit}` : `${prefix}${scaled}`;
+}
+
+/**
+ * Formats a token count as exact comma-grouped Gold (`42,850 gold`, `20,100g`, `~150 gold`).
+ */
+export function formatGoldExact(n, { estimated = false, suffix = "gold" } = {}) {
+  const safe =
+    typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  const prefix = estimated ? "~" : "";
+  const formatted = formatIntWithCommas(safe);
+  if (!suffix) {
+    return `${prefix}${formatted}`;
+  }
+  return suffix === "g" ? `${prefix}${formatted}g` : `${prefix}${formatted} ${suffix}`;
+}
+
+/**
+ * Formats token component breakdown (`in 1,200 · out 350 · think 100 · cache 800`).
+ */
+export function formatGoldBreakdown(usage, { includeZero = false } = {}) {
+  if (!usage || typeof usage !== "object") {
+    return "";
+  }
+  const inputTokens = clampTokenCount(
+    pickFiniteNumber(usage, "inputTokens", "input_tokens")
+  );
+  const outputTokens = clampTokenCount(
+    pickFiniteNumber(usage, "outputTokens", "output_tokens")
+  );
+  const thinkingTokens = clampTokenCount(
+    pickFiniteNumber(usage, "thinkingTokens", "thinking_tokens")
+  );
+  const cacheReadTokens = clampTokenCount(
+    pickFiniteNumber(usage, "cacheReadTokens", "cache_read_tokens")
+  );
+
+  const parts = [
+    `in ${formatIntWithCommas(inputTokens)}`,
+    `out ${formatIntWithCommas(outputTokens)}`,
+  ];
+  if (includeZero || thinkingTokens > 0) {
+    parts.push(`think ${formatIntWithCommas(thinkingTokens)}`);
+  }
+  if (includeZero || cacheReadTokens > 0) {
+    parts.push(`cache ${formatIntWithCommas(cacheReadTokens)}`);
+  }
+  return parts.join(" · ");
+}
+
+function createEmptyGoldBucket({ includeTasks = false } = {}) {
+  const bucket = {
+    inputTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    cacheReadTokens: 0,
+    totalTokens: 0,
+    calls: 0,
+    estimatedCalls: 0,
+    unmeasuredCalls: 0,
+    durationMs: 0,
+  };
+  if (includeTasks) {
+    bucket.tasks = Object.create(null);
+  }
+  return bucket;
+}
+
+function createEmptyTokenUsageContainer() {
+  return {
+    totals: {
+      inputTokens: 0,
+      outputTokens: 0,
+      thinkingTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 0,
+      calls: 0,
+      estimatedCalls: 0,
+      unmeasuredCalls: 0,
+    },
+    byPersona: Object.create(null),
+  };
+}
+
+function addBucketMetrics(target, src, { includeDuration = true } = {}) {
+  target.inputTokens += readBucketNum(src, "inputTokens");
+  target.outputTokens += readBucketNum(src, "outputTokens");
+  target.thinkingTokens += readBucketNum(src, "thinkingTokens");
+  target.cacheReadTokens += readBucketNum(src, "cacheReadTokens");
+  target.totalTokens += readBucketNum(src, "totalTokens");
+  target.calls += readBucketNum(src, "calls");
+  target.estimatedCalls += readBucketNum(src, "estimatedCalls");
+  target.unmeasuredCalls += readBucketNum(src, "unmeasuredCalls");
+  if (includeDuration) {
+    target.durationMs += readBucketNum(src, "durationMs");
+  }
+}
+
+function accumulateEventIntoTokenUsage(container, ev) {
+  const usage = normalizeEventUsage(ev?.usage);
+  if (!usage) {
+    return;
+  }
+
+  const personaId = normalizeGoldPersonaId(ev?.actor);
+  const taskName = resolveEventTaskName(ev, personaId);
+  const durationMs =
+    typeof ev?.durationMs === "number" && Number.isFinite(ev.durationMs) && ev.durationMs >= 0
+      ? Math.round(ev.durationMs)
+      : 0;
+
+  const delta = {
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    thinkingTokens: usage.thinkingTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    totalTokens: usage.totalTokens,
+    calls: 1,
+    estimatedCalls: usage.estimated ? 1 : 0,
+    unmeasuredCalls: 0,
+    durationMs,
+  };
+
+  addBucketMetrics(container.totals, delta, { includeDuration: false });
+
+  let personaBucket = Object.hasOwn(container.byPersona, personaId)
+    ? container.byPersona[personaId]
+    : null;
+  if (!personaBucket) {
+    personaBucket = createEmptyGoldBucket({ includeTasks: true });
+    container.byPersona[personaId] = personaBucket;
+  }
+  addBucketMetrics(personaBucket, delta, { includeDuration: true });
+
+  let taskBucket = Object.hasOwn(personaBucket.tasks, taskName)
+    ? personaBucket.tasks[taskName]
+    : null;
+  if (!taskBucket) {
+    taskBucket = createEmptyGoldBucket({ includeTasks: false });
+    personaBucket.tasks[taskName] = taskBucket;
+  }
+  addBucketMetrics(taskBucket, delta, { includeDuration: true });
+}
+
+function summarizeTokenUsageContainer(source) {
+  const rawTotals = isPlainObject(source?.totals) ? source.totals : {};
+  const totals = {
+    inputTokens: readBucketNum(rawTotals, "inputTokens"),
+    outputTokens: readBucketNum(rawTotals, "outputTokens"),
+    thinkingTokens: readBucketNum(rawTotals, "thinkingTokens"),
+    cacheReadTokens: readBucketNum(rawTotals, "cacheReadTokens"),
+    totalTokens: readBucketNum(rawTotals, "totalTokens"),
+    calls: readBucketNum(rawTotals, "calls"),
+    estimatedCalls: readBucketNum(rawTotals, "estimatedCalls"),
+    unmeasuredCalls: readBucketNum(rawTotals, "unmeasuredCalls"),
+  };
+
+  const grandTotal = totals.totalTokens;
+  const estimated = totals.calls > 0 && totals.estimatedCalls > 0;
+  const rawByPersona = isPlainObject(source?.byPersona) ? source.byPersona : {};
+
+  // Merge persona & task buckets into prototype-safe maps
+  const personaMap = Object.create(null);
+  for (const rawPersonaKey of Object.keys(rawByPersona)) {
+    const rawBucket = rawByPersona[rawPersonaKey];
+    if (!isPlainObject(rawBucket)) {
+      continue;
+    }
+    const personaId = normalizeGoldPersonaId(rawPersonaKey);
+    let mergedPersona = Object.hasOwn(personaMap, personaId) ? personaMap[personaId] : null;
+    if (!mergedPersona) {
+      mergedPersona = createEmptyGoldBucket({ includeTasks: true });
+      personaMap[personaId] = mergedPersona;
+    }
+    addBucketMetrics(mergedPersona, rawBucket, { includeDuration: true });
+
+    const rawTasks = isPlainObject(rawBucket.tasks) ? rawBucket.tasks : null;
+    if (rawTasks) {
+      for (const taskKey of Object.keys(rawTasks)) {
+        const rawTaskBucket = rawTasks[taskKey];
+        if (!isPlainObject(rawTaskBucket)) {
+          continue;
+        }
+        let mergedTask = Object.hasOwn(mergedPersona.tasks, taskKey)
+          ? mergedPersona.tasks[taskKey]
+          : null;
+        if (!mergedTask) {
+          mergedTask = createEmptyGoldBucket({ includeTasks: false });
+          mergedPersona.tasks[taskKey] = mergedTask;
+        }
+        addBucketMetrics(mergedTask, rawTaskBucket, { includeDuration: true });
+      }
+    }
+  }
+
+  const personas = [];
+  for (const personaId of Object.keys(personaMap)) {
+    const pBucket = personaMap[personaId];
+    const tasks = [];
+    for (const taskName of Object.keys(pBucket.tasks)) {
+      const tBucket = pBucket.tasks[taskName];
+      tasks.push({
+        task: taskName,
+        totalTokens: tBucket.totalTokens,
+        inputTokens: tBucket.inputTokens,
+        outputTokens: tBucket.outputTokens,
+        thinkingTokens: tBucket.thinkingTokens,
+        cacheReadTokens: tBucket.cacheReadTokens,
+        calls: tBucket.calls,
+        estimated: tBucket.calls > 0 && tBucket.estimatedCalls > 0,
+        unmeasuredCalls: tBucket.unmeasuredCalls,
+        sharePct: computeSharePct(tBucket.totalTokens, grandTotal),
+        durationMs: tBucket.durationMs,
+      });
+    }
+    tasks.sort((a, b) => {
+      if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens;
+      if (b.calls !== a.calls) return b.calls - a.calls;
+      return String(a.task).localeCompare(String(b.task));
+    });
+
+    personas.push({
+      id: personaId,
+      name: formatPersonaDisplayName(personaId),
+      totalTokens: pBucket.totalTokens,
+      inputTokens: pBucket.inputTokens,
+      outputTokens: pBucket.outputTokens,
+      thinkingTokens: pBucket.thinkingTokens,
+      cacheReadTokens: pBucket.cacheReadTokens,
+      calls: pBucket.calls,
+      estimated: pBucket.calls > 0 && pBucket.estimatedCalls > 0,
+      unmeasuredCalls: pBucket.unmeasuredCalls,
+      durationMs: pBucket.durationMs,
+      sharePct: computeSharePct(pBucket.totalTokens, grandTotal),
+      isBottleneck: false,
+      tasks,
+    });
+  }
+
+  personas.sort((a, b) => {
+    if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens;
+    const rankDiff = goldPersonaRank(a.id) - goldPersonaRank(b.id);
+    if (rankDiff !== 0) return rankDiff;
+    return String(a.id).localeCompare(String(b.id));
+  });
+
+  const bottleneckPersona =
+    grandTotal > 0 && personas.length > 0 && personas[0].totalTokens > 0
+      ? personas[0].id
+      : null;
+
+  for (const p of personas) {
+    p.isBottleneck = bottleneckPersona !== null && p.id === bottleneckPersona;
+  }
+
+  let bottleneckTask = null;
+  if (grandTotal > 0) {
+    for (const p of personas) {
+      for (const t of p.tasks) {
+        if (t.totalTokens <= 0) {
+          continue;
+        }
+        if (
+          !bottleneckTask ||
+          t.totalTokens > bottleneckTask.totalTokens ||
+          (t.totalTokens === bottleneckTask.totalTokens &&
+            (goldPersonaRank(p.id) < goldPersonaRank(bottleneckTask.persona) ||
+              (goldPersonaRank(p.id) === goldPersonaRank(bottleneckTask.persona) &&
+                String(t.task).localeCompare(String(bottleneckTask.task)) < 0)))
+        ) {
+          bottleneckTask = {
+            persona: p.id,
+            task: t.task,
+            totalTokens: t.totalTokens,
+            sharePct: t.sharePct,
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    total: totals.totalTokens,
+    inputTokens: totals.inputTokens,
+    outputTokens: totals.outputTokens,
+    thinkingTokens: totals.thinkingTokens,
+    cacheReadTokens: totals.cacheReadTokens,
+    calls: totals.calls,
+    estimated,
+    unmeasuredCalls: totals.unmeasuredCalls,
+    bottleneckPersona,
+    bottleneckTask,
+    personas,
+  };
+}
+
+/**
+ * Builds the Gold Ledger (per-persona & per-task token bottleneck breakdown).
+ * Prefers `state.tokenUsage` when `calls > 0 || totalTokens > 0`, else falls back
+ * to aggregating leaf chronicle `events` carrying `ev.usage`.
+ */
+export function buildGoldLedger(state, events = []) {
+  const rawTokenUsage = isPlainObject(state?.tokenUsage) ? state.tokenUsage : null;
+  const rawTotals = isPlainObject(rawTokenUsage?.totals) ? rawTokenUsage.totals : null;
+  const hasStateUsage =
+    rawTotals !== null &&
+    (readBucketNum(rawTotals, "calls") > 0 || readBucketNum(rawTotals, "totalTokens") > 0);
+
+  if (hasStateUsage) {
+    return summarizeTokenUsageContainer(rawTokenUsage);
+  }
+
+  const container = createEmptyTokenUsageContainer();
+  const safeEvents = Array.isArray(events) ? events : [];
+  for (const ev of safeEvents) {
+    if (ev && typeof ev === "object") {
+      accumulateEventIntoTokenUsage(container, ev);
+    }
+  }
+  return summarizeTokenUsageContainer(container);
+}
 
 function resolveActiveAttemptNumber(state, lastEvent) {
   if (Number.isInteger(state?.artificer?.activeAttempt)) {
@@ -984,6 +1480,9 @@ export function buildQuestViewModel({
     unresolvedCount: specUnresolvedCount + designUnresolvedCount,
   };
 
+  const gold = buildGoldLedger(safeState, safeEvents);
+  const goldByPersona = new Map(gold.personas.map((p) => [p.id, p]));
+
   const party = derivePartyRoster({
     state: safeState,
     effectiveStage: stagePipeline.effectiveStage,
@@ -991,6 +1490,17 @@ export function buildQuestViewModel({
     lastEvent,
     bardLanguages,
   });
+
+  for (const role of PARTY_ROLES) {
+    const pGold = goldByPersona.get(role) ?? null;
+    party[role].gold = {
+      totalTokens: pGold ? pGold.totalTokens : 0,
+      sharePct: pGold ? pGold.sharePct : 0,
+      calls: pGold ? pGold.calls : 0,
+      isBottleneck: pGold ? pGold.isBottleneck : false,
+      estimated: pGold ? pGold.estimated : false,
+    };
+  }
 
   const retries = buildRetryMeters(safeState, retryLimits);
   const statusBanner = buildStatusBanner({
@@ -1033,6 +1543,7 @@ export function buildQuestViewModel({
     pr,
     stagePipeline,
     party,
+    gold,
     retries,
     checkpoints,
     statusBanner,
@@ -1136,6 +1647,7 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
       url: null,
       state: null,
     },
+    tokenUsage: createEmptyTokenUsageContainer(),
     createdAt: baseViewModel?.createdAt ?? null,
     updatedAt: baseViewModel?.createdAt ?? null,
   };
@@ -1148,6 +1660,8 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
     return syntheticState.substeps[key];
   };
 
+  const replayBardLanguages = new Set();
+
   for (const ev of slice) {
     if (!ev || typeof ev !== "object") {
       continue;
@@ -1155,6 +1669,8 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
     if (ev.ts) {
       syntheticState.updatedAt = ev.ts;
     }
+
+    accumulateEventIntoTokenUsage(syntheticState.tokenUsage, ev);
 
     switch (ev.eventType) {
       case "quest_started": {
@@ -1467,15 +1983,47 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
         break;
       }
 
+      case "invocation_failed": {
+        // Failed/retried LLM invocation leaves FSM state unchanged; Gold is accumulated above.
+        break;
+      }
+
+      case "bard_completed": {
+        if (typeof ev.lang === "string" && ev.lang.trim().length > 0) {
+          replayBardLanguages.add(ev.lang.trim());
+        }
+        if (Array.isArray(ev.artifactRefs)) {
+          for (const ref of ev.artifactRefs) {
+            const m = String(ref ?? "").replace(/\\/g, "/").match(BARD_DRAFT_RE);
+            if (m) {
+              replayBardLanguages.add(m[1]);
+            }
+          }
+        }
+        break;
+      }
+
       default:
         break;
     }
   }
 
-  const replayArtifacts =
-    syntheticState.state === "COMPLETED" && Array.isArray(baseViewModel?.bardLanguages)
-      ? baseViewModel.bardLanguages.map((lang) => ({ relPath: `drafts/article-${lang}.md` }))
-      : [];
+  const hasAnyBardCompletedEvent = safeEvents.some((ev) => ev?.eventType === "bard_completed");
+  let replayArtifacts = [];
+  if (replayBardLanguages.size > 0) {
+    replayArtifacts = [...replayBardLanguages]
+      .sort((a, b) => a.localeCompare(b))
+      .map((lang) => ({ relPath: `drafts/article-${lang}.md` }));
+  } else if (
+    !hasAnyBardCompletedEvent &&
+    BARD_ELIGIBLE_STATES.has(syntheticState.state) &&
+    Array.isArray(baseViewModel?.bardLanguages) &&
+    baseViewModel.bardLanguages.length > 0
+  ) {
+    replayArtifacts = baseViewModel.bardLanguages.map((lang) => ({
+      relPath: `drafts/article-${lang}.md`,
+    }));
+  }
 
   const vm = buildQuestViewModel({
     state: syntheticState,

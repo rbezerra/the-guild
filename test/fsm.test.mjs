@@ -11,8 +11,10 @@ import { createSignalHandler, parseGuildCliArgs } from "../bin/guild.mjs";
 import { runBardCommand } from "../src/commands/bard.mjs";
 import { runDoctorCommand } from "../src/commands/doctor.mjs";
 import { mapStateToExitCode, runQuestCommand } from "../src/commands/quest.mjs";
+import { canonicalizePath } from "../src/config/manifest.mjs";
 import { getCurrentBranch, getHeadSha } from "../src/core/git.mjs";
 import {
+  acquireProcessLock,
   readCheckoutLease,
   readEvents,
   readState,
@@ -26,6 +28,10 @@ import {
   reviseSpec,
   startQuest,
 } from "../src/fsm/engine.mjs";
+import {
+  buildQuestViewModel,
+  projectReplayViewModel,
+} from "../src/observer/public/viewmodel.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tempDirs = [];
@@ -2272,5 +2278,509 @@ describe("Illusionist (DESIGNING) FSM and CLI integration tests", () => {
     assert.equal(cliResume.exitCode, 0);
     assert.ok(resumeOut.includes("Spec:"));
     assert.ok(resumeOut.includes("Design:"));
+  });
+});
+
+describe("Gold / token usage accounting, 1-to-1 reconciliation, CLI status, comments & Bard lock", () => {
+  const VALID_DESIGN_MD = [
+    "# Visual & UX Design Spec — Issue #42",
+    "",
+    "## Design Goals & User Flows",
+    "Render the updated value cleanly with zero visual regressions across desktop and mobile.",
+    "",
+    "## Open UX Decisions",
+    "None.",
+    "",
+  ].join("\n");
+
+  it("accumulates Gold across all personas + retries + Bard, reconciles Live vs Replay 1-to-1, formats comments/PR/status, and enforces Bard process lock", async () => {
+    const { guildRoot, repoDir, repoSlug } = setupTestEnv({
+      repoSlug: "gold-e2e-repo",
+      manifestOverrides: {
+        defaultLenses: ["zoom-out", "design"],
+        illusionistEnabled: true,
+        paladinEnabled: true,
+      },
+    });
+    const gh = makeFakeGithub({
+      issue: {
+        number: 42,
+        title: "Track Gold end-to-end",
+        body: "Track token counting as gold across every persona.",
+        labels: ["boss"],
+        state: "OPEN",
+        url: "https://github.com/example/gold-e2e-repo/issues/42",
+      },
+    });
+    const sleepFn = async () => {};
+
+    // 1. startQuest: Sage draft (with 1 invalid Markdown retry burning 300 tokens!) + 2 Goldfish lenses + Sage synthesize + Illusionist
+    setMockScenario([
+      // Sage draft attempt 1: invalid markdown -> invocation_failed (300 tokens)
+      {
+        resultText: "too short",
+        usage: { inputTokens: 200, outputTokens: 100, thinkingTokens: 0, cacheReadTokens: 0, totalTokens: 300, estimated: false },
+      },
+      // Sage draft attempt 2: valid (1,500 tokens)
+      {
+        resultText: "# Draft Spec\n\nDetailed initial specification draft with sufficient length for validation.",
+        usage: { inputTokens: 800, outputTokens: 300, thinkingTokens: 100, cacheReadTokens: 300, totalTokens: 1500, estimated: false },
+      },
+      // Goldfish zoom-out (900 tokens)
+      {
+        resultText: "# Goldfish Zoom-Out\n\n- [NIT] Scope looks clear and cohesive for this quest.",
+        usage: { inputTokens: 500, outputTokens: 200, thinkingTokens: 50, cacheReadTokens: 150, totalTokens: 900, estimated: false },
+      },
+      // Goldfish design (1,100 tokens)
+      {
+        resultText: "# Goldfish Design\n\n- [MAJOR] Ensure strict reconciliation between Live and Replay.",
+        usage: { inputTokens: 600, outputTokens: 250, thinkingTokens: 50, cacheReadTokens: 200, totalTokens: 1100, estimated: false },
+      },
+      // Sage synthesize (1,200 tokens)
+      {
+        resultText: VALID_SPEC_RESOLVED,
+        usage: { inputTokens: 600, outputTokens: 250, thinkingTokens: 100, cacheReadTokens: 250, totalTokens: 1200, estimated: false },
+      },
+      // Illusionist design (1,400 tokens)
+      {
+        resultText: VALID_DESIGN_MD,
+        usage: { inputTokens: 700, outputTokens: 350, thinkingTokens: 150, cacheReadTokens: 200, totalTokens: 1400, estimated: false },
+      },
+    ]);
+
+    const startRes = await startQuest({
+      guildRoot,
+      repoArg: repoSlug,
+      issueNumber: 42,
+      withIllusionist: true,
+      withPaladin: true,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(startRes.ok, true, startRes.reason);
+    assert.equal(startRes.state.state, "AWAITING_SPEC_APPROVAL");
+
+    // 2. approveSpec: Artificer single-mode (4,000 tokens) + Paladin approve (1,000 tokens)
+    setMockScenario([
+      {
+        resultText: "Updated app.mjs and test/app.test.mjs.",
+        mutateFiles: {
+          "app.mjs": "export function value() { return 2; }\n",
+          "test/app.test.mjs": 'import { value } from "../app.mjs";\nif (value() !== 2) process.exit(1);\n',
+        },
+        usage: { inputTokens: 2000, outputTokens: 800, thinkingTokens: 400, cacheReadTokens: 800, totalTokens: 4000, estimated: false },
+      },
+      {
+        structuredOutput: {
+          verdict: "APPROVE",
+          summary: "Implementation and tests look solid.",
+          findings: [],
+        },
+        usage: { inputTokens: 500, outputTokens: 200, thinkingTokens: 100, cacheReadTokens: 200, totalTokens: 1000, estimated: false },
+      },
+    ]);
+
+    const appRes = await approveSpec({
+      guildRoot,
+      questId: startRes.questId,
+      withPaladin: true,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(appRes.ok, true, appRes.reason);
+    assert.equal(appRes.state.state, "AWAITING_PR_APPROVAL");
+
+    // Verify PR body includes ## Gold & Token Usage table and bottleneck callout
+    assert.equal(gh.state.createdPrs.length, 1);
+    const prBody = gh.state.createdPrs[0].bodyText;
+    assert.ok(prBody.includes("## Gold & Token Usage"));
+    assert.ok(prBody.includes("| Persona | Calls | Input | Output | Thinking | Cache Read | Gold | Share |"));
+    assert.ok(prBody.includes("| Artificer | 1 | 2,000 | 800 | 400 | 800 | 4,000 gold |"));
+    assert.ok(prBody.includes("| **Total** | **8** | **5,900** | **2,450** | **950** | **2,100** | **11,400 gold** | **100.0%** |"));
+    assert.ok(prBody.includes("- **Top Bottleneck Task:** `artificer-1` (Artificer — 4,000 gold,"));
+
+    // Verify posted persona comments include Gold breakdowns
+    const gfComment = gh.state.issueComments.find((c) => c.bodyText.includes(":goldfish-rev1 -->"));
+    assert.ok(gfComment);
+    assert.ok(gfComment.bodyText.includes("| Lens | BLOCKER | MAJOR | NIT | Gold |"));
+    assert.ok(gfComment.bodyText.includes("900 gold"));
+    assert.ok(gfComment.bodyText.includes("1,100 gold"));
+    assert.ok(gfComment.bodyText.includes("Gold: 2,000 gold"));
+
+    const sageComment = gh.state.issueComments.find((c) => c.bodyText.includes(":sage-rev1 -->"));
+    assert.ok(sageComment);
+    assert.ok(sageComment.bodyText.includes("- **Gold by Task:**"));
+    assert.ok(sageComment.bodyText.includes("Gold: 3,000 gold"));
+
+    const illusComment = gh.state.issueComments.find((c) => c.bodyText.includes(":illusionist-rev1 -->"));
+    assert.ok(illusComment);
+    assert.ok(illusComment.bodyText.includes("Gold: 1,400 gold"));
+
+    const artComment = gh.state.issueComments.find((c) => c.bodyText.includes(":artificer-attempt-1 -->"));
+    assert.ok(artComment);
+    assert.ok(artComment.bodyText.includes("Gold: 4,000 gold"));
+
+    const palComment = gh.state.issueComments.find((c) => c.bodyText.includes(":paladin-attempt-1 -->"));
+    assert.ok(palComment);
+    assert.ok(palComment.bodyText.includes("Gold: 1,000 gold"));
+
+    // 3. Sync PR MERGED -> COMPLETED
+    gh.state.prState = "MERGED";
+    const syncRes = await resumeQuest({
+      guildRoot,
+      questId: startRes.questId,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.state.state, "COMPLETED");
+
+    // 4. Bard process lock contention check: active lock blocks bard cleanly with exitCode 1
+    const externalLock = await acquireProcessLock(
+      guildRoot,
+      repoSlug,
+      canonicalizePath(repoDir),
+      "external-holder-quest"
+    );
+    try {
+      let lockErrOut = "";
+      const blockedBard = await runBardCommand({
+        guildRoot,
+        positionals: ["bard", startRes.questId],
+        values: { lang: "en", "no-anim": true },
+        stdout: { write: () => {} },
+        stderr: { write: (s) => { lockErrOut += s; } },
+        sleepFn,
+      });
+      assert.equal(blockedBard.exitCode, 1);
+      assert.ok(lockErrOut.includes("process lock"), `Expected lock error in stderr, got: ${lockErrOut}`);
+    } finally {
+      externalLock.release();
+    }
+
+    // 5. Run Bard after lock release (1,600 tokens)
+    setMockScenario([
+      {
+        resultText: "# Gold Tracking Chronicle\n\nDetailed chronicle explaining lossless 1-to-1 Gold tracking.",
+        usage: { inputTokens: 900, outputTokens: 400, thinkingTokens: 100, cacheReadTokens: 200, totalTokens: 1600, estimated: false },
+      },
+    ]);
+    let bardOut = "";
+    const bardRes = await runBardCommand({
+      guildRoot,
+      positionals: ["bard", startRes.questId],
+      values: { lang: "en", "no-anim": true },
+      stdout: { write: (s) => { bardOut += s; } },
+      stderr: { write: () => {} },
+      sleepFn,
+    });
+    assert.equal(bardRes.exitCode, 0);
+    assert.equal(/\x1b/.test(bardOut), false);
+    assert.ok(bardOut.includes("Bard gold: 1,600 gold (quest total: 13,000 gold)"));
+
+    // 6. Strict 1-to-1 Live vs Replay reconciliation across all 6 personas (9 invocations = 13,000 tokens)
+    const finalState = readState(startRes.questDir);
+    const events = readEvents(startRes.questDir);
+    assert.equal(finalState.tokenUsage.totals.totalTokens, 13000);
+    assert.equal(finalState.tokenUsage.totals.calls, 9);
+    assert.equal(finalState.tokenUsage.totals.estimatedCalls, 0);
+
+    const eventsWithUsage = events.filter((e) => e.usage && e.usage.totalTokens > 0);
+    assert.equal(eventsWithUsage.length, 9);
+    const sumEventTokens = eventsWithUsage.reduce((acc, e) => acc + e.usage.totalTokens, 0);
+    assert.equal(sumEventTokens, finalState.tokenUsage.totals.totalTokens);
+    assert.ok(events.some((e) => e.eventType === "invocation_failed" && e.step === "sage-draft" && e.usage?.totalTokens === 300));
+    assert.ok(events.some((e) => e.eventType === "bard_completed" && e.step === "bard-en" && e.usage?.totalTokens === 1600));
+
+    const liveVm = buildQuestViewModel({ state: finalState, events });
+    const replayVm = projectReplayViewModel({
+      baseViewModel: liveVm,
+      events,
+      upToIndex: events.length - 1,
+    });
+    assert.equal(liveVm.gold.total, 13000);
+    assert.equal(replayVm.gold.total, liveVm.gold.total);
+    assert.equal(replayVm.gold.calls, liveVm.gold.calls);
+    assert.deepEqual(
+      replayVm.gold.personas.map((p) => ({
+        id: p.id,
+        totalTokens: p.totalTokens,
+        tasks: p.tasks.map((t) => ({ task: t.task, totalTokens: t.totalTokens })),
+      })),
+      liveVm.gold.personas.map((p) => ({
+        id: p.id,
+        totalTokens: p.totalTokens,
+        tasks: p.tasks.map((t) => ({ task: t.task, totalTokens: t.totalTokens })),
+      }))
+    );
+
+    // 7. Verify `guild quest status <id>` and `guild quest status` list view (plus legacy quest)
+    let detailOut = "";
+    const detailRes = await runQuestCommand({
+      guildRoot,
+      positionals: ["quest", "status", startRes.questId],
+      values: {},
+      stdout: { write: (s) => { detailOut += s; } },
+      stderr: { write: () => {} },
+    });
+    assert.equal(detailRes.exitCode, 0);
+    assert.ok(detailOut.includes("Gold (Tokens): 13,000 gold (in=6,800, out=2,850, think=1,050, cache=2,300, calls=9)"));
+    assert.ok(detailOut.includes("Bottleneck: Artificer (30.8%) -> artificer-1 (4,000 gold)"));
+    assert.ok(detailOut.includes("- Artificer: 4,000 gold (30.8%, 1 call) [artificer-1: 4,000]"));
+    assert.ok(detailOut.includes("- Sage: 3,000 gold (23.1%, 3 calls) [sage-draft: 1,800 | sage-synthesize: 1,200]"));
+    assert.ok(detailOut.includes("- Bard: 1,600 gold (12.3%, 1 call) [bard-en: 1,600]"));
+
+    // Create a legacy quest on disk without state.tokenUsage
+    const legacyDir = path.join(guildRoot, "quests", repoSlug, "issue-99", "legacy-quest-99");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    writeState(legacyDir, {
+      schemaVersion: 1,
+      questId: "legacy-quest-99",
+      repoSlug,
+      state: "COMPLETED",
+      adapter: "mock",
+      branchName: "feature/issue-99-legacy",
+      baseBranch: "main",
+      specRevision: 1,
+      retryCounts: {},
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:05:00.000Z",
+    });
+
+    let listOut = "";
+    const listRes = await runQuestCommand({
+      guildRoot,
+      positionals: ["quest", "status"],
+      values: {},
+      stdout: { write: (s) => { listOut += s; } },
+      stderr: { write: () => {} },
+    });
+    assert.equal(listRes.exitCode, 0);
+    assert.ok(listOut.includes(`${startRes.questId} | ${repoSlug} | COMPLETED |`) && listOut.includes("| 13.0k g"));
+    const legacyLine = listOut.split("\n").find((l) => l.includes("legacy-quest-99"));
+    assert.ok(legacyLine);
+    assert.equal(legacyLine.split(" | ").length, 4, "Legacy quest without Gold should omit trailing Gold column");
+
+    let legacyDetailOut = "";
+    const legacyDetailRes = await runQuestCommand({
+      guildRoot,
+      positionals: ["quest", "status", "legacy-quest-99"],
+      values: {},
+      stdout: { write: (s) => { legacyDetailOut += s; } },
+      stderr: { write: () => {} },
+    });
+    assert.equal(legacyDetailRes.exitCode, 0);
+    assert.ok(legacyDetailOut.includes("Gold (Tokens): 0 gold (not recorded)"));
+  });
+
+  it("reconciles PAUSED_QUOTA -> resumeQuest with zero-diff and partial-usage failures 1-to-1", async () => {
+    const { guildRoot, repoSlug } = setupTestEnv({ repoSlug: "gold-pause-resume" });
+    const gh = makeFakeGithub();
+    const sleepFn = async () => {};
+
+    setMockScenario([
+      {
+        resultText: "# Draft\n\nValid draft specification with enough characters to pass validation.",
+        usage: { inputTokens: 300, outputTokens: 100, totalTokens: 400, estimated: false },
+      },
+      {
+        resultText: VALID_GOLDFISH,
+        usage: { inputTokens: 200, outputTokens: 100, totalTokens: 300, estimated: false },
+      },
+      {
+        resultText: VALID_SPEC_RESOLVED,
+        usage: { inputTokens: 350, outputTokens: 150, totalTokens: 500, estimated: false },
+      },
+    ]);
+    const startRes = await startQuest({ guildRoot, repoArg: repoSlug, issueNumber: 42, github: gh.api, sleepFn });
+    assert.equal(startRes.ok, true);
+
+    // Attempt 1: zero-diff burning 600 tokens -> retry burns 450 tokens and hits quota_exhausted -> PAUSED_QUOTA
+    setMockScenario([
+      {
+        status: "ok",
+        resultText: "No files changed.",
+        usage: { inputTokens: 400, outputTokens: 200, totalTokens: 600, estimated: false },
+      },
+      {
+        status: "quota_exhausted",
+        resultText: "",
+        error: "Quota reached mid-attempt",
+        usage: { inputTokens: 350, outputTokens: 100, totalTokens: 450, estimated: false },
+      },
+    ]);
+    const paused = await approveSpec({ guildRoot, questId: startRes.questId, github: gh.api, sleepFn });
+    assert.equal(paused.ok, false);
+    assert.equal(paused.state.state, "PAUSED_QUOTA");
+
+    // Resume completes Artificer (900 tokens) and passes Gauntlet
+    setMockScenario([
+      {
+        resultText: "Applied changes after resume.",
+        mutateFiles: {
+          "app.mjs": "export function value() { return 2; }\n",
+          "test/app.test.mjs": 'import { value } from "../app.mjs";\nif (value() !== 2) process.exit(1);\n',
+        },
+        usage: { inputTokens: 600, outputTokens: 300, totalTokens: 900, estimated: false },
+      },
+    ]);
+    const resumed = await resumeQuest({ guildRoot, questId: startRes.questId, github: gh.api, sleepFn });
+    assert.equal(resumed.ok, true, resumed.reason);
+    assert.equal(resumed.state.state, "AWAITING_PR_APPROVAL");
+
+    const finalState = readState(startRes.questDir);
+    const events = readEvents(startRes.questDir);
+    const expectedTotal = 400 + 300 + 500 + 600 + 450 + 900;
+    assert.equal(finalState.tokenUsage.totals.totalTokens, expectedTotal);
+
+    const eventTotal = events.reduce((acc, ev) => acc + (ev.usage?.totalTokens ?? 0), 0);
+    assert.equal(eventTotal, expectedTotal);
+
+    const liveVm = buildQuestViewModel({ state: finalState, events });
+    const replayVm = projectReplayViewModel({
+      baseViewModel: liveVm,
+      events,
+      upToIndex: events.length - 1,
+    });
+    assert.equal(replayVm.gold.total, expectedTotal);
+    assert.equal(liveVm.gold.total, expectedTotal);
+  });
+
+  it("createRateLimitedRunner skips aborts and zero-token 429s while recording non-zero rate-limit/quota/timeout burns", async () => {
+    const { guildRoot, manifest } = setupTestEnv({ repoSlug: "runner-usage-edge" });
+    const recorded = [];
+    const rateLimitEvents = [];
+    const progressEvents = [];
+
+    const makeRunner = (sleepFn = async () => {}) =>
+      createRateLimitedRunner({
+        guildRoot,
+        questDir: makeTempDir("standalone-quest-dir-"),
+        state: { adapter: "mock", state: "ANALYZING", model: "base-m", effort: "low" },
+        manifest,
+        localConfig: { defaultAdapter: "mock", adapters: { mock: {} }, secretEnvVars: [] },
+        sleepFn,
+        onProgress: (ev) => progressEvents.push(ev),
+        onUsageRecorded: async (entry) => {
+          recorded.push(entry);
+        },
+        onRateLimitUsageEvent: async (entry) => {
+          rateLimitEvents.push(entry);
+        },
+      });
+
+    // 1. Pre-invocation abort never calls usage callbacks
+    const preAc = new AbortController();
+    preAc.abort();
+    const runner = makeRunner();
+    const preAbortRes = await runner({ role: "sage", step: "sage-draft", signal: preAc.signal });
+    assert.equal(preAbortRes.status, "aborted");
+    assert.equal(recorded.length, 0);
+    assert.equal(rateLimitEvents.length, 0);
+
+    // 2. Zero-token intermediate 429 skipped; non-zero intermediate 429 recorded once + emits rateLimitEvent; final ok recorded
+    setMockScenario([
+      { status: "rate_limited", resultText: "" },
+      {
+        status: "rate_limited",
+        resultText: "",
+        usage: { inputTokens: 120, outputTokens: 30, totalTokens: 150, estimated: false },
+      },
+      {
+        status: "ok",
+        resultText: "# Success\n\nRecovered cleanly.",
+        usage: { inputTokens: 300, outputTokens: 100, totalTokens: 400, estimated: false },
+      },
+    ]);
+    const okRes = await runner({ role: "sage", step: "sage-draft", revision: 1 });
+    assert.equal(okRes.status, "ok");
+    assert.equal(okRes.usage.totalTokens, 400);
+    assert.equal(okRes.resolvedModel, "base-m");
+    assert.equal(okRes.resolvedEffort, "low");
+    assert.equal(recorded.length, 2);
+    assert.equal(recorded[0].status, "rate_limited");
+    assert.equal(recorded[0].usage.totalTokens, 150);
+    assert.equal(recorded[1].status, "ok");
+    assert.equal(recorded[1].usage.totalTokens, 400);
+    assert.equal(rateLimitEvents.length, 1);
+    assert.equal(rateLimitEvents[0].usage.totalTokens, 150);
+
+    const rlWaits = progressEvents.filter((e) => e.type === "rate_limit_wait");
+    assert.equal(rlWaits.length, 2);
+    assert.equal(rlWaits[0].usage, undefined);
+    assert.equal(rlWaits[1].usage?.totalTokens, 150);
+    const retries = progressEvents.filter((e) => e.type === "step_retry");
+    assert.equal(retries.every((e) => e.usage === undefined), true);
+
+    // 3. Exhausted 429 with non-zero usage records quota_exhausted once (no extra rateLimitEvent)
+    recorded.length = 0;
+    rateLimitEvents.length = 0;
+    setMockScenario([
+      { status: "rate_limited", resultText: "" },
+      { status: "rate_limited", resultText: "" },
+      { status: "rate_limited", resultText: "" },
+      {
+        status: "rate_limited",
+        resultText: "",
+        usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100, estimated: false },
+      },
+    ]);
+    const exhausted = await runner({ role: "artificer", step: "artificer-1", attempt: 1 });
+    assert.equal(exhausted.status, "quota_exhausted");
+    assert.equal(exhausted.rateLimitExhausted, true);
+    assert.equal(exhausted.usage?.totalTokens, 100);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].status, "quota_exhausted");
+    assert.equal(rateLimitEvents.length, 0);
+
+    // 4. Exhausted 429 with zero tokens records nothing and returns usage: undefined
+    recorded.length = 0;
+    setMockScenario([
+      { status: "rate_limited", resultText: "" },
+      { status: "rate_limited", resultText: "" },
+      { status: "rate_limited", resultText: "" },
+      { status: "rate_limited", resultText: "" },
+    ]);
+    const exhaustedZero = await runner({ role: "artificer", step: "artificer-2", attempt: 2 });
+    assert.equal(exhaustedZero.status, "quota_exhausted");
+    assert.equal(exhaustedZero.usage, undefined);
+    assert.equal(recorded.length, 0);
+
+    // 5. Post-cooldown-sleep abort never records the cancelled retry
+    recorded.length = 0;
+    const sleepAc = new AbortController();
+    const abortingRunner = makeRunner(async () => {
+      sleepAc.abort();
+    });
+    setMockScenario([{ status: "rate_limited", resultText: "" }]);
+    const postSleepAbort = await abortingRunner({
+      role: "sage",
+      step: "sage-draft",
+      signal: sleepAc.signal,
+    });
+    assert.equal(postSleepAbort.status, "aborted");
+    assert.equal(recorded.length, 0);
+
+    // 6. Adapter-returned aborted skips zero-token abort, records non-zero abort, and records timeout with partial usage
+    recorded.length = 0;
+    setMockScenario([
+      { status: "aborted" },
+      { status: "aborted", usage: { inputTokens: 50, outputTokens: 25, totalTokens: 75, estimated: false } },
+      { status: "timeout", usage: { inputTokens: 200, outputTokens: 50, totalTokens: 250, estimated: false } },
+    ]);
+    const abZero = await runner({ role: "paladin", step: "paladin-1" });
+    assert.equal(abZero.status, "aborted");
+    assert.equal(recorded.length, 0);
+
+    const abNonZero = await runner({ role: "paladin", step: "paladin-1" });
+    assert.equal(abNonZero.status, "aborted");
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].usage.totalTokens, 75);
+
+    const timedOut = await runner({ role: "paladin", step: "paladin-1" });
+    assert.equal(timedOut.status, "timeout");
+    assert.equal(timedOut.usage.totalTokens, 250);
+    assert.equal(recorded.length, 2);
+    assert.equal(recorded[1].status, "timeout");
   });
 });

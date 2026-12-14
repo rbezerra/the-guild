@@ -1,3 +1,4 @@
+import { formatGold } from "../core/usage.mjs";
 import {
   OVERLAYS,
   PERSONAS,
@@ -382,8 +383,17 @@ export function createCliAnimator({
   let retryMax = null;
   let questMeta = null;
   let doctorStats = { passed: 0, failed: 0, current: 0, total: 0 };
+  let totalGold = 0;
+  let goldEstimated = false;
 
   let prevLineWidths = [];
+
+  function accumulateGold(usage) {
+    if (Number.isFinite(usage?.totalTokens) && usage.totalTokens > 0) {
+      totalGold += usage.totalTokens;
+      goldEstimated = goldEstimated || Boolean(usage.estimated);
+    }
+  }
 
   function buildClearSequence(activeCols) {
     if (prevLineWidths.length === 0) {
@@ -593,14 +603,38 @@ export function createCliAnimator({
         `${style(DIM, v)} ${style(spriteColor, spriteFrame[idx])} ${style(DIM, v)} ${rightRow} ${style(DIM, v)}`
     );
 
-    // Line 6: Bottom border + Ctrl+C hint
-    const hintText = clampVisibleWidth("Ctrl+C to interrupt", Math.max(0, cardWidth - 6));
-    const hintWidth = visibleWidth(hintText);
-    const botFill = Math.max(1, cardWidth - 5 - hintWidth);
-    const line6 =
-      style(DIM, `${bl}${h.repeat(botFill)} `) +
-      style(DIM, hintText) +
-      style(DIM, ` ${h}${br}`);
+    // Line 6: Bottom border + optional live Gold + Ctrl+C hint
+    let line6;
+    if (totalGold > 0) {
+      const rawGoldText = `Gold: ${formatGold(totalGold, {
+        compact: true,
+        estimated: goldEstimated,
+        suffix: "",
+      })}`;
+      const hintClamped = clampVisibleWidth(
+        "Ctrl+C to interrupt",
+        Math.max(0, cardWidth - 9)
+      );
+      const hintWidth = visibleWidth(hintClamped);
+      const goldBudget = Math.max(0, cardWidth - 9 - hintWidth);
+      const goldClamped = clampVisibleWidth(rawGoldText, goldBudget);
+      const goldWidth = visibleWidth(goldClamped);
+      const botFill = Math.max(1, cardWidth - 8 - goldWidth - hintWidth);
+      line6 =
+        style(DIM, `${bl}${h} `) +
+        style(AMBER, goldClamped) +
+        style(DIM, ` ${h.repeat(botFill)} `) +
+        style(DIM, hintClamped) +
+        style(DIM, ` ${h}${br}`);
+    } else {
+      const hintText = clampVisibleWidth("Ctrl+C to interrupt", Math.max(0, cardWidth - 6));
+      const hintWidth = visibleWidth(hintText);
+      const botFill = Math.max(1, cardWidth - 5 - hintWidth);
+      line6 =
+        style(DIM, `${bl}${h.repeat(botFill)} `) +
+        style(DIM, hintText) +
+        style(DIM, ` ${h}${br}`);
+    }
 
     return [line1, ...bodyLines, line6];
   }
@@ -629,9 +663,31 @@ export function createCliAnimator({
     const prefixPlain = `${badge} ${spin} `;
     const prefixW = visibleWidth(prefixPlain);
     const elapsedW = visibleWidth(elapsedStr);
+    const goldStr =
+      totalGold > 0
+        ? formatGold(totalGold, {
+            compact: true,
+            estimated: goldEstimated,
+            suffix: "",
+          })
+        : "";
+    const goldW = goldStr ? visibleWidth(goldStr) : 0;
 
     let line;
-    if (maxWidth >= prefixW + elapsedW + 4) {
+    if (goldStr && maxWidth >= prefixW + elapsedW + goldW + 14) {
+      const bodyBudget = maxWidth - prefixW - elapsedW - goldW - 2;
+      const bodyClamped = clampVisibleWidth(text, bodyBudget);
+      const gap = Math.max(
+        1,
+        maxWidth - prefixW - visibleWidth(bodyClamped) - goldW - 1 - elapsedW
+      );
+      line =
+        style(entity.ansiColor, `${badge} ${spin}`) +
+        ` ${bodyClamped}${" ".repeat(gap)}` +
+        style(AMBER, goldStr) +
+        " " +
+        style(DIM, elapsedStr);
+    } else if (maxWidth >= prefixW + elapsedW + 4) {
       const bodyBudget = maxWidth - prefixW - elapsedW - 1;
       const bodyClamped = clampVisibleWidth(text, bodyBudget);
       const gap = Math.max(1, maxWidth - prefixW - visibleWidth(bodyClamped) - elapsedW);
@@ -681,8 +737,16 @@ export function createCliAnimator({
       if (event.verdict) metaParts.push(sanitizeTerminalText(event.verdict));
       if (event.cached) {
         metaParts.push("cached");
-      } else if (durStr) {
-        metaParts.push(durStr);
+      } else {
+        const displayUsage = event.stepUsage ?? event.usage;
+        if (Number.isFinite(displayUsage?.totalTokens) && displayUsage.totalTokens > 0) {
+          metaParts.push(
+            formatGold(displayUsage.totalTokens, { estimated: Boolean(displayUsage.estimated) })
+          );
+        }
+        if (durStr) {
+          metaParts.push(durStr);
+        }
       }
       const meta = metaParts.length > 0 ? ` (${metaParts.join(", ")})` : "";
       return `  ${style(GREEN, icon)} ${personaObj.name} ${dash} ${mainText}${style(DIM, meta)}`;
@@ -693,6 +757,12 @@ export function createCliAnimator({
       const metaParts = [];
       if (event.exitCode !== undefined && event.exitCode !== null) {
         metaParts.push(`exit ${sanitizeTerminalText(String(event.exitCode))}`);
+      }
+      const displayUsage = event.stepUsage ?? event.usage;
+      if (Number.isFinite(displayUsage?.totalTokens) && displayUsage.totalTokens > 0) {
+        metaParts.push(
+          formatGold(displayUsage.totalTokens, { estimated: Boolean(displayUsage.estimated) })
+        );
       }
       if (durStr) {
         metaParts.push(durStr);
@@ -924,6 +994,11 @@ export function createCliAnimator({
         if (event.questMeta && typeof event.questMeta === "object") {
           questMeta = { ...(questMeta || {}), ...event.questMeta };
         }
+        const rawInitialGold = event.questMeta?.initialGold;
+        totalGold = Number.isFinite(rawInitialGold)
+          ? Math.max(0, Math.round(rawInitialGold))
+          : 0;
+        goldEstimated = Boolean(event.questMeta?.goldEstimated);
         if (event.stage) {
           stage = event.stage;
         }
@@ -1011,6 +1086,9 @@ export function createCliAnimator({
 
       case "step_progress":
       case "step_retry": {
+        if (event.type === "step_retry") {
+          accumulateGold(event.usage);
+        }
         if (event.type === "step_retry" && rateLimitWaitCount > 0) {
           rateLimitWaitCount = Math.max(0, rateLimitWaitCount - 1);
         }
@@ -1055,6 +1133,7 @@ export function createCliAnimator({
       }
 
       case "rate_limit_wait": {
+        accumulateGold(event.usage);
         activePersona = event.persona || activePersona || "guild";
         rateLimitWaitCount += 1;
         activeOverlay = "campfire";
@@ -1075,6 +1154,9 @@ export function createCliAnimator({
       }
 
       case "step_completed": {
+        if (!event.cached) {
+          accumulateGold(event.usage);
+        }
         if (rateLimitWaitCount > 0) {
           rateLimitWaitCount = Math.max(0, rateLimitWaitCount - 1);
           if (rateLimitWaitCount === 0 && activeOverlay === "campfire") {
@@ -1102,6 +1184,7 @@ export function createCliAnimator({
       }
 
       case "step_failed": {
+        accumulateGold(event.usage);
         if (rateLimitWaitCount > 0) {
           rateLimitWaitCount = Math.max(0, rateLimitWaitCount - 1);
           if (rateLimitWaitCount === 0 && activeOverlay === "campfire") {

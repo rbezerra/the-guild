@@ -6,6 +6,7 @@ import { resolveConfig } from "../config/manifest.mjs";
 import * as defaultGithub from "../core/github.mjs";
 import { safeNotify } from "../core/progress.mjs";
 import { findQuestDir, listQuests, readState } from "../core/store.mjs";
+import { formatGold, summarizeTokenUsage } from "../core/usage.mjs";
 import {
   abortQuest,
   approveSpec,
@@ -77,6 +78,37 @@ function formatDuration(createdAt, updatedAt) {
   return `${min}m ${remSec}s`;
 }
 
+const PERSONA_DISPLAY_NAMES = Object.freeze({
+  sage: "Sage",
+  goldfish: "Goldfish",
+  illusionist: "Illusionist",
+  artificer: "Artificer",
+  paladin: "Paladin",
+  bard: "Bard",
+  gauntlet: "Gauntlet",
+  guild: "Guild",
+});
+
+function formatPersonaName(personaId) {
+  const key = String(personaId ?? "").trim().toLowerCase();
+  if (Object.hasOwn(PERSONA_DISPLAY_NAMES, key)) {
+    return PERSONA_DISPLAY_NAMES[key];
+  }
+  return key ? key.charAt(0).toUpperCase() + key.slice(1) : "Guild";
+}
+
+function formatIntCount(value) {
+  return formatGold(value, { suffix: "" });
+}
+
+function printGoldSpentSummary(state, stdout) {
+  const totals = state?.tokenUsage?.totals;
+  if (Number.isFinite(totals?.totalTokens) && totals.totalTokens > 0) {
+    const estimated = (totals.calls ?? 0) > 0 && (totals.estimatedCalls ?? 0) > 0;
+    stdout.write(`Gold spent: ${formatGold(totals.totalTokens, { estimated })}\n`);
+  }
+}
+
 function printQuestList(quests, stdout) {
   if (quests.length === 0) {
     stdout.write("No quests found.\n");
@@ -84,7 +116,11 @@ function printQuestList(quests, stdout) {
   }
   stdout.write("Quests:\n");
   for (const q of quests) {
-    stdout.write(`- ${q.questId} | ${q.repoSlug} | ${q.state} | ${q.updatedAt}\n`);
+    const goldSuffix =
+      Number.isFinite(q.totalGold) && q.totalGold > 0
+        ? ` | ${formatGold(q.totalGold, { compact: true, estimated: Boolean(q.goldEstimated) })}`
+        : "";
+    stdout.write(`- ${q.questId} | ${q.repoSlug} | ${q.state} | ${q.updatedAt}${goldSuffix}\n`);
   }
 }
 
@@ -118,6 +154,52 @@ function printQuestDetail(questDir, state, stdout) {
     );
   }
   stdout.write(`Elapsed: ${elapsed}\n`);
+  const goldSummary = summarizeTokenUsage(state.tokenUsage);
+  const { totals: goldTotals } = goldSummary;
+  if (goldTotals.calls === 0 && goldTotals.totalTokens === 0) {
+    stdout.write("Gold (Tokens): 0 gold (not recorded)\n");
+  } else {
+    const compParts = [
+      `in=${formatIntCount(goldTotals.inputTokens)}`,
+      `out=${formatIntCount(goldTotals.outputTokens)}`,
+      `think=${formatIntCount(goldTotals.thinkingTokens)}`,
+      `cache=${formatIntCount(goldTotals.cacheReadTokens)}`,
+      `calls=${goldTotals.calls}`,
+    ];
+    if (goldTotals.unmeasuredCalls > 0) {
+      compParts.push(`unmeasured=${goldTotals.unmeasuredCalls}`);
+    }
+    stdout.write(
+      `Gold (Tokens): ${formatGold(goldTotals.totalTokens, { estimated: goldSummary.estimated })} (${compParts.join(", ")})\n`
+    );
+    if (goldSummary.bottleneckPersona) {
+      const bp = goldSummary.bottleneckPersona;
+      if (goldSummary.bottleneckTask) {
+        const bt = goldSummary.bottleneckTask;
+        const btPersona = goldSummary.personas.find((p) => p.persona === bt.persona);
+        const btTask = btPersona?.tasks?.find((t) => t.task === bt.task);
+        const btEstimated = btTask ? Boolean(btTask.estimated) : goldSummary.estimated;
+        stdout.write(
+          `  Bottleneck: ${formatPersonaName(bp.persona)} (${bp.sharePct.toFixed(1)}%) -> ${bt.task} (${formatGold(bt.totalTokens, { estimated: btEstimated })})\n`
+        );
+      } else {
+        stdout.write(
+          `  Bottleneck: ${formatPersonaName(bp.persona)} (${bp.sharePct.toFixed(1)}%)\n`
+        );
+      }
+    }
+    for (const p of goldSummary.personas) {
+      const callLabel = p.calls === 1 ? "1 call" : `${p.calls} calls`;
+      const taskItems = p.tasks.map((t) => {
+        const taskVal = formatGold(t.totalTokens, { estimated: t.estimated, suffix: "" });
+        return `${t.task}: ${taskVal}`;
+      });
+      const tasksPart = taskItems.length > 0 ? ` [${taskItems.join(" | ")}]` : "";
+      stdout.write(
+        `  - ${formatPersonaName(p.persona)}: ${formatGold(p.totalTokens, { estimated: p.estimated })} (${p.sharePct.toFixed(1)}%, ${callLabel})${tasksPart}\n`
+      );
+    }
+  }
   if (state.pr?.url) {
     stdout.write(`PR: #${state.pr.number} (${state.pr.state}) ${state.pr.url}\n`);
   }
@@ -316,6 +398,7 @@ export async function runQuestCommand({
       } else {
         stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
       }
+      printGoldSpentSummary(res.state, stdout);
       return { exitCode: mapStateToExitCode(res.state.state), result: res };
     } finally {
       cleanup();
@@ -366,6 +449,7 @@ export async function runQuestCommand({
       } else {
         stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
       }
+      printGoldSpentSummary(res.state, stdout);
       return { exitCode: mapStateToExitCode(res.state.state), result: res };
     } finally {
       cleanup();
@@ -414,6 +498,7 @@ export async function runQuestCommand({
       } else {
         stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
       }
+      printGoldSpentSummary(res.state, stdout);
       return { exitCode: mapStateToExitCode(res.state.state), result: res };
     } finally {
       cleanup();
@@ -469,6 +554,7 @@ export async function runQuestCommand({
       } else {
         stderr.write(`Quest ${res.questId} halted in ${res.state.state}: ${res.reason}\n`);
       }
+      printGoldSpentSummary(res.state, stdout);
       return { exitCode: mapStateToExitCode(res.state.state), result: res };
     } finally {
       cleanup();

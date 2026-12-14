@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { normalizeUsage } from "../core/usage.mjs";
 
 let scenarioQueue = [];
 let loadedScenarioFile = false;
@@ -215,17 +216,22 @@ export function createMockAdapter(localConfig = {}) {
           durationMs: 1,
           resultText: defaultText,
           ...(defaultStructured !== undefined ? { structuredOutput: defaultStructured } : {}),
-          usage: { inputTokens: 100, outputTokens: 50, estimated: true },
+          usage: normalizeUsage({ inputTokens: 100, outputTokens: 50 }, { defaultEstimated: true }),
         };
       }
 
       if (step.status === "aborted") {
+        const abortedUsage =
+          Object.hasOwn(step, "usage") && step.usage !== null && step.usage !== undefined
+            ? normalizeUsage(step.usage, { defaultEstimated: true }) ?? undefined
+            : undefined;
         return {
           status: "aborted",
           exitCode: null,
           durationMs: step.durationMs ?? 0,
           resultText: "",
           error: step.error ?? "Invocation aborted by control plane",
+          ...(abortedUsage !== undefined ? { usage: abortedUsage } : {}),
         };
       }
 
@@ -257,12 +263,14 @@ export function createMockAdapter(localConfig = {}) {
         }
       }
 
-      const usage = step.usage
-        ? {
-            ...step.usage,
-            estimated: step.usage.estimated ?? true,
-          }
-        : { inputTokens: 100, outputTokens: 50, estimated: true };
+      let usage;
+      if (Object.hasOwn(step, "usage")) {
+        if (step.usage !== null && step.usage !== undefined) {
+          usage = normalizeUsage(step.usage, { defaultEstimated: true }) ?? undefined;
+        }
+      } else if (status === "ok") {
+        usage = normalizeUsage({ inputTokens: 100, outputTokens: 50 }, { defaultEstimated: true });
+      }
 
       return {
         status,
@@ -271,7 +279,7 @@ export function createMockAdapter(localConfig = {}) {
         resultText,
         ...(step.error !== undefined ? { error: step.error } : {}),
         ...(structuredOutput !== undefined ? { structuredOutput } : {}),
-        usage,
+        ...(usage !== undefined ? { usage } : {}),
       };
     },
   };

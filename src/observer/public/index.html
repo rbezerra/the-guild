@@ -117,6 +117,7 @@
             <span id="meta-repo" class="meta-chip"></span>
             <span id="meta-branch" class="meta-chip"></span>
             <span id="meta-adapter" class="meta-chip hidden"></span>
+            <span id="meta-gold" class="meta-chip meta-chip-gold hidden"></span>
             <span id="badge-cli-live" class="badge badge-live hidden" title="Active CLI process holds .proc.lock">&#9679; CLI LIVE</span>
             <span id="badge-stale-lock" class="badge badge-stale hidden" title="A previous CLI process exited unexpectedly. Observer is read-only and does not touch .proc.lock.">! STALE LOCK</span>
             <span id="badge-checkout-lease" class="badge badge-lease hidden" title="Quest currently owns active-checkout.json">CHECKOUT</span>
@@ -211,6 +212,21 @@
           </div>
         </section>
 
+        <section id="gold-ledger-panel" class="panel gold-ledger-panel" aria-labelledby="gold-ledger-heading">
+          <div class="gold-ledger-header">
+            <div class="gold-ledger-title-group">
+              <h2 id="gold-ledger-heading" class="section-heading">GOLD LEDGER &middot; TOKEN BOTTLENECKS</h2>
+              <span id="gold-total-pill" class="badge badge-gold hidden"></span>
+              <span id="gold-calls-pill" class="count-pill hidden"></span>
+              <span id="gold-replay-badge" class="badge badge-replay hidden">REPLAY</span>
+            </div>
+            <div id="gold-breakdown-strip" class="gold-breakdown-strip muted-mono hidden"></div>
+          </div>
+          <div id="gold-bottleneck-callout" class="gold-bottleneck-callout hidden"></div>
+          <div id="gold-ledger-empty" class="empty-inline hidden"></div>
+          <div id="gold-persona-list" class="gold-persona-list"></div>
+        </section>
+
         <section class="lower-region" aria-label="Chronicle and Artifacts">
           <div class="mobile-tabs" role="tablist" aria-label="Quest detail panels">
             <button type="button" id="tab-btn-chronicle" class="tab-btn tab-active" role="tab" aria-selected="true" aria-controls="panel-chronicle">
@@ -238,6 +254,7 @@
                     <option value="artificer">Artificer</option>
                     <option value="gauntlet">Gauntlet</option>
                     <option value="paladin">Paladin</option>
+                    <option value="bard">Bard</option>
                     <option value="pr">PR / Terminal</option>
                   </select>
                   <button type="button" id="follow-tail-btn" class="btn btn-sm btn-toggle" aria-pressed="true">Tail: ON</button>

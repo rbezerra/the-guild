@@ -661,4 +661,295 @@ describe("CliAnimator lifecycle, frame progression, resize, and cursor hygiene",
     assert.ok(visibleWidth(getFlavorCopy({ persona: "artificer", step: "artificer-plan-1" })) <= 40);
     assert.ok(visibleWidth(getFlavorCopy({ persona: "artificer", step: "artificer-a1-w2-task-a" })) <= 40);
   });
+
+  it("seeds initialGold passively on quest_init, accumulates live Gold without double-counting, and renders stepUsage on milestones", () => {
+    const stream = createMockTtyStream({ isTTY: true, columns: 84 });
+    const timers = createFakeTimers();
+    let now = 20_000;
+
+    const animator = createCliAnimator({
+      stream,
+      env: { WT_SESSION: "1" },
+      platform: "win32",
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+      nowFn: () => now,
+    });
+
+    // quest_init seeds initialGold passively (0 bytes, 0 timers)
+    animator.handleProgress({
+      type: "quest_init",
+      persona: "guild",
+      stage: "ANALYZING",
+      questMeta: {
+        questId: "q-18",
+        issueNumber: 18,
+        issueTitle: "Include token counting (as gold)",
+        initialGold: 1000,
+        goldEstimated: false,
+      },
+    });
+    assert.equal(stream.chunks.length, 0);
+    assert.equal(timers.createdCount, 0);
+
+    // step_started renders seeded Gold on Line 6
+    animator.handleProgress({
+      type: "step_started",
+      persona: "sage",
+      stage: "ANALYZING",
+      step: "sage-draft",
+      label: "Drafting spec.draft.md",
+    });
+    const initialFrame = stripAnsi(stream.allOutput());
+    assert.ok(initialFrame.includes("Gold: 1.0k"), `Expected seeded Gold: 1.0k in:\n${initialFrame}`);
+    assert.equal(initialFrame.includes("Gold: ~"), false);
+
+    // rate_limit_wait with burned tokens increments totalGold immediately (+200 => 1200)
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "rate_limit_wait",
+      persona: "sage",
+      step: "sage-draft",
+      retryAttempt: 1,
+      retryMax: 3,
+      delayMs: 5000,
+      usage: { totalTokens: 200, estimated: false },
+    });
+    assert.ok(stripAnsi(stream.allOutput()).includes("Gold: 1.2k"));
+
+    // step_retry increments totalGold (+300 => 1500)
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_retry",
+      persona: "sage",
+      step: "sage-draft",
+      retryAttempt: 1,
+      retryMax: 3,
+      usage: { totalTokens: 300, estimated: false },
+    });
+    assert.ok(stripAnsi(stream.allOutput()).includes("Gold: 1.5k"));
+
+    // step_progress does not increment totalGold
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_progress",
+      persona: "sage",
+      step: "sage-draft",
+      detail: "Validating output",
+      usage: { totalTokens: 9999, estimated: false },
+    });
+    assert.ok(stripAnsi(stream.allOutput()).includes("Gold: 1.5k"));
+
+    // step_completed displays stepUsage on milestone line, but increments totalGold ONLY by single-invocation usage (+500 => 2000)
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_completed",
+      persona: "sage",
+      stage: "ANALYZING",
+      step: "sage-draft",
+      label: "Drafted spec.draft.md",
+      durationMs: 4200,
+      usage: { totalTokens: 500, estimated: false },
+      stepUsage: { totalTokens: 800, estimated: false },
+      keepActive: true,
+    });
+    const completedOut = stripAnsi(stream.allOutput());
+    assert.ok(
+      completedOut.includes("✓ Sage — Drafted spec.draft.md (800 gold, 4.2s)"),
+      `Expected stepUsage before duration in:\n${completedOut}`
+    );
+    assert.ok(
+      completedOut.includes("Gold: 2.0k"),
+      `Expected single-invocation delta (2.0k, not 2.3k) in:\n${completedOut}`
+    );
+
+    // Cached step_completed neither adds Gold nor prints Gold on milestone
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_completed",
+      persona: "goldfish",
+      stage: "ANALYZING",
+      step: "goldfish-design",
+      label: "lens 1/1: design",
+      cached: true,
+      usage: { totalTokens: 5000, estimated: false },
+      keepActive: true,
+    });
+    const cachedOut = stripAnsi(stream.allOutput());
+    assert.ok(cachedOut.includes("✓ Goldfish — lens 1/1: design (cached)"));
+    assert.equal(cachedOut.includes("5,000 gold"), false);
+    assert.ok(cachedOut.includes("Gold: 2.0k"));
+
+    // Rollup step_completed without usage leaves totalGold untouched
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_completed",
+      persona: "artificer",
+      stage: "IMPLEMENTING",
+      step: "artificer-a1-w1",
+      label: "Wave 1/1 checkpointed",
+      durationMs: 1200,
+      keepActive: true,
+    });
+    const rollupOut = stripAnsi(stream.allOutput());
+    assert.ok(rollupOut.includes("✓ Artificer — Wave 1/1 checkpointed (1.2s)"));
+    assert.ok(rollupOut.includes("Gold: 2.0k"));
+
+    // step_failed with estimated usage flips goldEstimated -> true, increments by usage (+400 => 2400), and renders stepUsage on milestone
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_failed",
+      persona: "artificer",
+      stage: "IMPLEMENTING",
+      step: "artificer-plan-1",
+      label: "artificer-plan-1",
+      durationMs: 3100,
+      usage: { totalTokens: 400, estimated: true },
+      stepUsage: { totalTokens: 620, estimated: true },
+      keepActive: true,
+    });
+    const failedOut = stripAnsi(stream.allOutput());
+    assert.ok(
+      failedOut.includes("✗ Artificer — artificer-plan-1 failed (~620 gold, 3.1s)"),
+      `Expected estimated stepUsage on failed milestone in:\n${failedOut}`
+    );
+    assert.ok(
+      failedOut.includes("Gold: ~2.4k"),
+      `Expected estimated cumulative Gold ~2.4k in:\n${failedOut}`
+    );
+
+    // step_failed without stepUsage falls back to event.usage
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_failed",
+      persona: "paladin",
+      stage: "PALADIN",
+      step: "paladin-1",
+      label: "paladin-1",
+      durationMs: 1500,
+      usage: { totalTokens: 600, estimated: false },
+    });
+    const failedFallbackOut = stripAnsi(stream.allOutput());
+    assert.ok(failedFallbackOut.includes("✗ Paladin — paladin-1 failed (600 gold, 1.5s)"));
+    assert.ok(failedFallbackOut.includes("Gold: ~3.0k"));
+
+    animator.stop();
+  });
+
+  it("enforces Line 6 Gold width at columns=64 under NO_COLOR=1 and legacy win32 ASCII, and adapts compact mode Gold by width", () => {
+    // 1. Legacy Win32 conhost + NO_COLOR=1 at columns === 64 (cardWidth === 63)
+    const winStream = createMockTtyStream({ isTTY: true, columns: 64 });
+    const winTimers = createFakeTimers();
+    const winAnimator = createCliAnimator({
+      stream: winStream,
+      env: { NO_COLOR: "1" },
+      platform: "win32",
+      setIntervalFn: winTimers.setIntervalFn,
+      clearIntervalFn: winTimers.clearIntervalFn,
+    });
+
+    winAnimator.handleProgress({
+      type: "quest_init",
+      stage: "IMPLEMENTING",
+      questMeta: {
+        questId: "q-18",
+        issueNumber: 18,
+        issueTitle: "Include token counting",
+        initialGold: 20100,
+        goldEstimated: true,
+      },
+    });
+    winAnimator.handleProgress({
+      type: "step_started",
+      persona: "artificer",
+      stage: "IMPLEMENTING",
+      step: "artificer-1",
+      label: "Forging wave 1/2",
+    });
+
+    const winRaw = winStream.allOutput();
+    assert.equal(/\x1b\[[0-9;]*m/.test(winRaw), false, "NO_COLOR=1 must emit zero SGR color codes");
+    const winLines = stripAnsi(winRaw).split("\n");
+    assert.equal(winLines.length, 6);
+    for (const line of winLines) {
+      assert.ok(
+        visibleWidth(line) <= 63,
+        `ASCII line exceeded cardWidth 63: width=${visibleWidth(line)} line=${JSON.stringify(line)}`
+      );
+    }
+    const line6Ascii = winLines[5];
+    assert.ok(line6Ascii.startsWith("+- Gold: ~20.1k "));
+    assert.ok(line6Ascii.endsWith(" Ctrl+C to interrupt -+"));
+    assert.equal(visibleWidth(line6Ascii), 63);
+    winAnimator.stop();
+
+    // 2. Unicode card at columns === 64 with extreme token count stays within cardWidth === 63
+    const uniStream = createMockTtyStream({ isTTY: true, columns: 64 });
+    const uniTimers = createFakeTimers();
+    const uniAnimator = createCliAnimator({
+      stream: uniStream,
+      env: { WT_SESSION: "1" },
+      platform: "win32",
+      setIntervalFn: uniTimers.setIntervalFn,
+      clearIntervalFn: uniTimers.clearIntervalFn,
+    });
+    uniAnimator.handleProgress({
+      type: "quest_init",
+      stage: "IMPLEMENTING",
+      questMeta: { questId: "q-18", initialGold: 12_400 },
+    });
+    uniAnimator.handleProgress({
+      type: "step_started",
+      persona: "artificer",
+      stage: "IMPLEMENTING",
+      step: "artificer-1",
+      label: "Forging",
+    });
+    const uniLines = stripAnsi(uniStream.allOutput()).split("\n");
+    assert.equal(uniLines.length, 6);
+    assert.ok(uniLines[5].startsWith("└─ Gold: 12.4k "));
+    assert.ok(uniLines[5].endsWith(" Ctrl+C to interrupt ─┘"));
+    assert.ok(visibleWidth(uniLines[5]) <= 63);
+    uniAnimator.stop();
+
+    // 3. Compact mode (columns < 64): shows Gold when maxWidth >= prefixW + elapsedW + goldW + 14
+    const wideCompactStream = createMockTtyStream({ isTTY: true, columns: 52 });
+    const wideCompactTimers = createFakeTimers();
+    let now = 100_000;
+    const wideCompactAnimator = createCliAnimator({
+      stream: wideCompactStream,
+      env: { WT_SESSION: "1", NO_COLOR: "1" },
+      platform: "win32",
+      setIntervalFn: wideCompactTimers.setIntervalFn,
+      clearIntervalFn: wideCompactTimers.clearIntervalFn,
+      nowFn: () => now,
+    });
+    wideCompactAnimator.handleProgress({
+      type: "quest_init",
+      stage: "IMPLEMENTING",
+      questMeta: { questId: "q-18", initialGold: 20100 },
+    });
+    wideCompactAnimator.handleProgress({
+      type: "step_started",
+      persona: "artificer",
+      stage: "IMPLEMENTING",
+      step: "artificer-1",
+      label: "Forging wave 1/2",
+    });
+    const wideCompactLine = stripAnsi(wideCompactStream.allOutput());
+    assert.ok(wideCompactLine.includes("20.1k 00:00"), `Expected compact Gold next to elapsed in ${JSON.stringify(wideCompactLine)}`);
+    assert.ok(visibleWidth(wideCompactLine) <= 51);
+    assert.equal(/\x1b\[[0-9;]*m/.test(wideCompactStream.allOutput()), false);
+
+    // Shrink to narrow compact width (columns = 32 -> maxWidth = 31 < 9 + 5 + 5 + 14 = 33) -> omits Gold
+    wideCompactStream.clearChunks();
+    wideCompactStream.columns = 32;
+    wideCompactStream.emit("resize");
+    const narrowRaw = wideCompactStream.allOutput();
+    const narrowCompactLine = stripAnsi(narrowRaw.slice(narrowRaw.indexOf("\x1b[0J") + 4));
+    assert.equal(narrowCompactLine.includes("20.1k"), false, "Narrow compact line must omit Gold");
+    assert.ok(narrowCompactLine.includes("00:00"));
+    assert.ok(visibleWidth(narrowCompactLine) <= 31);
+    wideCompactAnimator.stop();
+  });
 });

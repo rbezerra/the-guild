@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { normalizeUsage } from "../core/usage.mjs";
 
 const DEFAULT_VERSION_TIMEOUT_MS = 10_000;
 const DEFAULT_USAGE_TIMEOUT_MS = 15_000;
@@ -237,22 +238,7 @@ export function parseAgyJsonEnvelope(stdoutText, { expectStructured = false } = 
   }
 
   const resultText = typeof envelope.response === "string" ? envelope.response : "";
-  const rawUsage = envelope.usage;
-  const usage =
-    rawUsage && typeof rawUsage === "object" && !Array.isArray(rawUsage)
-      ? {
-          ...(typeof rawUsage.input_tokens === "number"
-            ? { inputTokens: rawUsage.input_tokens }
-            : {}),
-          ...(typeof rawUsage.output_tokens === "number"
-            ? { outputTokens: rawUsage.output_tokens }
-            : {}),
-          ...(typeof rawUsage.cost_usd === "number"
-            ? { costUsd: rawUsage.cost_usd }
-            : {}),
-          estimated: false,
-        }
-      : undefined;
+  const usage = normalizeUsage(envelope.usage, { defaultEstimated: false }) ?? undefined;
 
   if (!expectStructured) {
     return {

@@ -103,7 +103,7 @@ function formatPrInfo(pr) {
  *
  * @param {object} params
  * @returns {Promise<
- *   | { ok: true, draftPath: string, relPath: string }
+ *   | { ok: true, draftPath: string, relPath: string, usage: object | null, questTotalGold: number }
  *   | { ok: false, pauseOrBlock: "PAUSED_QUOTA" | "BLOCKED_DM", reason: string }
  * >}
  */
@@ -115,6 +115,7 @@ export async function runBard({
   lang = "pt-BR",
   invokeAdapter,
   secretValues = [],
+  recordEvent = null,
   onProgress = null,
 }) {
   if (!state || !ALLOWED_BARD_STATES.has(state.state)) {
@@ -141,14 +142,19 @@ export async function runBard({
     throw new TypeError("runBard requires an invokeAdapter callback.");
   }
 
+  const emitEvent = typeof recordEvent === "function"
+    ? async (event) => recordEvent(event)
+    : null;
+
   const startMs = Date.now();
+  const stepId = `bard-${lang}`;
   const relPath = `drafts/article-${lang}.md`;
   safeNotify(
     onProgress,
     {
       type: "step_started",
       persona: "bard",
-      step: `bard-${lang}`,
+      step: stepId,
       label: "Drafting chronicle article",
       detail: `lang: ${lang} (${relPath})`,
     },
@@ -205,20 +211,40 @@ export async function runBard({
       cwd: questDir,
       permissionMode: "read_only",
       timeoutMs,
-      step: `bard-${lang}`,
+      stage: state.state,
+      step: stepId,
     });
   } catch (err) {
     const reason = `Bard adapter threw an error: ${err?.message || String(err)}`;
+    const durationMs = Date.now() - startMs;
+    if (emitEvent) {
+      await emitEvent({
+        questId: state.questId,
+        eventType: "invocation_failed",
+        fromState: state.state,
+        toState: state.state,
+        stage: state.state,
+        actor: "bard",
+        adapter: state.adapter ?? null,
+        step: stepId,
+        lang,
+        status: "crash",
+        model: null,
+        effort: null,
+        durationMs,
+        summary: reason,
+      });
+    }
     safeNotify(
       onProgress,
       {
         type: "step_failed",
         persona: "bard",
-        step: `bard-${lang}`,
+        step: stepId,
         label: `Chronicle (${lang})`,
         detail: lang,
         summary: reason,
-        durationMs: Date.now() - startMs,
+        durationMs,
       },
       secretValues
     );
@@ -229,19 +255,44 @@ export async function runBard({
     };
   }
 
+  const singleUsage = adapterRes?.usage;
+  const model = adapterRes?.resolvedModel ?? null;
+  const effort = adapterRes?.resolvedEffort ?? null;
+
   if (!adapterRes || adapterRes.status !== "ok") {
     const status = adapterRes?.status ?? "crash";
     const reason = `Bard failed with adapter status "${status}"${adapterRes?.error ? `: ${adapterRes.error}` : ""}`;
+    const durationMs = adapterRes?.durationMs ?? Date.now() - startMs;
+    if (emitEvent) {
+      await emitEvent({
+        questId: state.questId,
+        eventType: "invocation_failed",
+        fromState: state.state,
+        toState: state.state,
+        stage: state.state,
+        actor: "bard",
+        adapter: state.adapter ?? null,
+        step: stepId,
+        lang,
+        status,
+        model,
+        effort,
+        durationMs,
+        ...(singleUsage ? { usage: singleUsage } : {}),
+        summary: reason,
+      });
+    }
     safeNotify(
       onProgress,
       {
         type: "step_failed",
         persona: "bard",
-        step: `bard-${lang}`,
+        step: stepId,
         label: `Chronicle (${lang})`,
         detail: lang,
         summary: reason,
-        durationMs: adapterRes?.durationMs ?? Date.now() - startMs,
+        durationMs,
+        ...(singleUsage ? { usage: singleUsage } : {}),
       },
       secretValues
     );
@@ -255,16 +306,37 @@ export async function runBard({
   const validation = validateMarkdownArtifact(adapterRes.resultText);
   if (!validation.ok) {
     const reason = `Bard output failed Markdown validation: ${validation.errors.join("; ")}`;
+    const durationMs = adapterRes.durationMs ?? Date.now() - startMs;
+    if (emitEvent) {
+      await emitEvent({
+        questId: state.questId,
+        eventType: "invocation_failed",
+        fromState: state.state,
+        toState: state.state,
+        stage: state.state,
+        actor: "bard",
+        adapter: state.adapter ?? null,
+        step: stepId,
+        lang,
+        status: "invalid_markdown",
+        model,
+        effort,
+        durationMs,
+        ...(singleUsage ? { usage: singleUsage } : {}),
+        summary: reason,
+      });
+    }
     safeNotify(
       onProgress,
       {
         type: "step_failed",
         persona: "bard",
-        step: `bard-${lang}`,
+        step: stepId,
         label: `Chronicle (${lang})`,
         detail: lang,
         summary: reason,
-        durationMs: adapterRes.durationMs ?? Date.now() - startMs,
+        durationMs,
+        ...(singleUsage ? { usage: singleUsage } : {}),
       },
       secretValues
     );
@@ -277,16 +349,38 @@ export async function runBard({
 
   const cleanDraft = redact(validation.markdown, secretValues);
   const written = writeArtifact(questDir, relPath, cleanDraft);
+  const durationMs = adapterRes.durationMs ?? Date.now() - startMs;
+
+  if (emitEvent) {
+    await emitEvent({
+      questId: state.questId,
+      eventType: "bard_completed",
+      fromState: state.state,
+      toState: state.state,
+      actor: "bard",
+      adapter: state.adapter ?? null,
+      step: stepId,
+      lang,
+      status: "ok",
+      model,
+      effort,
+      durationMs,
+      ...(singleUsage ? { usage: singleUsage } : {}),
+      summary: `Drafted ${written.path}`,
+      artifactRefs: [written.path],
+    });
+  }
 
   safeNotify(
     onProgress,
     {
       type: "step_completed",
       persona: "bard",
-      step: `bard-${lang}`,
+      step: stepId,
       label: `Drafted ${relPath}`,
       detail: lang,
-      durationMs: adapterRes.durationMs ?? Date.now() - startMs,
+      durationMs,
+      ...(singleUsage ? { usage: singleUsage } : {}),
     },
     secretValues
   );
@@ -295,5 +389,7 @@ export async function runBard({
     ok: true,
     draftPath: written.absPath,
     relPath: written.path,
+    usage: adapterRes.usage ?? null,
+    questTotalGold: state?.tokenUsage?.totals?.totalTokens ?? 0,
   };
 }

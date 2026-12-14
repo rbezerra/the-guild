@@ -11,9 +11,13 @@ import {
   writeArtifact,
   writeState,
 } from "../src/core/store.mjs";
+import { recordTokenUsageInState } from "../src/core/usage.mjs";
 import { DEFAULT_RETRY_LIMITS } from "../src/core/validators.mjs";
 import {
+  buildGoldLedger,
   buildQuestViewModel,
+  formatGoldCompact,
+  normalizeEventUsage,
   projectReplayViewModel,
   sanitizeHttpUrl,
   truncateText,
@@ -540,8 +544,10 @@ describe("observer/reader: redaction defense-in-depth, retry limits, and path-ja
       discovered.some((a) => a.relPath.includes("aborted-") || a.relPath === "state.json"),
       false
     );
-    // Ensure EVENT_TYPES includes the 4 new wave/worker chronicle events (22 total)
-    assert.equal(EVENT_TYPES.length, 22);
+    // Ensure EVENT_TYPES includes invocation_failed and bard_completed (24 total)
+    assert.equal(EVENT_TYPES.length, 24);
+    assert.ok(EVENT_TYPES.includes("invocation_failed"));
+    assert.ok(EVENT_TYPES.includes("bard_completed"));
   });
 
   it("allowlists wave artifacts with numeric (attempt, wave) sorting and blocks aborted wave dirs", () => {
@@ -885,5 +891,417 @@ describe("observer/viewmodel: shared RPG ViewModel & Replay projector", () => {
     const atAttemptDone = projectReplayViewModel({ baseViewModel: baseVm, events, upToIndex: 9 });
     assert.equal(atAttemptDone.state, "GAUNTLET");
     assert.equal(atAttemptDone.party.artificer.badge, "attempt #1");
+  });
+});
+
+describe("observer/gold: listQuestsEnriched, Gold Ledger ViewModel, prototype safety, and Replay reconciliation", () => {
+  it("surfaces totalGold and goldEstimated in listQuestsEnriched for measured, estimated, and legacy quests", async () => {
+    const guildRoot = makeTempDir();
+
+    const measured = createSampleQuest(guildRoot, {
+      repoSlug: "the-guild",
+      issueNumber: 18,
+      questId: "the-guild-issue-18-measured",
+      now: new Date("2026-12-14T05:00:00.000Z"),
+    });
+    recordTokenUsageInState(measured.state, {
+      persona: "artificer",
+      task: "artificer-a1-w1-core",
+      durationMs: 12000,
+      usage: {
+        inputTokens: 8000,
+        outputTokens: 1200,
+        thinkingTokens: 200,
+        cacheReadTokens: 3000,
+        totalTokens: 12400,
+        estimated: false,
+      },
+    });
+    writeState(measured.questDir, measured.state);
+
+    const estimated = createSampleQuest(guildRoot, {
+      repoSlug: "the-guild",
+      issueNumber: 19,
+      questId: "the-guild-issue-19-estimated",
+      now: new Date("2026-12-14T04:00:00.000Z"),
+    });
+    recordTokenUsageInState(estimated.state, {
+      persona: "sage",
+      task: "sage-draft",
+      durationMs: 200,
+      usage: {
+        inputTokens: 100,
+        outputTokens: 50,
+        totalTokens: 150,
+        estimated: true,
+      },
+    });
+    writeState(estimated.questDir, estimated.state);
+
+    const legacy = createSampleQuest(guildRoot, {
+      repoSlug: "the-guild",
+      issueNumber: 20,
+      questId: "the-guild-issue-20-legacy",
+      now: new Date("2026-12-14T03:00:00.000Z"),
+    });
+    delete legacy.state.tokenUsage;
+    writeState(legacy.questDir, legacy.state);
+
+    const listed = await listQuestsEnriched(guildRoot);
+    assert.equal(listed.length, 3);
+
+    const byId = new Map(listed.map((q) => [q.questId, q]));
+    assert.equal(byId.get("the-guild-issue-18-measured").totalGold, 12400);
+    assert.equal(byId.get("the-guild-issue-18-measured").goldEstimated, false);
+
+    assert.equal(byId.get("the-guild-issue-19-estimated").totalGold, 150);
+    assert.equal(byId.get("the-guild-issue-19-estimated").goldEstimated, true);
+
+    assert.equal(byId.get("the-guild-issue-20-legacy").totalGold, 0);
+    assert.equal(byId.get("the-guild-issue-20-legacy").goldEstimated, false);
+  });
+
+  it("normalizes usage, formats compact Gold, and computes Gold Ledger with legacy fallback and prototype-safe keys", () => {
+    // normalizeEventUsage edge cases
+    assert.equal(normalizeEventUsage(null), null);
+    assert.equal(normalizeEventUsage([]), null);
+    assert.equal(normalizeEventUsage({}), null);
+    assert.deepEqual(
+      normalizeEventUsage({
+        input_tokens: 1200,
+        output_tokens: 350,
+        thinking_tokens: 100,
+        cache_read_tokens: 800,
+        total_tokens: 2450,
+      }),
+      {
+        inputTokens: 1200,
+        outputTokens: 350,
+        thinkingTokens: 100,
+        cacheReadTokens: 800,
+        totalTokens: 2450,
+        estimated: false,
+      }
+    );
+    // Placeholder total_tokens: 0 with positive components falls back to componentSum
+    assert.equal(
+      normalizeEventUsage({ input_tokens: 400, output_tokens: 100, total_tokens: 0 }).totalTokens,
+      500
+    );
+
+    // formatGoldCompact
+    assert.equal(formatGoldCompact(0), "0g");
+    assert.equal(formatGoldCompact(850), "850g");
+    assert.equal(formatGoldCompact(12400), "12.4k g");
+    assert.equal(formatGoldCompact(1250000), "1.25M g");
+    assert.equal(formatGoldCompact(150, { estimated: true }), "~150g");
+    assert.equal(formatGoldCompact(12400, { estimated: true }), "~12.4k g");
+
+    // State-backed Gold Ledger + party enrichment
+    const state = createInitialState({
+      questId: "q-gold",
+      repoSlug: "the-guild",
+      adapter: "agy",
+      paladinEnabled: true,
+      illusionistEnabled: false,
+      lenses: ["zoom-out", "design"],
+      baseBranch: "main",
+      branchName: "feat/gold",
+      issueSnapshot: { number: 18, title: "Gold", body: "", labels: [], state: "OPEN", url: "" },
+    });
+    state.state = "COMPLETED";
+    recordTokenUsageInState(state, {
+      persona: "sage",
+      task: "sage-draft",
+      durationMs: 4200,
+      usage: { inputTokens: 4000, outputTokens: 1000, thinkingTokens: 200, cacheReadTokens: 800, totalTokens: 6000, estimated: false },
+    });
+    recordTokenUsageInState(state, {
+      persona: "artificer",
+      task: "artificer-a1-w1-core",
+      durationMs: 18500,
+      usage: { inputTokens: 6000, outputTokens: 2000, thinkingTokens: 400, cacheReadTokens: 1600, totalTokens: 10000, estimated: false },
+    });
+    recordTokenUsageInState(state, {
+      persona: "artificer",
+      task: "artificer-plan-1",
+      durationMs: 3100,
+      usage: { inputTokens: 1500, outputTokens: 500, thinkingTokens: 0, cacheReadTokens: 2000, totalTokens: 4000, estimated: false },
+    });
+    recordTokenUsageInState(state, {
+      persona: "paladin",
+      task: "paladin-1",
+      durationMs: 1000,
+      usage: null, // unmeasured call
+    });
+
+    const vm = buildQuestViewModel({ state });
+    assert.equal(vm.gold.total, 20000);
+    assert.equal(vm.gold.inputTokens, 11500);
+    assert.equal(vm.gold.outputTokens, 3500);
+    assert.equal(vm.gold.thinkingTokens, 600);
+    assert.equal(vm.gold.cacheReadTokens, 4400);
+    assert.equal(vm.gold.calls, 4);
+    assert.equal(vm.gold.unmeasuredCalls, 1);
+    assert.equal(vm.gold.estimated, false);
+    assert.equal(vm.gold.bottleneckPersona, "artificer");
+    assert.deepEqual(vm.gold.bottleneckTask, {
+      persona: "artificer",
+      task: "artificer-a1-w1-core",
+      totalTokens: 10000,
+      sharePct: 50,
+    });
+    assert.equal(vm.gold.personas[0].id, "artificer");
+    assert.equal(vm.gold.personas[0].sharePct, 70);
+    assert.equal(vm.gold.personas[0].isBottleneck, true);
+    assert.deepEqual(
+      vm.gold.personas[0].tasks.map((t) => t.task),
+      ["artificer-a1-w1-core", "artificer-plan-1"]
+    );
+
+    // Party cards enriched with gold
+    assert.equal(vm.party.artificer.gold.totalTokens, 14000);
+    assert.equal(vm.party.artificer.gold.sharePct, 70);
+    assert.equal(vm.party.artificer.gold.isBottleneck, true);
+    assert.equal(vm.party.sage.gold.totalTokens, 6000);
+    assert.equal(vm.party.sage.gold.sharePct, 30);
+    assert.equal(vm.party.sage.gold.isBottleneck, false);
+    assert.equal(vm.party.gauntlet.gold.totalTokens, 0);
+    assert.equal(vm.party.gauntlet.gold.calls, 0);
+
+    // Legacy fallback: state has no tokenUsage -> aggregates from leaf events
+    const legacyEvents = [
+      {
+        seq: 1,
+        eventType: "substep_completed",
+        actor: "sage",
+        step: "sage-draft",
+        durationMs: 1200,
+        usage: { inputTokens: 800, outputTokens: 200, totalTokens: 1000, estimated: true },
+      },
+      {
+        seq: 2,
+        eventType: "worker_completed",
+        actor: "artificer",
+        step: "__proto__",
+        durationMs: 3000,
+        usage: { inputTokens: 1500, outputTokens: 500, totalTokens: 2000, estimated: false },
+      },
+      {
+        seq: 3,
+        eventType: "worker_completed",
+        actor: "artificer",
+        step: "constructor",
+        durationMs: 1000,
+        usage: { inputTokens: 300, outputTokens: 200, totalTokens: 500, estimated: false },
+      },
+      {
+        seq: 4,
+        eventType: "worker_completed",
+        actor: "artificer",
+        step: "toString",
+        durationMs: 500,
+        usage: { inputTokens: 200, outputTokens: 100, totalTokens: 300, estimated: false },
+      },
+    ];
+
+    const fallbackVm = buildQuestViewModel({
+      state: { questId: "q-legacy-events", repoSlug: "the-guild", state: "IMPLEMENTING" },
+      events: legacyEvents,
+    });
+    assert.equal(fallbackVm.gold.total, 3800);
+    assert.equal(fallbackVm.gold.calls, 4);
+    assert.equal(fallbackVm.gold.estimated, true);
+    assert.equal(fallbackVm.gold.bottleneckPersona, "artificer");
+    assert.equal(fallbackVm.gold.bottleneckTask.task, "__proto__");
+    assert.deepEqual(
+      fallbackVm.gold.personas[0].tasks.map((t) => t.task),
+      ["__proto__", "constructor", "toString"]
+    );
+    assert.equal(Object.prototype.totalTokens, undefined, "Must never pollute Object.prototype");
+
+    // Prototype-key safety on state.tokenUsage.byPersona[p].tasks directly
+    const protoState = { questId: "q-proto", repoSlug: "the-guild", state: "COMPLETED" };
+    recordTokenUsageInState(protoState, {
+      persona: "artificer",
+      task: "__proto__",
+      usage: { inputTokens: 500, outputTokens: 100, totalTokens: 600, estimated: false },
+    });
+    recordTokenUsageInState(protoState, {
+      persona: "artificer",
+      task: "constructor",
+      usage: { inputTokens: 200, outputTokens: 100, totalTokens: 300, estimated: false },
+    });
+    const protoLedger = buildGoldLedger(protoState, []);
+    assert.equal(protoLedger.total, 900);
+    assert.deepEqual(
+      protoLedger.personas[0].tasks.map((t) => t.task),
+      ["__proto__", "constructor"]
+    );
+
+    // Completely empty legacy quest (no tokenUsage, no event usage)
+    const emptyLegacyVm = buildQuestViewModel({
+      state: { questId: "q-empty-legacy", repoSlug: "the-guild", state: "COMPLETED" },
+      events: [{ seq: 1, eventType: "quest_started", actor: "guild" }],
+    });
+    assert.equal(emptyLegacyVm.gold.total, 0);
+    assert.equal(emptyLegacyVm.gold.calls, 0);
+    assert.equal(emptyLegacyVm.gold.bottleneckPersona, null);
+    assert.equal(emptyLegacyVm.gold.bottleneckTask, null);
+    assert.deepEqual(emptyLegacyVm.gold.personas, []);
+  });
+
+  it("accumulates Gold incrementally in Replay Battle, handles invocation_failed & bard_completed, and reconciles 1-to-1 with Live", () => {
+    const liveState = createInitialState({
+      questId: "q-replay-gold",
+      repoSlug: "the-guild",
+      adapter: "agy",
+      paladinEnabled: true,
+      illusionistEnabled: false,
+      lenses: ["zoom-out"],
+      baseBranch: "main",
+      branchName: "feat/gold-replay",
+      issueSnapshot: { number: 18, title: "Replay Gold", body: "", labels: [], state: "OPEN", url: "" },
+    });
+    liveState.state = "COMPLETED";
+
+    const usageDraft = { inputTokens: 1200, outputTokens: 300, thinkingTokens: 100, cacheReadTokens: 400, totalTokens: 2000, estimated: false };
+    const usageFail = { inputTokens: 400, outputTokens: 100, thinkingTokens: 0, cacheReadTokens: 0, totalTokens: 500, estimated: false };
+    const usageWorker = { inputTokens: 4000, outputTokens: 1000, thinkingTokens: 500, cacheReadTokens: 1500, totalTokens: 7000, estimated: false };
+    const usagePaladin = { inputTokens: 900, outputTokens: 200, thinkingTokens: 100, cacheReadTokens: 300, totalTokens: 1500, estimated: false };
+    const usageBard = { inputTokens: 800, outputTokens: 400, thinkingTokens: 0, cacheReadTokens: 200, totalTokens: 1400, estimated: false };
+
+    recordTokenUsageInState(liveState, { persona: "sage", task: "sage-draft", durationMs: 3000, usage: usageDraft });
+    recordTokenUsageInState(liveState, { persona: "artificer", task: "artificer-plan-1", status: "rate_limited", durationMs: 1200, usage: usageFail });
+    recordTokenUsageInState(liveState, { persona: "artificer", task: "artificer-a1-w1-core", durationMs: 22000, usage: usageWorker });
+    recordTokenUsageInState(liveState, { persona: "paladin", task: "paladin-1", durationMs: 4500, usage: usagePaladin });
+    recordTokenUsageInState(liveState, { persona: "bard", task: "bard-pt-BR", durationMs: 5000, usage: usageBard });
+
+    const events = [
+      { seq: 1, ts: "2026-12-14T00:00:00Z", eventType: "quest_started", actor: "guild" },
+      { seq: 2, ts: "2026-12-14T00:01:00Z", eventType: "substep_completed", actor: "sage", step: "sage-draft", durationMs: 3000, usage: usageDraft },
+      { seq: 3, ts: "2026-12-14T00:02:00Z", eventType: "spec_approved", actor: "dm" },
+      { seq: 4, ts: "2026-12-14T00:03:00Z", eventType: "invocation_failed", actor: "artificer", step: "artificer-plan-1", status: "rate_limited", durationMs: 1200, usage: usageFail },
+      { seq: 5, ts: "2026-12-14T00:04:00Z", eventType: "worker_completed", actor: "artificer", step: "artificer-a1-w1-core", attempt: 1, waveIndex: 1, waveTotal: 1, workersDone: 1, workersTotal: 1, durationMs: 22000, usage: usageWorker },
+      // Wave rollup omits usage -> must NOT double-count
+      { seq: 6, ts: "2026-12-14T00:04:10Z", eventType: "wave_checkpointed", actor: "artificer", attempt: 1, waveIndex: 1, waveTotal: 1 },
+      { seq: 7, ts: "2026-12-14T00:04:20Z", eventType: "attempt_checkpointed", actor: "artificer", attempt: 1 },
+      { seq: 8, ts: "2026-12-14T00:05:00Z", eventType: "gauntlet_passed", actor: "gauntlet" },
+      { seq: 9, ts: "2026-12-14T00:06:00Z", eventType: "paladin_reviewed", actor: "paladin", step: "paladin-1", verdict: "APPROVE", durationMs: 4500, usage: usagePaladin },
+      { seq: 10, ts: "2026-12-14T00:07:00Z", eventType: "pr_opened", actor: "guild", prNumber: 18 },
+      { seq: 11, ts: "2026-12-14T00:08:00Z", eventType: "quest_terminal", actor: "guild", terminalState: "COMPLETED" },
+      { seq: 12, ts: "2026-12-14T00:09:00Z", eventType: "bard_completed", actor: "bard", step: "bard-pt-BR", lang: "pt-BR", durationMs: 5000, usage: usageBard, artifactRefs: ["drafts/article-pt-BR.md"] },
+    ];
+
+    const liveVm = buildQuestViewModel({
+      state: liveState,
+      events,
+      artifacts: [{ relPath: "drafts/article-pt-BR.md" }],
+    });
+
+    // Event #1: 0 gold
+    const r0 = projectReplayViewModel({ baseViewModel: liveVm, events, upToIndex: 0 });
+    assert.equal(r0.gold.total, 0);
+    assert.equal(r0.gold.calls, 0);
+
+    // Event #4 (invocation_failed): leaves FSM state as IMPLEMENTING and adds burned tokens
+    const r3 = projectReplayViewModel({ baseViewModel: liveVm, events, upToIndex: 3 });
+    assert.equal(r3.state, "IMPLEMENTING");
+    assert.equal(r3.gold.total, 2500);
+    assert.equal(r3.party.artificer.gold.totalTokens, 500);
+    assert.equal(r3.party.sage.gold.totalTokens, 2000);
+    assert.equal(r3.gold.bottleneckPersona, "sage");
+
+    // Event #11 (COMPLETED, before bard_completed at index 11): Bard draft not yet surfaced
+    const r10 = projectReplayViewModel({ baseViewModel: liveVm, events, upToIndex: 10 });
+    assert.equal(r10.state, "COMPLETED");
+    assert.equal(r10.hasBardDraft, false);
+    assert.equal(r10.gold.total, 11000);
+
+    // Event #12 (bard_completed): does NOT mutate state (remains COMPLETED), surfaces Bard draft, reconciles 1-to-1 with Live!
+    const r11 = projectReplayViewModel({ baseViewModel: liveVm, events, upToIndex: 11 });
+    assert.equal(r11.state, "COMPLETED");
+    assert.equal(r11.hasBardDraft, true);
+    assert.deepEqual(r11.bardLanguages, ["pt-BR"]);
+    assert.equal(r11.party.bard.status, "done");
+    assert.equal(r11.gold.total, liveVm.gold.total);
+    assert.equal(r11.gold.calls, liveVm.gold.calls);
+    assert.equal(r11.gold.bottleneckPersona, liveVm.gold.bottleneckPersona);
+    assert.deepEqual(r11.gold.bottleneckTask, liveVm.gold.bottleneckTask);
+    assert.deepEqual(
+      r11.gold.personas.map((p) => ({
+        id: p.id,
+        totalTokens: p.totalTokens,
+        tasks: p.tasks.map((t) => [t.task, t.totalTokens]),
+      })),
+      liveVm.gold.personas.map((p) => ({
+        id: p.id,
+        totalTokens: p.totalTokens,
+        tasks: p.tasks.map((t) => [t.task, t.totalTokens]),
+      }))
+    );
+  });
+
+  it("surfaces legacy Bard drafts in Replay across AWAITING_PR_APPROVAL, COMPLETED, and ABORTED", () => {
+    const legacyBaseVm = buildQuestViewModel({
+      state: {
+        questId: "q-legacy-bard",
+        repoSlug: "the-guild",
+        state: "ABORTED",
+        illusionistEnabled: false,
+        paladinEnabled: false,
+      },
+      artifacts: [{ relPath: "drafts/article-en.md" }],
+    });
+
+    const prApprovalEvents = [
+      { seq: 1, ts: "2026-12-14T00:00:00Z", eventType: "quest_started", actor: "guild" },
+      { seq: 2, ts: "2026-12-14T00:01:00Z", eventType: "spec_approved", actor: "dm" },
+      { seq: 3, ts: "2026-12-14T00:02:00Z", eventType: "pr_opened", actor: "guild", prNumber: 7 },
+    ];
+    // Not surfaced during IMPLEMENTING
+    const duringImpl = projectReplayViewModel({ baseViewModel: legacyBaseVm, events: prApprovalEvents, upToIndex: 1 });
+    assert.equal(duringImpl.state, "IMPLEMENTING");
+    assert.equal(duringImpl.hasBardDraft, false);
+
+    // Surfaced at AWAITING_PR_APPROVAL
+    const atPr = projectReplayViewModel({ baseViewModel: legacyBaseVm, events: prApprovalEvents, upToIndex: 2 });
+    assert.equal(atPr.state, "AWAITING_PR_APPROVAL");
+    assert.equal(atPr.hasBardDraft, true);
+    assert.deepEqual(atPr.bardLanguages, ["en"]);
+
+    // Surfaced at ABORTED
+    const abortEvents = [
+      { seq: 1, ts: "2026-12-14T00:00:00Z", eventType: "quest_started", actor: "guild" },
+      { seq: 2, ts: "2026-12-14T00:01:00Z", eventType: "quest_terminal", actor: "guild", terminalState: "ABORTED" },
+    ];
+    const atAborted = projectReplayViewModel({ baseViewModel: legacyBaseVm, events: abortEvents, upToIndex: 1 });
+    assert.equal(atAborted.state, "ABORTED");
+    assert.equal(atAborted.hasBardDraft, true);
+    assert.deepEqual(atAborted.bardLanguages, ["en"]);
+
+    // Also test bard_completed during AWAITING_PR_APPROVAL (without mutating state)
+    const livePrBardEvents = [
+      { seq: 1, ts: "2026-12-14T00:00:00Z", eventType: "quest_started", actor: "guild" },
+      { seq: 2, ts: "2026-12-14T00:01:00Z", eventType: "pr_opened", actor: "guild", prNumber: 8 },
+      {
+        seq: 3,
+        ts: "2026-12-14T00:02:00Z",
+        eventType: "bard_completed",
+        actor: "bard",
+        step: "bard-en",
+        artifactRefs: ["drafts/article-en.md"],
+        usage: { inputTokens: 500, outputTokens: 200, totalTokens: 700, estimated: false },
+      },
+    ];
+    const atPrBard = projectReplayViewModel({
+      baseViewModel: legacyBaseVm,
+      events: livePrBardEvents,
+      upToIndex: 2,
+    });
+    assert.equal(atPrBard.state, "AWAITING_PR_APPROVAL");
+    assert.equal(atPrBard.hasBardDraft, true);
+    assert.deepEqual(atPrBard.bardLanguages, ["en"]);
+    assert.equal(atPrBard.gold.total, 700);
   });
 });
