@@ -614,3 +614,193 @@ test("github wrapper invokes exact gh CLI arguments and parses responses", async
     /gh issue comment 12 timed out/
   );
 });
+
+test("runGauntlet populates failureSummary from real node --test subprocess and > 12 KB logs with strict JSON round-trip", async () => {
+  const tmpDir = makeTempDir("guild-gauntlet-summary-");
+  try {
+    fs.mkdirSync(path.join(tmpDir, "test"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, "test", "real-fail.test.mjs"),
+      [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        "",
+        'test("computes sum accurately", () => {',
+        "  assert.strictEqual(1 + 1, 3);",
+        "});",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const reportOutPath = path.join(tmpDir, "artifacts", "gauntlet-report-1.json");
+    const report = await runGauntlet({
+      manifest: {
+        timeoutsSec: { gauntlet: 30 },
+        gauntlet: {
+          commands: [
+            {
+              name: "test",
+              cmd: [process.execPath, "--test", "test/real-fail.test.mjs"],
+              required: true,
+            },
+          ],
+        },
+      },
+      repoPath: tmpDir,
+      questId: "q-real-node-test",
+      attempt: 1,
+      reportOutPath,
+    });
+
+    assert.equal(report.verdict, "FAIL");
+    assert.ok(report.failureSummary);
+    assert.equal(report.failureSummary.failures.length, 1);
+    assert.equal(report.failureSummary.failures[0].name, "computes sum accurately");
+    assert.equal(report.failureSummary.failures[0].file, "test/real-fail.test.mjs");
+    assert.equal(report.failureSummary.failures[0].line, 4);
+    assert.ok(report.failureSummary.failures[0].reason.includes("2 !== 3"));
+    assert.equal(report.failureSummary.fallbackExcerpt, "");
+
+    const diskReport = JSON.parse(fs.readFileSync(reportOutPath, "utf8"));
+    assert.deepEqual(diskReport, report);
+
+    // Simulated > 12 KB log where the failing test appears at the very beginning before tail truncation
+    const hugeTrailingNoise = Array.from(
+      { length: 400 },
+      (_, i) => `    at noiseFrame${i} (node:internal/test_runner/test:${1000 + i}:7) ${"x".repeat(30)}`
+    ).join("\n");
+    assert.ok(Buffer.byteLength(hugeTrailingNoise, "utf8") > 12288);
+
+    const earlyFailOutput = [
+      "ℹ tests 50",
+      "ℹ pass 49",
+      "ℹ fail 1",
+      "",
+      "✖ failing tests:",
+      "",
+      `test at ${path.join(tmpDir, "test", "early.test.mjs")}:9:1`,
+      "✖ early test before huge noise (1.0ms)",
+      "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+      "",
+      "  'a' !== 'b'",
+      "",
+      hugeTrailingNoise,
+    ].join("\n");
+
+    const bigReport = await runGauntlet({
+      manifest: {
+        timeoutsSec: { gauntlet: 30 },
+        gauntlet: {
+          commands: [{ name: "test", cmd: ["node", "--test"], required: true }],
+        },
+      },
+      repoPath: tmpDir,
+      questId: "q-big-log",
+      attempt: 1,
+      exec: async () => ({
+        exitCode: 1,
+        durationMs: 50,
+        timedOut: false,
+        stdoutText: earlyFailOutput,
+        stderrText: "",
+      }),
+    });
+
+    assert.equal(bigReport.verdict, "FAIL");
+    assert.equal(bigReport.excerpt.includes("early test before huge noise"), false);
+    assert.equal(bigReport.failureSummary.failures.length, 1);
+    assert.equal(bigReport.failureSummary.failures[0].name, "early test before huge noise");
+    assert.equal(bigReport.failureSummary.failures[0].file, "test/early.test.mjs");
+    assert.equal(bigReport.failureSummary.failures[0].line, 9);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runGauntlet combines test failure + compiler failure under continueOnFail, redacts secrets, and omits failureSummary on clean PASS", async () => {
+  const tmpDir = makeTempDir("guild-gauntlet-multi-");
+  try {
+    const secret = "ghp_secretgauntletvalue12345678";
+    const multiReportPath = path.join(tmpDir, "artifacts", "multi-report.json");
+
+    const multiReport = await runGauntlet({
+      manifest: {
+        timeoutsSec: { gauntlet: 30 },
+        gauntlet: {
+          commands: [
+            { name: "test", cmd: ["node", "--test"], required: true, continueOnFail: true },
+            { name: "compile-strict", cmd: ["mix", "compile"], required: true },
+          ],
+        },
+      },
+      repoPath: tmpDir,
+      questId: "q-multi",
+      attempt: 1,
+      reportOutPath: multiReportPath,
+      secretValues: [secret],
+      exec: async ({ command }) => {
+        if (command === "node") {
+          return {
+            exitCode: 1,
+            durationMs: 40,
+            timedOut: false,
+            stdoutText: [
+              "ℹ tests 4",
+              "ℹ pass 3",
+              "ℹ fail 1",
+              "✖ failing tests:",
+              "test at test/auth.test.mjs:12:1",
+              `✖ rejects token ${secret} (1.0ms)`,
+              `  AssertionError: leaked ${secret}`,
+            ].join("\n"),
+            stderrText: "",
+          };
+        }
+        return {
+          exitCode: 2,
+          durationMs: 25,
+          timedOut: false,
+          stdoutText: "",
+          stderrText: `error: unused variable while checking ${secret}`,
+        };
+      },
+    });
+
+    assert.equal(multiReport.verdict, "FAIL");
+    assert.equal(multiReport.failureSummary.failures.length, 1);
+    assert.equal(multiReport.failureSummary.failures[0].command, "test");
+    assert.ok(multiReport.failureSummary.fallbackExcerpt.includes("[command: compile-strict exit=2]"));
+    assert.ok(multiReport.failureSummary.fallbackExcerpt.includes("error: unused variable"));
+
+    const jsonText = JSON.stringify(multiReport);
+    assert.equal(jsonText.includes(secret), false);
+    assert.ok(jsonText.includes("[REDACTED]"));
+    assert.deepEqual(JSON.parse(fs.readFileSync(multiReportPath, "utf8")), multiReport);
+
+    // Clean pass omits failureSummary completely
+    const passReport = await runGauntlet({
+      manifest: {
+        timeoutsSec: { gauntlet: 30 },
+        gauntlet: {
+          commands: [{ name: "test", cmd: ["node", "--test"], required: true }],
+        },
+      },
+      repoPath: tmpDir,
+      questId: "q-pass",
+      attempt: 1,
+      exec: async () => ({
+        exitCode: 0,
+        durationMs: 10,
+        timedOut: false,
+        stdoutText: "ok",
+        stderrText: "",
+      }),
+    });
+
+    assert.equal(passReport.verdict, "PASS");
+    assert.equal(Object.hasOwn(passReport, "failureSummary"), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

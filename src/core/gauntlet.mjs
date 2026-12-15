@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { buildFailureSummary } from "./gauntlet-parser.mjs";
 import { spawnProcess } from "./process.mjs";
 import { safeNotify } from "./progress.mjs";
 import { collectSecretValues, redact } from "./redactor.mjs";
@@ -12,6 +13,26 @@ function mergeSecrets(secretValues = [], env = process.env) {
   const fromEnv = collectSecretValues(env);
   const extra = Array.isArray(secretValues) ? secretValues : [];
   return [...new Set([...fromEnv, ...extra])];
+}
+
+function sanitizeGauntletEnv(env) {
+  if (!env || typeof env !== "object") {
+    return env;
+  }
+  const isWin = process.platform === "win32";
+  const isNodeTestContext = (key) =>
+    isWin ? key.toUpperCase() === "NODE_TEST_CONTEXT" : key === "NODE_TEST_CONTEXT";
+  const keys = Object.keys(env);
+  if (!keys.some(isNodeTestContext)) {
+    return env;
+  }
+  const cleaned = {};
+  for (const key of keys) {
+    if (!isNodeTestContext(key)) {
+      cleaned[key] = env[key];
+    }
+  }
+  return cleaned;
 }
 
 function openSingleLogStream(logFile) {
@@ -274,6 +295,7 @@ export async function runPreflight({
   }
 
   const effectiveSecrets = mergeSecrets(secretValues, env);
+  const childEnv = sanitizeGauntletEnv(env);
   const argv = injectDockerQuestLabel(preflightCmd, questId);
   const [command, ...args] = argv;
   const logStream = openSingleLogStream(logFile);
@@ -293,7 +315,7 @@ export async function runPreflight({
       command,
       args,
       cwd: repoPath,
-      env,
+      env: childEnv,
       timeoutMs,
       secretValues: effectiveSecrets,
       onVerboseLine: forwardLine,
@@ -360,6 +382,7 @@ export async function runGauntlet({
   }
 
   const effectiveSecrets = mergeSecrets(secretValues, env);
+  const childEnv = sanitizeGauntletEnv(env);
   const timeoutSec = manifest.timeoutsSec?.gauntlet ?? DEFAULT_GAUNTLET_TIMEOUT_SEC;
   const timeoutMs = timeoutSec * 1000;
   const logStream = openSingleLogStream(logFile);
@@ -398,7 +421,7 @@ export async function runGauntlet({
         logFile: null,
         secretValues: effectiveSecrets,
         onVerboseLine: forwardLine,
-        env,
+        env: childEnv,
         exec,
       });
 
@@ -423,16 +446,21 @@ export async function runGauntlet({
         const preflightOutput =
           [preflightResult.stdoutText, preflightResult.stderrText].filter(Boolean).join("\n") ||
           preflightResult.summary;
+        const preflightFailedOutputs = [
+          {
+            name: "preflight",
+            exitCode: preflightResult.exitCode,
+            output: preflightOutput,
+          },
+        ];
         const excerpt = redact(
-          distillFailureExcerpt([
-            {
-              name: "preflight",
-              exitCode: preflightResult.exitCode,
-              output: preflightOutput,
-            },
-          ]),
+          distillFailureExcerpt(preflightFailedOutputs),
           effectiveSecrets
         );
+        const failureSummary = buildFailureSummary(preflightFailedOutputs, {
+          repoPath,
+          secretValues: effectiveSecrets,
+        });
 
         const report = {
           schemaVersion: 1,
@@ -441,6 +469,7 @@ export async function runGauntlet({
           preflightOk: false,
           commands: [],
           excerpt,
+          failureSummary,
           logPath: logFile ?? null,
         };
         writeJsonReport(reportOutPath, report);
@@ -504,7 +533,7 @@ export async function runGauntlet({
         command,
         args,
         cwd: repoPath,
-        env,
+        env: childEnv,
         timeoutMs,
         secretValues: effectiveSecrets,
         onVerboseLine: forwardLine,
@@ -591,6 +620,13 @@ export async function runGauntlet({
       failedOutputs.length > 0
         ? redact(distillFailureExcerpt(failedOutputs), effectiveSecrets)
         : "";
+    const failureSummary =
+      failedOutputs.length > 0
+        ? buildFailureSummary(failedOutputs, {
+            repoPath,
+            secretValues: effectiveSecrets,
+          })
+        : null;
 
     const report = {
       schemaVersion: 1,
@@ -599,6 +635,7 @@ export async function runGauntlet({
       preflightOk: true,
       commands,
       excerpt,
+      ...(failureSummary ? { failureSummary } : {}),
       logPath: logFile ?? null,
     };
 
