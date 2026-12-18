@@ -29,11 +29,11 @@
     "maxArtificerAttempts": 5
   },
   "timeoutsSec": {
-    "sage": 600,
+    "sage": 1200,
     "goldfish": 480,
     "artificer": 1800,
     "paladin": 480,
-    "gauntlet": 600,
+    "gauntlet": 1200,
     "bard": 480
   },
   "gauntlet": {
