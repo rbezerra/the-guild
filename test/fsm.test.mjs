@@ -2914,4 +2914,366 @@ describe("Gold / token usage accounting, 1-to-1 reconciliation, CLI status, comm
     );
     assert.equal(Object.hasOwn(report2, "failureSummary"), false);
   });
+
+  it("halts in BLOCKED_DM on Gauntlet timeout without burning Artificer retries, reconciles Live vs Replay, and re-runs Gauntlet directly on resumeQuest", async () => {
+    const rootFlagDir = makeTempDir("guild-timeout-flag-");
+    const timeoutFlagPath = path.join(rootFlagDir, "hang.flag");
+    fs.writeFileSync(timeoutFlagPath, "1", "utf8");
+
+    const { guildRoot, repoSlug } = setupTestEnv({
+      repoSlug: "gauntlet-timeout-repo",
+      manifestOverrides: {
+        retryLimits: {
+          spec: 3,
+          gauntlet: 1,
+          paladin: 2,
+          maxArtificerAttempts: 1,
+        },
+        timeoutsSec: {
+          sage: 30,
+          goldfish: 30,
+          artificer: 30,
+          paladin: 30,
+          gauntlet: 1,
+          bard: 30,
+        },
+        gauntlet: {
+          commands: [
+            {
+              name: "slow-suite",
+              cmd: makeTestCmd(
+                `const fs = require("node:fs"); if (fs.existsSync(${JSON.stringify(timeoutFlagPath)})) { setTimeout(() => {}, 10000); } else { process.exit(0); }`
+              ),
+              required: true,
+            },
+          ],
+        },
+      },
+    });
+    const gh = makeFakeGithub();
+    const sleepFn = async () => {};
+
+    const issueSnapshot = { ...gh.state.issue };
+    const questId = `${repoSlug}-issue-42-20261215-100000-0001`;
+    const initialState = createInitialState({
+      questId,
+      repoSlug,
+      adapter: "mock",
+      lenses: ["combined"],
+      baseBranch: "main",
+      branchName: "feature/issue-42-timeout-test",
+      issueSnapshot,
+    });
+    initialState.state = "AWAITING_SPEC_APPROVAL";
+    initialState.substeps = {
+      1: {
+        mode: "initial",
+        draft: true,
+        lenses: { combined: { completed: true } },
+        synthesize: true,
+      },
+    };
+    const { questDir } = initQuestStore(guildRoot, initialState);
+    writeArtifact(questDir, "spec.md", VALID_SPEC_RESOLVED);
+    writeArtifact(questDir, "spec.baseline.md", VALID_SPEC_RESOLVED);
+    writeArtifact(
+      questDir,
+      "artifacts/context-pack.md",
+      `# Context Pack\n\n## 1. Issue Snapshot\n- Issue #42: ${issueSnapshot.title}\n`
+    );
+
+    let artificerCalls = 0;
+    setMockScenario([
+      () => {
+        artificerCalls += 1;
+        return {
+          resultText: "Attempt 1 updated app.mjs.",
+          mutateFiles: {
+            "app.mjs": "export function value() { return 2; }\n",
+          },
+        };
+      },
+    ]);
+
+    // 1. approveSpec -> Artificer runs once -> Gauntlet times out -> BLOCKED_DM (zero gauntlet retry burned)
+    const blocked = await approveSpec({
+      guildRoot,
+      questId,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.pauseOrBlock, "BLOCKED_DM");
+    assert.equal(blocked.state.state, "BLOCKED_DM");
+    assert.equal(blocked.state.interruptedState, "GAUNTLET");
+    assert.equal(artificerCalls, 1);
+    assert.equal(blocked.state.retryCounts.artificerAttempts, 1);
+    assert.equal(blocked.state.retryCounts.gauntlet, 0);
+    assert.ok(blocked.state.escalation.reason.includes("slow-suite"));
+    assert.ok(blocked.state.escalation.reason.includes("timeoutsSec.gauntlet=1s"));
+
+    const timeoutComment = gh.state.issueComments.find((c) =>
+      c.bodyText.includes(`<!-- guild-comment: ${questId}:gauntlet-attempt-1-timeout -->`)
+    );
+    assert.ok(timeoutComment, "Expected gauntlet-attempt-1-timeout comment");
+    assert.ok(timeoutComment.bodyText.includes("Trial Timed Out (Attempt #1)"));
+    assert.ok(timeoutComment.bodyText.includes("(exit timeout"));
+
+    // Live vs Replay reconciliation on timeout block
+    const blockedState = readState(questDir);
+    const blockedEvents = readEvents(questDir);
+    const liveVm = buildQuestViewModel({ state: blockedState, events: blockedEvents });
+    const replayVm = projectReplayViewModel({
+      baseViewModel: liveVm,
+      events: blockedEvents,
+      upToIndex: blockedEvents.length - 1,
+    });
+    assert.equal(liveVm.state, "BLOCKED_DM");
+    assert.equal(liveVm.interruptedState, "GAUNTLET");
+    assert.equal(liveVm.retries.gauntlet.used, 0);
+    assert.equal(replayVm.state, "BLOCKED_DM");
+    assert.equal(replayVm.interruptedState, "GAUNTLET");
+    assert.equal(replayVm.retries.gauntlet.used, 0);
+
+    // 2. resumeQuest WITHOUT --grant-retries (while still timing out) must NOT auto-grant retries or invoke Artificer
+    const resumedStillHanging = await resumeQuest({
+      guildRoot,
+      questId,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(resumedStillHanging.ok, false);
+    assert.equal(resumedStillHanging.state.state, "BLOCKED_DM");
+    assert.equal(resumedStillHanging.state.interruptedState, "GAUNTLET");
+    assert.equal(artificerCalls, 1, "resumeQuest from timeout block must not invoke Artificer");
+    assert.equal(resumedStillHanging.state.grantedRetries.gauntlet ?? 0, 0);
+    assert.equal(resumedStillHanging.state.grantedRetries.artificerAttempts ?? 0, 0);
+
+    // 3. Remove hang flag and resumeQuest WITH --grant-retries 1 -> still re-runs GAUNTLET directly, posts PASS comment, publishes PR
+    fs.rmSync(timeoutFlagPath, { force: true });
+    const resumedPass = await resumeQuest({
+      guildRoot,
+      questId,
+      grantRetries: 1,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(resumedPass.ok, true, resumedPass.reason);
+    assert.equal(resumedPass.state.state, "AWAITING_PR_APPROVAL");
+    assert.equal(artificerCalls, 1, "resumeQuest with --grant-retries from timeout block must still re-run GAUNTLET directly");
+    assert.equal(gh.state.createdPrs.length, 1);
+
+    const passComment = gh.state.issueComments.find((c) =>
+      c.bodyText.includes(`<!-- guild-comment: ${questId}:gauntlet-attempt-1 -->`)
+    );
+    assert.ok(passComment, "Expected gauntlet-attempt-1 PASS comment after resume");
+    assert.ok(passComment.bodyText.includes("Trial Passed (Attempt #1)"));
+  });
+
+  it("routes post-Gauntlet retries through surgical artificer-fix.md prompt, artificerFix profile, and refreshed redacted logs/*-ref.md", async () => {
+    const secretInSpec = "ghp_secretspectoken1234567890abcd";
+    const { guildRoot, repoDir, repoSlug } = setupTestEnv({
+      repoSlug: "surgical-fix-repo",
+      localConfigOverrides: {
+        model: "base-model",
+        effort: "medium",
+        roleOverrides: {
+          artificer: { model: "artificer-main", effort: "high" },
+          artificerFix: { model: "fix-fast", effort: "low" },
+        },
+      },
+      manifestOverrides: {
+        gauntlet: {
+          commands: [
+            {
+              name: "test",
+              cmd: [process.execPath, "--test", "test/feature.test.mjs"],
+              required: true,
+            },
+          ],
+        },
+      },
+    });
+    const gh = makeFakeGithub();
+    const sleepFn = async () => {};
+
+    // Commit a unique marker into README.md (included in manifest.contextFiles) so ensureFreshContextPack embeds it
+    fs.writeFileSync(
+      path.join(repoDir, "README.md"),
+      "# Sample Repo\n\nUNIQUE_CONTEXT_PACK_BODY_MARKER\n",
+      "utf8"
+    );
+    rawGit(repoDir, ["add", "README.md"]);
+    rawGit(repoDir, ["commit", "--no-verify", "-m", "docs: add context marker"]);
+    rawGit(repoDir, ["push", "origin", "main"]);
+
+    const issueSnapshot = { ...gh.state.issue };
+    const questId = `${repoSlug}-issue-42-20261215-110000-0001`;
+    const initialState = createInitialState({
+      questId,
+      repoSlug,
+      adapter: "mock",
+      lenses: ["combined"],
+      baseBranch: "main",
+      branchName: "feature/issue-42-surgical-fix",
+      issueSnapshot,
+    });
+    initialState.state = "AWAITING_SPEC_APPROVAL";
+    initialState.substeps = {
+      1: {
+        mode: "initial",
+        draft: true,
+        lenses: { combined: { completed: true } },
+        synthesize: true,
+      },
+    };
+    const { questDir } = initQuestStore(guildRoot, initialState);
+
+    const richSpec = [
+      "# Issue #42: Surgical Bugfix Spec",
+      "",
+      "## Architecture",
+      `UNIQUE_FULL_SPEC_BODY_MARKER with token ${secretInSpec}.`,
+      "",
+      "## Test Plan",
+      "Verify `test/feature.test.mjs` passes cleanly.",
+    ].join("\n");
+    writeArtifact(questDir, "spec.md", richSpec);
+    writeArtifact(questDir, "spec.baseline.md", richSpec);
+    writeArtifact(
+      questDir,
+      "artifacts/context-pack.md",
+      `# Context Pack\n\nUNIQUE_CONTEXT_PACK_BODY_MARKER\n`
+    );
+    // Plant a stale design-ref.md with no design.md present to confirm cleanup on retry
+    writeArtifact(questDir, "logs/design-ref.md", "# Stale Design Ref\n");
+
+    const captured = [];
+    setMockScenario([
+      (req) => {
+        captured.push({
+          attempt: 1,
+          model: req.model,
+          effort: req.effort,
+          modelProfile: req.modelProfile,
+          promptText: fs.readFileSync(req.promptFile, "utf8"),
+        });
+        return {
+          resultText: "Attempt 1 initial implementation.",
+          mutateFiles: {
+            "app.mjs": "export function value() { return 1; }\nexport function featureValue() { return 2; }\n",
+            "test/feature.test.mjs": [
+              'import test from "node:test";',
+              'import assert from "node:assert/strict";',
+              'import { featureValue } from "../app.mjs";',
+              "",
+              'test("featureValue returns updated result", () => {',
+              "  assert.strictEqual(featureValue(), 99);",
+              "});",
+              "",
+            ].join("\n"),
+          },
+        };
+      },
+      (req) => {
+        captured.push({
+          attempt: 2,
+          model: req.model,
+          effort: req.effort,
+          modelProfile: req.modelProfile,
+          promptText: fs.readFileSync(req.promptFile, "utf8"),
+          specRefAtAttempt2: fs.readFileSync(path.join(questDir, "logs", "spec-ref.md"), "utf8"),
+          contextRefExistsAtAttempt2: fs.existsSync(path.join(questDir, "logs", "context-pack-ref.md")),
+          designRefExistsAtAttempt2: fs.existsSync(path.join(questDir, "logs", "design-ref.md")),
+        });
+        // Update spec.md before Attempt 3 to verify logs/spec-ref.md is overwritten/refreshed
+        writeArtifact(questDir, "spec.md", `${richSpec}\n\n## Refreshed Marker\nREFRESHED_SPEC_V2\n`);
+        return {
+          resultText: "Attempt 2 still wrong.",
+          mutateFiles: {
+            "test/feature.test.mjs": [
+              'import test from "node:test";',
+              'import assert from "node:assert/strict";',
+              'import { featureValue } from "../app.mjs";',
+              "",
+              'test("featureValue returns updated result", () => {',
+              "  assert.strictEqual(featureValue(), 88);",
+              "});",
+              "",
+            ].join("\n"),
+          },
+        };
+      },
+      (req) => {
+        captured.push({
+          attempt: 3,
+          model: req.model,
+          effort: req.effort,
+          modelProfile: req.modelProfile,
+          promptText: fs.readFileSync(req.promptFile, "utf8"),
+          specRefAtAttempt3: fs.readFileSync(path.join(questDir, "logs", "spec-ref.md"), "utf8"),
+        });
+        return {
+          resultText: "Attempt 3 fixed assertion.",
+          mutateFiles: {
+            "test/feature.test.mjs": [
+              'import test from "node:test";',
+              'import assert from "node:assert/strict";',
+              'import { featureValue } from "../app.mjs";',
+              "",
+              'test("featureValue returns updated result", () => {',
+              "  assert.strictEqual(featureValue(), 2);",
+              "});",
+              "",
+            ].join("\n"),
+          },
+        };
+      },
+    ]);
+
+    const res = await approveSpec({
+      guildRoot,
+      questId,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(res.ok, true, res.reason);
+    assert.equal(res.state.state, "AWAITING_PR_APPROVAL");
+    assert.equal(captured.length, 3);
+
+    // Attempt 1: default profile, artificer-main / high, full artificer.md prompt
+    assert.equal(captured[0].model, "artificer-main");
+    assert.equal(captured[0].effort, "high");
+    assert.equal(captured[0].modelProfile, "default");
+    assert.ok(captured[0].promptText.includes("UNIQUE_FULL_SPEC_BODY_MARKER"));
+    assert.ok(captured[0].promptText.includes("UNIQUE_CONTEXT_PACK_BODY_MARKER"));
+
+    // Attempt 2: surgical fix profile, fix-fast / low, lean artificer-fix.md prompt
+    assert.equal(captured[1].model, "fix-fast");
+    assert.equal(captured[1].effort, "low");
+    assert.equal(captured[1].modelProfile, "fix");
+    assert.ok(captured[1].promptText.includes("Surgical Bugfix Retry"));
+    assert.ok(captured[1].promptText.includes("### Failing Tests Summary"));
+    assert.ok(captured[1].promptText.includes("featureValue returns updated result"));
+    assert.ok(captured[1].promptText.includes("- app.mjs"));
+    assert.ok(captured[1].promptText.includes("- test/feature.test.mjs"));
+    assert.ok(captured[1].promptText.includes("## Architecture"));
+    assert.ok(captured[1].promptText.includes("spec-ref.md"));
+    assert.ok(captured[1].promptText.includes("context-pack-ref.md"));
+    assert.ok(
+      captured[1].promptText.includes("None (Illusionist stage was not enabled for this quest).")
+    );
+    assert.equal(captured[1].promptText.includes("UNIQUE_FULL_SPEC_BODY_MARKER"), false);
+    assert.equal(captured[1].promptText.includes("UNIQUE_CONTEXT_PACK_BODY_MARKER"), false);
+
+    // Redacted logs/*-ref.md snapshots and stale design-ref.md cleanup
+    assert.equal(captured[1].contextRefExistsAtAttempt2, true);
+    assert.equal(captured[1].designRefExistsAtAttempt2, false);
+    assert.equal(captured[1].specRefAtAttempt2.includes(secretInSpec), false);
+    assert.ok(captured[1].specRefAtAttempt2.includes("[REDACTED]"));
+
+    // Attempt 3 refreshed logs/spec-ref.md with updated spec content
+    assert.ok(captured[2].specRefAtAttempt3.includes("REFRESHED_SPEC_V2"));
+    assert.equal(captured[2].specRefAtAttempt3.includes(secretInSpec), false);
+  });
 });

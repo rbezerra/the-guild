@@ -55,6 +55,7 @@ export const DEFAULT_ARTIFICER_PARALLEL = Object.freeze({
   plannerTimeoutSec: 180,
   workerTimeoutSec: null,
   fallbackToSingle: true,
+  minFilesForWaves: null,
 });
 
 export const ALLOWED_ROLE_OVERRIDE_KEYS = Object.freeze([
@@ -64,6 +65,7 @@ export const ALLOWED_ROLE_OVERRIDE_KEYS = Object.freeze([
   "artificer",
   "artificerPlanner",
   "artificerWorker",
+  "artificerFix",
   "paladin",
   "bard",
 ]);
@@ -97,13 +99,13 @@ const ALLOWED_HANDOFF_HOOK_MODE_SET = new Set(ALLOWED_HANDOFF_HOOK_MODES);
 const ALLOWED_HANDOFF_TEMPLATE_VAR_SET = new Set(ALLOWED_HANDOFF_TEMPLATE_VARS);
 const HANDOFF_HOOK_KEYS = new Set(["name", "path", "mode", "marker", "template", "createIfMissing"]);
 const MANIFEST_ARTIFICER_PARALLEL_KEYS = new Set(Object.keys(DEFAULT_ARTIFICER_PARALLEL));
-const LOCAL_ARTIFICER_PARALLEL_KEYS = new Set(["enabled", "maxWorkers"]);
+const LOCAL_ARTIFICER_PARALLEL_KEYS = new Set(["enabled", "maxWorkers", "minFilesForWaves"]);
 const ROLE_OVERRIDE_ENTRY_KEYS = new Set(["model", "effort"]);
 const WAVE_PLAN_TOP_KEYS = new Set(["mode", "rationale", "waves"]);
 const WAVE_PLAN_MODES = new Set(["single", "waves"]);
 const WAVE_OBJECT_KEYS = new Set(["index", "name", "kind", "tasks"]);
 const WAVE_KINDS = new Set(["foundation", "parallel", "integration"]);
-const WAVE_TASK_KEYS = new Set(["id", "title", "instructions", "ownedPaths", "workerProfile"]);
+const WAVE_TASK_KEYS = new Set(["id", "title", "instructions", "ownedPaths", "workerProfile", "specSections"]);
 const WAVE_WORKER_PROFILES = new Set(["default", "leaf"]);
 const WAVE_TASK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 const REVIEW_VERDICTS = new Set(["APPROVE", "REQUEST_CHANGES"]);
@@ -422,6 +424,12 @@ export function validateManifest(obj) {
             errors.push({ path: keyPath, message: "must be an integer >= 10 or null" });
           } else {
             artificerParallel.workerTimeoutSec = val;
+          }
+        } else if (key === "minFilesForWaves") {
+          if (val !== null && (!Number.isInteger(val) || val < 0)) {
+            errors.push({ path: keyPath, message: "must be an integer >= 0 or null" });
+          } else {
+            artificerParallel.minFilesForWaves = val;
           }
         }
       }
@@ -746,6 +754,12 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
             errors.push({ path: keyPath, message: "must be an integer between 1 and 8" });
           } else {
             localArtificerParallel.maxWorkers = val;
+          }
+        } else if (key === "minFilesForWaves") {
+          if (val !== null && (!Number.isInteger(val) || val < 0)) {
+            errors.push({ path: keyPath, message: "must be an integer >= 0 or null" });
+          } else {
+            localArtificerParallel.minFilesForWaves = val;
           }
         }
       }
@@ -1407,6 +1421,516 @@ export function findUnresolvedCheckpoints(specMarkdown) {
   return matches;
 }
 
+const ATX_HEADING_RE = /^[ ]{0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/;
+
+const ESTIMATOR_EXCLUDED_HEADINGS = new Set([
+  "live codebase audit",
+  "out of scope",
+  "explicitly out of scope",
+  "non-goals",
+  "explicit non-goals",
+  "post-pr dm checklist",
+  "dm checklist",
+  "open human decisions",
+  "open questions",
+  "alternatives considered",
+]);
+
+const ESTIMATOR_EXCLUDED_TOP_DIRS = new Set([
+  ".git",
+  "quests",
+  "logs",
+  "artifacts",
+  "drafts",
+]);
+
+const ESTIMATOR_EXCLUDED_BARE_FILES = new Set([
+  "spec.md",
+  "spec.draft.md",
+  "spec.baseline.md",
+  "design.md",
+  "design.draft.md",
+  "context-pack.md",
+  "state.json",
+  "events.jsonl",
+  "guild.local.json",
+]);
+
+const KNOWN_ROOT_FILE_EXTENSIONS = new Set([
+  "mjs",
+  "cjs",
+  "js",
+  "jsx",
+  "ts",
+  "tsx",
+  "mts",
+  "cts",
+  "json",
+  "jsonc",
+  "jsonl",
+  "yaml",
+  "yml",
+  "toml",
+  "md",
+  "mdx",
+  "txt",
+  "html",
+  "htm",
+  "css",
+  "scss",
+  "less",
+  "svg",
+  "xml",
+  "sql",
+  "sh",
+  "bash",
+  "zsh",
+  "ps1",
+  "bat",
+  "cmd",
+  "py",
+  "rb",
+  "ex",
+  "exs",
+  "go",
+  "rs",
+  "java",
+  "kt",
+  "c",
+  "h",
+  "cpp",
+  "hpp",
+  "cs",
+  "php",
+  "swift",
+  "dart",
+  "vue",
+  "svelte",
+  "ini",
+  "cfg",
+  "conf",
+  "lock",
+  "example",
+  "sample",
+  "csv",
+  "tsv",
+  "graphql",
+  "gql",
+  "proto",
+  "prisma",
+  "tf",
+  "hcl",
+  "nix",
+  "mk",
+  "gradle",
+  "properties",
+]);
+
+function stripHtmlCommentsFromLine(line, inComment) {
+  let state = inComment;
+  let pos = 0;
+  let out = "";
+  while (pos < line.length) {
+    if (state) {
+      const closeIdx = line.indexOf("-->", pos);
+      if (closeIdx === -1) {
+        return { text: out, inComment: true };
+      }
+      state = false;
+      pos = closeIdx + 3;
+    } else {
+      const openIdx = line.indexOf("<!--", pos);
+      if (openIdx === -1) {
+        out += line.slice(pos);
+        return { text: out, inComment: false };
+      }
+      out += line.slice(pos, openIdx);
+      state = true;
+      pos = openIdx + 4;
+    }
+  }
+  return { text: out, inComment: state };
+}
+
+function scanMarkdownStructure(markdown) {
+  const normalized =
+    typeof markdown === "string"
+      ? markdown.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/^\uFEFF/, "")
+      : "";
+  const lines = normalized.length > 0 ? normalized.split("\n") : [];
+  const activeMask = new Array(lines.length).fill(false);
+  const activeLines = new Array(lines.length).fill("");
+  const headings = [];
+
+  if (lines.length === 0) {
+    return { normalized, lines, activeMask, activeLines, headings };
+  }
+
+  const firstNonBlank = lines.findIndex((line) => !BLANK_LINE_RE.test(line));
+  let startIdx = 0;
+  if (firstNonBlank !== -1) {
+    const fm = matchFrontmatterAt(lines, firstNonBlank);
+    if (fm) {
+      startIdx = fm.end + 1;
+    }
+  }
+
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let inHtmlComment = false;
+
+  for (let i = startIdx; i < lines.length; i += 1) {
+    const line = lines[i];
+
+    if (inFence) {
+      if (isFenceClose(line, fenceChar, fenceLen)) {
+        inFence = false;
+      }
+      continue;
+    }
+
+    if (inHtmlComment) {
+      const stripped = stripHtmlCommentsFromLine(line, true);
+      inHtmlComment = stripped.inComment;
+      if (stripped.text.trim().length === 0) {
+        continue;
+      }
+      const effectiveLine = stripped.text;
+      activeMask[i] = true;
+      activeLines[i] = effectiveLine;
+      const hm = ATX_HEADING_RE.exec(effectiveLine);
+      if (hm) {
+        headings.push({
+          level: hm[1].length,
+          title: hm[2].trim(),
+          line: i + 1,
+          startLine: i,
+          endLine: lines.length,
+        });
+      }
+      continue;
+    }
+
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      inFence = true;
+      fenceChar = fence.char;
+      fenceLen = fence.length;
+      continue;
+    }
+
+    let effectiveLine = line;
+    if (line.includes("<!--")) {
+      const stripped = stripHtmlCommentsFromLine(line, false);
+      inHtmlComment = stripped.inComment;
+      effectiveLine = stripped.text;
+      if (effectiveLine.trim().length === 0) {
+        continue;
+      }
+    }
+
+    activeMask[i] = true;
+    activeLines[i] = effectiveLine;
+    const hm = ATX_HEADING_RE.exec(effectiveLine);
+    if (hm) {
+      headings.push({
+        level: hm[1].length,
+        title: hm[2].trim(),
+        line: i + 1,
+        startLine: i,
+        endLine: lines.length,
+      });
+    }
+  }
+
+  for (let h = 0; h < headings.length; h += 1) {
+    const current = headings[h];
+    let endLine = lines.length;
+    for (let next = h + 1; next < headings.length; next += 1) {
+      if (headings[next].level <= current.level) {
+        endLine = headings[next].startLine;
+        break;
+      }
+    }
+    current.endLine = endLine;
+  }
+
+  return { normalized, lines, activeMask, activeLines, headings };
+}
+
+function normalizeHeadingKey(raw) {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^#{1,6}[ \t]+/, "")
+    .replace(/[ \t]+#+[ \t]*$/, "")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function stripLeadingSectionNumber(key) {
+  return key.replace(/^\d+(?:\.\d+)*\.?\s+/, "").trim();
+}
+
+/**
+ * Extract requested Markdown heading sections from `specMarkdown`, handling preamble
+ * frontmatter, code fences, HTML comments, duplicate headings, overlapping parent/child
+ * spans, and safe full-spec fallback when omitted, empty, or completely unmatched.
+ */
+export function extractSpecSections(specMarkdown, requestedHeadings) {
+  const { normalized, lines, headings } = scanMarkdownStructure(specMarkdown);
+  const allHeadings = headings.map((h) => ({
+    level: h.level,
+    title: h.title,
+    line: h.line,
+  }));
+
+  if (!Array.isArray(requestedHeadings) || requestedHeadings.length === 0) {
+    return {
+      text: normalized,
+      matched: [],
+      unmatched: [],
+      fallbackToFull: true,
+      allHeadings,
+    };
+  }
+
+  const matched = [];
+  const unmatched = [];
+  const selectedSpans = [];
+
+  for (const rawReq of requestedHeadings) {
+    const reqStr = String(rawReq ?? "").trim();
+    const reqKey = normalizeHeadingKey(reqStr);
+    if (!reqKey) {
+      unmatched.push(reqStr);
+      continue;
+    }
+
+    let hits = headings.filter((h) => normalizeHeadingKey(h.title) === reqKey);
+    if (hits.length === 0) {
+      const strippedReqKey = stripLeadingSectionNumber(reqKey);
+      if (strippedReqKey.length > 0) {
+        hits = headings.filter(
+          (h) => stripLeadingSectionNumber(normalizeHeadingKey(h.title)) === strippedReqKey
+        );
+      }
+    }
+
+    if (hits.length > 0) {
+      matched.push(reqStr);
+      for (const h of hits) {
+        selectedSpans.push({ startLine: h.startLine, endLine: h.endLine });
+      }
+    } else {
+      unmatched.push(reqStr);
+    }
+  }
+
+  if (matched.length === 0) {
+    return {
+      text: normalized,
+      matched: [],
+      unmatched,
+      fallbackToFull: true,
+      allHeadings,
+    };
+  }
+
+  selectedSpans.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+  const mergedSpans = [];
+  for (const span of selectedSpans) {
+    const prev = mergedSpans[mergedSpans.length - 1];
+    if (!prev || span.startLine > prev.endLine) {
+      mergedSpans.push({ startLine: span.startLine, endLine: span.endLine });
+    } else if (span.endLine > prev.endLine) {
+      prev.endLine = span.endLine;
+    }
+  }
+
+  const firstH1 = headings.find((h) => h.level === 1) ?? null;
+  const h1Covered =
+    firstH1 !== null &&
+    mergedSpans.some((s) => firstH1.startLine >= s.startLine && firstH1.startLine < s.endLine);
+
+  const chunks = [];
+  if (firstH1 && !h1Covered) {
+    chunks.push(lines[firstH1.startLine].trimEnd());
+  }
+  for (const span of mergedSpans) {
+    const block = lines.slice(span.startLine, span.endLine).join("\n").trimEnd();
+    if (block.length > 0) {
+      chunks.push(block);
+    }
+  }
+
+  const renderedText = chunks.length > 0 ? `${chunks.join("\n\n")}\n` : "";
+  return {
+    text: renderedText,
+    matched,
+    unmatched,
+    fallbackToFull: false,
+    allHeadings,
+  };
+}
+
+function normalizeCandidateSpecFile(rawToken, { allowBareRootFile = false } = {}) {
+  if (typeof rawToken !== "string") {
+    return null;
+  }
+  let token = rawToken.trim();
+  if (!token) {
+    return null;
+  }
+
+  // Strip balanced Markdown emphasis wrappers without disturbing glob wildcards.
+  if (
+    (token.startsWith("**") && token.endsWith("**") && token.length > 4) ||
+    (token.startsWith("__") && token.endsWith("__") && token.length > 4)
+  ) {
+    token = token.slice(2, -2).trim();
+  }
+
+  token = token.replace(/^["'(:;,!]+/, "").replace(/["'):;,!.]+$/, "");
+  if (!token) {
+    return null;
+  }
+
+  if (
+    token.includes("://") ||
+    /^mailto:/i.test(token) ||
+    /[<>*?{}\[\]]/.test(token) ||
+    token.startsWith("/") ||
+    token.startsWith("\\") ||
+    /^[A-Za-z]:/.test(token)
+  ) {
+    return null;
+  }
+
+  let posix = token.replace(/\\/g, "/");
+  posix = posix.replace(/(?::\d+(?:[:-]\d+)?|#L\d+(?:-L\d+)?)$/i, "");
+  while (posix.startsWith("./")) {
+    posix = posix.slice(2);
+  }
+  if (!posix || posix.endsWith("/")) {
+    return null;
+  }
+
+  const segments = posix.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      return null;
+    }
+  }
+
+  const fileRe = /^(?:\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\.([A-Za-z][A-Za-z0-9]{0,9})$/;
+
+  if (segments.length === 1) {
+    if (!allowBareRootFile) {
+      return null;
+    }
+    const base = segments[0];
+    if (ESTIMATOR_EXCLUDED_BARE_FILES.has(base.toLowerCase())) {
+      return null;
+    }
+    const m = fileRe.exec(base);
+    if (!m || !KNOWN_ROOT_FILE_EXTENSIONS.has(m[1].toLowerCase())) {
+      return null;
+    }
+    return base;
+  }
+
+  if (ESTIMATOR_EXCLUDED_TOP_DIRS.has(segments[0].toLowerCase())) {
+    return null;
+  }
+
+  const dirSegRe = /^[A-Za-z0-9._@-]+$/;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    if (!dirSegRe.test(segments[i])) {
+      return null;
+    }
+  }
+
+  const last = segments[segments.length - 1];
+  if (!fileRe.test(last)) {
+    return null;
+  }
+
+  return segments.join("/");
+}
+
+/**
+ * Deterministically estimate unique repo-relative target file paths referenced in `specMarkdown`,
+ * scanning non-excluded active lines (ignoring preamble frontmatter, fenced code blocks,
+ * HTML comments, audit/out-of-scope/checklist/decision sections, URLs, globs, and quest artifacts).
+ */
+export function estimateSpecTargetFiles(specMarkdown) {
+  const { activeMask, activeLines, headings } = scanMarkdownStructure(specMarkdown);
+  if (activeMask.length === 0) {
+    return [];
+  }
+
+  const excludedLines = new Array(activeMask.length).fill(false);
+  for (const h of headings) {
+    const key = stripLeadingSectionNumber(normalizeHeadingKey(h.title));
+    if (ESTIMATOR_EXCLUDED_HEADINGS.has(key)) {
+      for (let lineIdx = h.startLine; lineIdx < h.endLine; lineIdx += 1) {
+        excludedLines[lineIdx] = true;
+      }
+    }
+  }
+
+  const found = new Set();
+  const urlRe = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s)\]>'"`]+|mailto:[^\s)\]>'"`]+/gi;
+  const backtickRe = /`([^`\r\n]+)`/g;
+  const mdLinkRe = /\[([^\]\r\n]+)\]\(([^)\r\n]+)\)/g;
+
+  for (let i = 0; i < activeMask.length; i += 1) {
+    if (!activeMask[i] || excludedLines[i]) {
+      continue;
+    }
+    const lineWithoutUrls = activeLines[i].replace(urlRe, " ");
+
+    // 1. Inspect backtick-quoted spans (allows both directory-qualified paths and root files).
+    const plainLine = lineWithoutUrls.replace(backtickRe, (_full, inner) => {
+      const trimmed = inner.trim();
+      if (!trimmed) {
+        return " ";
+      }
+      if (!/\s/.test(trimmed)) {
+        const candidate = normalizeCandidateSpecFile(trimmed, { allowBareRootFile: true });
+        if (candidate) {
+          found.add(candidate);
+        }
+      } else {
+        for (const sub of trimmed.split(/[\s,;()]+/)) {
+          const candidate = normalizeCandidateSpecFile(sub, { allowBareRootFile: false });
+          if (candidate) {
+            found.add(candidate);
+          }
+        }
+      }
+      return " ";
+    });
+
+    // 2. Inspect remaining plain text and Markdown link targets for directory-qualified paths.
+    const unwrapped = plainLine.replace(mdLinkRe, " $1 $2 ");
+    for (const rawTok of unwrapped.split(/[\s,;()]+/)) {
+      if (!rawTok || (!rawTok.includes("/") && !rawTok.includes("\\"))) {
+        continue;
+      }
+      const candidate = normalizeCandidateSpecFile(rawTok, { allowBareRootFile: false });
+      if (candidate) {
+        found.add(candidate);
+      }
+    }
+  }
+
+  return [...found].sort();
+}
+
 function hasGlobWildcard(str) {
   return /[*?]/.test(str);
 }
@@ -1905,12 +2429,42 @@ export function validateWavePlan(obj, { protectedPaths = [] } = {}) {
             }
           }
 
+          let specSections;
+          if (task.specSections !== undefined) {
+            if (!Array.isArray(task.specSections)) {
+              errors.push({
+                path: `${tPath}.specSections`,
+                message: "must be an array of strings",
+              });
+            } else {
+              specSections = [];
+              const seenSections = new Set();
+              for (let s = 0; s < task.specSections.length; s += 1) {
+                const rawSec = task.specSections[s];
+                if (!isNonEmptyString(rawSec)) {
+                  errors.push({
+                    path: `${tPath}.specSections[${s}]`,
+                    message: "must be a non-empty string",
+                  });
+                  continue;
+                }
+                const trimmedSec = rawSec.trim();
+                const dedupKey = trimmedSec.toLowerCase();
+                if (!seenSections.has(dedupKey)) {
+                  seenSections.add(dedupKey);
+                  specSections.push(trimmedSec);
+                }
+              }
+            }
+          }
+
           normalizedTasks.push({
             id: task.id,
             title: task.title,
             instructions: task.instructions,
             ownedPaths: normalizedOwned,
             workerProfile,
+            ...(specSections !== undefined ? { specSections } : {}),
           });
         }
 

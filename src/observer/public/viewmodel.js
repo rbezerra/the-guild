@@ -2167,8 +2167,12 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
       }
 
       case "gauntlet_failed": {
-        syntheticState.retryCounts.gauntlet += 1;
-        syntheticState.state = "IMPLEMENTING";
+        const isNonCodeFailure = ev.failureKind === "timeout" || ev.failureKind === "preflight";
+        if (!isNonCodeFailure) {
+          syntheticState.retryCounts.gauntlet += 1;
+        }
+        syntheticState.state =
+          isNonCodeFailure || ev.toState === "BLOCKED_DM" ? "GAUNTLET" : "IMPLEMENTING";
         syntheticState.interruptedState = null;
         break;
       }

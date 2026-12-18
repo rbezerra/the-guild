@@ -284,6 +284,7 @@ export async function runPreflight({
       ok: true,
       exitCode: 0,
       durationMs: 0,
+      timedOut: false,
       summary: "No preflight command configured",
       stdoutText: "",
       stderrText: "",
@@ -340,6 +341,7 @@ export async function runPreflight({
       ok,
       exitCode: res.exitCode ?? null,
       durationMs: res.durationMs ?? 0,
+      timedOut: Boolean(res.timedOut),
       summary: redact(summary, effectiveSecrets),
       stdoutText,
       stderrText,
@@ -467,6 +469,7 @@ export async function runGauntlet({
           attempt,
           verdict: "FAIL",
           preflightOk: false,
+          failureKind: "preflight",
           commands: [],
           excerpt,
           failureSummary,
@@ -550,6 +553,7 @@ export async function runGauntlet({
         exitCode,
         durationMs,
         passed,
+        timedOut: Boolean(res.timedOut),
       });
 
       logStream?.write(
@@ -616,6 +620,14 @@ export async function runGauntlet({
     }
 
     const verdict = requiredFailed ? "FAIL" : "PASS";
+    let failureKind = null;
+    if (requiredFailed) {
+      const requiredFailures = commands.filter((c) => c.required && !c.passed);
+      failureKind =
+        requiredFailures.length > 0 && requiredFailures.every((c) => c.timedOut === true)
+          ? "timeout"
+          : "command_failure";
+    }
     const excerpt =
       failedOutputs.length > 0
         ? redact(distillFailureExcerpt(failedOutputs), effectiveSecrets)
@@ -633,6 +645,7 @@ export async function runGauntlet({
       attempt,
       verdict,
       preflightOk: true,
+      ...(failureKind ? { failureKind } : {}),
       commands,
       excerpt,
       ...(failureSummary ? { failureSummary } : {}),

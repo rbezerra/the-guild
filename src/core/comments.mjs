@@ -661,7 +661,9 @@ export function formatGauntletComment({
     commentKey ??
     (outcome === "blocked_preflight"
       ? `gauntlet-attempt-${attempt}-preflight`
-      : `gauntlet-attempt-${attempt}`);
+      : outcome === "blocked_timeout"
+        ? `gauntlet-attempt-${attempt}-timeout`
+        : `gauntlet-attempt-${attempt}`);
 
   let heading;
   let flavor;
@@ -672,6 +674,10 @@ export function formatGauntletComment({
     heading = `### ⚔️ Gauntlet — Preflight Failed (Attempt #${attempt})`;
     flavor =
       "*The Gauntlet arena failed preflight readiness checks — escalating to the Dungeon Master.*";
+  } else if (outcome === "blocked_timeout") {
+    heading = `### ⚔️ Gauntlet — Trial Timed Out (Attempt #${attempt})`;
+    flavor =
+      "*A required Gauntlet command timed out — escalating to the Dungeon Master instead of spending an Artificer retry. Raise `timeoutsSec.gauntlet` or inspect slow/hanging tests before resuming.*";
   } else if (outcome === "blocked_limit") {
     heading = `### ⚔️ Gauntlet — Trial Failed (Attempt #${attempt})`;
     flavor =
@@ -689,7 +695,11 @@ export function formatGauntletComment({
     lines.push("");
     for (const cmd of commands) {
       const statusLabel = cmd.passed ? "PASS" : "FAIL";
-      const exitVal = cmd.exitCode !== undefined && cmd.exitCode !== null ? cmd.exitCode : "null";
+      const exitVal = cmd.timedOut
+        ? "timeout"
+        : cmd.exitCode !== undefined && cmd.exitCode !== null
+          ? cmd.exitCode
+          : "null";
       const cmdDur = formatOptionalDuration(cmd.durationMs);
       let countSuffix = "";
       if (

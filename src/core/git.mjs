@@ -270,6 +270,26 @@ export async function getDiff(repoPath, fromSha, toSha = null, opts = {}) {
 }
 
 /**
+ * Returns a redacted, LF-normalized `git diff --stat` summary between `fromSha` and `toSha`
+ * (or working tree when `toSha` is omitted).
+ */
+export async function getDiffStat(repoPath, fromSha, toSha = null, opts = {}) {
+  if (!fromSha || (toSha && fromSha === toSha)) {
+    return "";
+  }
+  const normalized = normalizeOpts(opts);
+  const secretValues = Array.isArray(normalized.secretValues) ? normalized.secretValues : [];
+  const args = ["diff", "--stat", "--no-ext-diff", fromSha];
+  if (toSha) {
+    args.push(toSha);
+  }
+  const result = await runGit(repoPath, args, normalized, {
+    extraGlobalArgs: ["-c", "core.quotepath=false"],
+  });
+  return redact(result.stdoutText.replace(/\r\n/g, "\n"), secretValues).trim();
+}
+
+/**
  * Fetches `origin <baseBranch>` unless `opts.offline` is true, and returns ahead/behind counts.
  */
 export async function checkBaseSync(repoPath, baseBranch, opts = {}) {

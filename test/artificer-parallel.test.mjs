@@ -1246,4 +1246,330 @@ describe("parallel wave-based Artificer execution", () => {
     const eventTokenSum = events.reduce((acc, ev) => acc + (ev.usage?.totalTokens ?? 0), 0);
     assert.equal(eventTokenSum, expectedTotal);
   });
+
+  it("injects scoped specSections and compact leaf context into wave sub-workers while preserving safe fallbacks", async () => {
+    const { guildRoot, repoDir, repoSlug } = setupParallelEnv({
+      gauntletCode:
+        'import("./src/index.mjs").then((m) => { if (m.version < 1) process.exit(1); }).catch((e) => { console.error(e); process.exit(1); });',
+    });
+    fs.writeFileSync(
+      path.join(repoDir, "README.md"),
+      "# Sample Repo\n\nUNIQUE_README_CONTEXT_BODY_MARKER\n",
+      "utf8"
+    );
+    rawGit(repoDir, ["add", "README.md"]);
+    rawGit(repoDir, ["commit", "--no-verify", "-m", "docs: add context marker"]);
+    rawGit(repoDir, ["push", "origin", "main"]);
+
+    const github = makeFakeGithub();
+    const multiSectionSpec = [
+      "# Issue #22: Scoped Worker Context",
+      "",
+      "## Component A",
+      "Implement `src/mod-a.mjs` with UNIQUE_COMPONENT_A_BODY.",
+      "",
+      "## Component B",
+      "Implement `src/mod-b.mjs` with UNIQUE_COMPONENT_B_BODY.",
+      "",
+      "## Contracts",
+      "Define `src/contracts.mjs` with UNIQUE_CONTRACTS_BODY.",
+    ].join("\n");
+
+    setMockScenario([
+      { resultText: "# Draft Spec\n\nDetailed specification draft with enough characters for validation." },
+      { resultText: "# Goldfish Combined\n\n- [NIT] Looks clean and ready for synthesis with plenty of detail." },
+      { resultText: multiSectionSpec },
+    ]);
+    const started = await startQuest({
+      guildRoot,
+      repoArg: repoSlug,
+      issueNumber: 22,
+      github,
+      offline: true,
+    });
+    assert.equal(started.ok, true, started.reason);
+
+    const plan = {
+      mode: "waves",
+      rationale: "Foundation + 2 parallel leaf tasks testing scoped sections and fallback",
+      waves: [
+        {
+          index: 1,
+          name: "foundation",
+          kind: "foundation",
+          tasks: [
+            {
+              id: "contracts",
+              title: "Create contracts",
+              instructions: "Create src/contracts.mjs",
+              ownedPaths: ["src/contracts.mjs"],
+              workerProfile: "default",
+            },
+          ],
+        },
+        {
+          index: 2,
+          name: "parallel-modules",
+          kind: "parallel",
+          tasks: [
+            {
+              id: "task-a",
+              title: "Build Component A",
+              instructions: "Create src/mod-a.mjs",
+              ownedPaths: ["src/mod-a.mjs"],
+              workerProfile: "leaf",
+              specSections: ["Component A", "Nonexistent Heading"],
+            },
+            {
+              id: "task-b",
+              title: "Build Component B",
+              instructions: "Create src/mod-b.mjs",
+              ownedPaths: ["src/mod-b.mjs"],
+              workerProfile: "leaf",
+              specSections: ["Completely Unmatched Section"],
+            },
+          ],
+        },
+      ],
+    };
+
+    const router = async (req) => {
+      if (req.step === "artificer-plan-1") {
+        return { structuredOutput: plan };
+      }
+      if (req.step === "artificer-a1-w1-contracts") {
+        return { mutateFiles: { "src/contracts.mjs": "export const BASE = 1;\n" } };
+      }
+      if (req.step.endsWith("-task-a")) {
+        return { mutateFiles: { "src/mod-a.mjs": "export const A = 1;\n" } };
+      }
+      if (req.step.endsWith("-task-b")) {
+        return { mutateFiles: { "src/mod-b.mjs": "export const B = 2;\n" } };
+      }
+      throw new Error(`Unexpected step ${req.step}`);
+    };
+    setMockScenario([router, router, router, router]);
+
+    const approved = await approveSpec({
+      guildRoot,
+      questId: started.questId,
+      github,
+      offline: false,
+    });
+    assert.equal(approved.ok, true, approved.reason);
+
+    // 1. Planner prompt includes ## Available Specification Headings
+    const plannerPrompt = fs.readFileSync(
+      path.join(started.questDir, "logs", "prompt-artificer-plan-1.md"),
+      "utf8"
+    );
+    assert.ok(plannerPrompt.includes("## Available Specification Headings"));
+    assert.ok(plannerPrompt.includes("- ## Component A"));
+    assert.ok(plannerPrompt.includes("- ## Component B"));
+
+    // 2. logs/spec-ref.md and logs/context-pack-ref.md exist
+    assert.equal(fs.existsSync(path.join(started.questDir, "logs", "spec-ref.md")), true);
+    assert.equal(fs.existsSync(path.join(started.questDir, "logs", "context-pack-ref.md")), true);
+
+    // 3. Foundation default worker retains full spec and full context pack
+    const foundationPrompt = fs.readFileSync(
+      path.join(started.questDir, "logs", "prompt-artificer-a1-w1-contracts.md"),
+      "utf8"
+    );
+    assert.ok(foundationPrompt.includes("UNIQUE_COMPONENT_A_BODY"));
+    assert.ok(foundationPrompt.includes("UNIQUE_COMPONENT_B_BODY"));
+    assert.ok(foundationPrompt.includes("UNIQUE_README_CONTEXT_BODY_MARKER"));
+
+    // 4. Scoped leaf worker (partial match) includes Component A, omits Component B body, warns on unmatched, uses compact context
+    const taskAPrompt = fs.readFileSync(
+      path.join(started.questDir, "logs", "prompt-artificer-a1-w2-task-a.md"),
+      "utf8"
+    );
+    assert.ok(taskAPrompt.includes("UNIQUE_COMPONENT_A_BODY"));
+    assert.equal(taskAPrompt.includes("UNIQUE_COMPONENT_B_BODY"), false);
+    assert.equal(taskAPrompt.includes("UNIQUE_CONTRACTS_BODY"), false);
+    assert.ok(taskAPrompt.includes("Nonexistent Heading"));
+    assert.ok(taskAPrompt.includes("spec-ref.md"));
+    assert.ok(taskAPrompt.includes("context-pack-ref.md"));
+    assert.ok(taskAPrompt.includes("Compact context summary for `leaf` worker"));
+    assert.equal(taskAPrompt.includes("UNIQUE_README_CONTEXT_BODY_MARKER"), false);
+
+    // 5. Completely unmatched leaf worker falls back safely to full spec while retaining compact leaf context
+    const taskBPrompt = fs.readFileSync(
+      path.join(started.questDir, "logs", "prompt-artificer-a1-w2-task-b.md"),
+      "utf8"
+    );
+    assert.ok(taskBPrompt.includes("UNIQUE_COMPONENT_A_BODY"));
+    assert.ok(taskBPrompt.includes("UNIQUE_COMPONENT_B_BODY"));
+    assert.ok(taskBPrompt.includes("Compact context summary for `leaf` worker"));
+    assert.equal(taskBPrompt.includes("UNIQUE_README_CONTEXT_BODY_MARKER"), false);
+  });
+
+  it("skips wave planner via minFilesForWaves when spec targets fewer files and invokes planner at/above threshold or indeterminate (0 files)", async () => {
+    // Sub-case 1: 2 estimated files < minFilesForWaves (4) -> skips planner cleanly
+    const envSmall = setupParallelEnv({
+      manifestOverrides: {
+        artificerParallel: {
+          enabled: true,
+          maxWorkers: 2,
+          maxPlanRetries: 2,
+          plannerTimeoutSec: 30,
+          workerTimeoutSec: 30,
+          fallbackToSingle: true,
+          minFilesForWaves: 4,
+        },
+      },
+    });
+    const ghSmall = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft Spec\n\nDetailed specification draft with enough characters for validation." },
+      { resultText: "# Goldfish Combined\n\n- [NIT] Looks clean and ready for synthesis with plenty of detail." },
+      {
+        resultText: [
+          "# Small Two-File Feature",
+          "",
+          "## Implementation",
+          "Update `src/index.mjs` and `test/app.test.mjs`.",
+        ].join("\n"),
+      },
+    ]);
+    const startedSmall = await startQuest({
+      guildRoot: envSmall.guildRoot,
+      repoArg: envSmall.repoSlug,
+      issueNumber: 22,
+      github: ghSmall,
+      offline: true,
+    });
+    assert.equal(startedSmall.ok, true, startedSmall.reason);
+
+    const smallSteps = [];
+    const progressEvents = [];
+    setMockScenario([
+      (req) => {
+        smallSteps.push(req.step);
+        return {
+          mutateFiles: { "src/index.mjs": "export const version = 2;\n" },
+          resultText: "Updated index in single mode.",
+        };
+      },
+    ]);
+
+    const resSmall = await approveSpec({
+      guildRoot: envSmall.guildRoot,
+      questId: startedSmall.questId,
+      github: ghSmall,
+      offline: false,
+      onProgress: (ev) => progressEvents.push(ev),
+    });
+    assert.equal(resSmall.ok, true, resSmall.reason);
+    assert.deepEqual(smallSteps, ["artificer-1"]);
+
+    const smallEvents = readEvents(startedSmall.questDir);
+    const skipEv = smallEvents.find((e) => e.eventType === "wave_plan_ready");
+    assert.ok(skipEv, "Expected wave_plan_ready event on threshold skip");
+    assert.equal(skipEv.status, "skipped_threshold");
+    assert.equal(skipEv.mode, "single");
+    assert.equal(skipEv.actor, "artificer");
+    assert.equal(skipEv.step, "artificer-plan-1");
+    assert.equal(skipEv.attempt, 1);
+    assert.equal(skipEv.totalWaves, 0);
+    assert.equal(skipEv.usage, undefined);
+
+    const skipProgress = progressEvents.find(
+      (ev) => ev.type === "step_completed" && ev.step === "artificer-plan-1"
+    );
+    assert.ok(skipProgress, "Expected step_completed progress notification on threshold skip");
+    assert.equal(skipProgress.persona, "artificer");
+    assert.equal(skipProgress.stage, "IMPLEMENTING");
+    assert.equal(skipProgress.attempt, 1);
+    assert.ok(skipProgress.label.includes("Wave planner skipped"));
+
+    // Sub-case 2: 4 estimated files >= minFilesForWaves (4) -> invokes wave planner normally
+    const envLarge = setupParallelEnv({
+      manifestOverrides: {
+        artificerParallel: {
+          enabled: true,
+          maxWorkers: 2,
+          minFilesForWaves: 4,
+        },
+      },
+    });
+    const ghLarge = makeFakeGithub();
+    setMockScenario([
+      { resultText: "# Draft Spec\n\nDetailed specification draft with enough characters for validation." },
+      { resultText: "# Goldfish Combined\n\n- [NIT] Looks clean and ready for synthesis with plenty of detail." },
+      {
+        resultText: [
+          "# Four-File Feature",
+          "",
+          "## Implementation",
+          "Update `src/a.mjs`, `src/b.mjs`, `src/index.mjs`, and `test/app.test.mjs`.",
+        ].join("\n"),
+      },
+    ]);
+    const startedLarge = await startQuest({
+      guildRoot: envLarge.guildRoot,
+      repoArg: envLarge.repoSlug,
+      issueNumber: 22,
+      github: ghLarge,
+      offline: true,
+    });
+    assert.equal(startedLarge.ok, true);
+
+    const largeSteps = [];
+    setMockScenario([
+      (req) => {
+        largeSteps.push(req.step);
+        return { structuredOutput: { mode: "single", rationale: "Planner decided single.", waves: [] } };
+      },
+      (req) => {
+        largeSteps.push(req.step);
+        return { mutateFiles: { "src/index.mjs": "export const version = 3;\n" } };
+      },
+    ]);
+    const resLarge = await approveSpec({
+      guildRoot: envLarge.guildRoot,
+      questId: startedLarge.questId,
+      github: ghLarge,
+      offline: false,
+    });
+    assert.equal(resLarge.ok, true, resLarge.reason);
+    assert.deepEqual(largeSteps, ["artificer-plan-1", "artificer-1"]);
+
+    // Sub-case 3: Prose-only spec (0 estimated files -> indeterminate) -> invokes wave planner normally
+    const envProse = setupParallelEnv({
+      manifestOverrides: {
+        artificerParallel: {
+          enabled: true,
+          maxWorkers: 2,
+          minFilesForWaves: 4,
+        },
+      },
+    });
+    const ghProse = makeFakeGithub();
+    const startedProse = await startToCheckpoint1({
+      guildRoot: envProse.guildRoot,
+      repoSlug: envProse.repoSlug,
+      github: ghProse,
+    });
+    const proseSteps = [];
+    setMockScenario([
+      (req) => {
+        proseSteps.push(req.step);
+        return { structuredOutput: { mode: "single", rationale: "Planner ran on prose spec.", waves: [] } };
+      },
+      (req) => {
+        proseSteps.push(req.step);
+        return { mutateFiles: { "src/index.mjs": "export const version = 4;\n" } };
+      },
+    ]);
+    const resProse = await approveSpec({
+      guildRoot: envProse.guildRoot,
+      questId: startedProse.questId,
+      github: ghProse,
+      offline: false,
+    });
+    assert.equal(resProse.ok, true, resProse.reason);
+    assert.deepEqual(proseSteps, ["artificer-plan-1", "artificer-1"]);
+  });
 });

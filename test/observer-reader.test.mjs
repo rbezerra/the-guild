@@ -1802,4 +1802,134 @@ describe("observer/chronicle: artifactRefs deserialization, allowlist parity, sa
     assert.deepEqual(projected.bardLanguages, ["en"]);
     assert.equal(projected.party.bard.status, "done");
   });
+
+  it("reconciles projectReplayViewModel 1-to-1 with buildQuestViewModel on gauntlet_failed timeout, preflight, and command_failure transitions", () => {
+    for (const kind of ["timeout", "preflight"]) {
+      const events = [
+        { seq: 1, ts: "2026-12-15T00:00:00Z", eventType: "quest_started", actor: "guild" },
+        { seq: 2, ts: "2026-12-15T00:01:00Z", eventType: "spec_ready", actor: "sage" },
+        { seq: 3, ts: "2026-12-15T00:02:00Z", eventType: "spec_approved", actor: "dm" },
+        { seq: 4, ts: "2026-12-15T00:03:00Z", eventType: "attempt_started", actor: "guild", attempt: 1 },
+        { seq: 5, ts: "2026-12-15T00:04:00Z", eventType: "attempt_checkpointed", actor: "artificer", attempt: 1 },
+        {
+          seq: 6,
+          ts: "2026-12-15T00:05:00Z",
+          eventType: "gauntlet_failed",
+          fromState: "GAUNTLET",
+          toState: "BLOCKED_DM",
+          actor: "guild",
+          attempt: 1,
+          failureKind: kind,
+          summary: `Gauntlet ${kind} failure`,
+        },
+        {
+          seq: 7,
+          ts: "2026-12-15T00:05:01Z",
+          eventType: "quest_blocked",
+          fromState: "GAUNTLET",
+          toState: "BLOCKED_DM",
+          actor: "guild",
+          attempt: 1,
+          summary: `Gauntlet ${kind} failure`,
+        },
+      ];
+
+      const liveVm = buildQuestViewModel({
+        state: {
+          questId: `q-${kind}`,
+          repoSlug: "the-guild",
+          state: "BLOCKED_DM",
+          interruptedState: "GAUNTLET",
+          illusionistEnabled: false,
+          paladinEnabled: false,
+          retryCounts: { spec: 0, illusionist: 0, gauntlet: 0, paladin: 0, artificerAttempts: 1 },
+          escalation: {
+            reason: `Gauntlet ${kind} failure`,
+            failedState: "GAUNTLET",
+            summary: `Gauntlet ${kind} failure`,
+          },
+        },
+        events,
+      });
+
+      const replayVm = projectReplayViewModel({
+        baseViewModel: liveVm,
+        events,
+        upToIndex: events.length - 1,
+      });
+
+      assert.equal(replayVm.state, "BLOCKED_DM");
+      assert.equal(replayVm.interruptedState, "GAUNTLET");
+      assert.equal(replayVm.retries.gauntlet.used, 0);
+      assert.equal(replayVm.state, liveVm.state);
+      assert.equal(replayVm.interruptedState, liveVm.interruptedState);
+      assert.equal(replayVm.retries.gauntlet.used, liveVm.retries.gauntlet.used);
+    }
+
+    // command_failure: retryable (IMPLEMENTING) vs retry-limit block (BLOCKED_DM)
+    const cmdEvents = [
+      { seq: 1, ts: "2026-12-15T00:00:00Z", eventType: "quest_started", actor: "guild" },
+      { seq: 2, ts: "2026-12-15T00:01:00Z", eventType: "spec_ready", actor: "sage" },
+      { seq: 3, ts: "2026-12-15T00:02:00Z", eventType: "spec_approved", actor: "dm" },
+      { seq: 4, ts: "2026-12-15T00:03:00Z", eventType: "attempt_started", actor: "guild", attempt: 1 },
+      { seq: 5, ts: "2026-12-15T00:04:00Z", eventType: "attempt_checkpointed", actor: "artificer", attempt: 1 },
+      {
+        seq: 6,
+        ts: "2026-12-15T00:05:00Z",
+        eventType: "gauntlet_failed",
+        fromState: "GAUNTLET",
+        toState: "IMPLEMENTING",
+        actor: "guild",
+        attempt: 1,
+        failureKind: "command_failure",
+      },
+      { seq: 7, ts: "2026-12-15T00:06:00Z", eventType: "attempt_started", actor: "guild", attempt: 2 },
+      { seq: 8, ts: "2026-12-15T00:07:00Z", eventType: "attempt_checkpointed", actor: "artificer", attempt: 2 },
+      {
+        seq: 9,
+        ts: "2026-12-15T00:08:00Z",
+        eventType: "gauntlet_failed",
+        fromState: "GAUNTLET",
+        toState: "BLOCKED_DM",
+        actor: "guild",
+        attempt: 2,
+        failureKind: "command_failure",
+      },
+      {
+        seq: 10,
+        ts: "2026-12-15T00:08:01Z",
+        eventType: "quest_blocked",
+        fromState: "GAUNTLET",
+        toState: "BLOCKED_DM",
+        actor: "guild",
+        attempt: 2,
+      },
+    ];
+
+    const cmdBaseVm = buildQuestViewModel({
+      state: {
+        questId: "q-cmd-fail",
+        repoSlug: "the-guild",
+        state: "BLOCKED_DM",
+        interruptedState: "GAUNTLET",
+        illusionistEnabled: false,
+        paladinEnabled: false,
+        retryCounts: { spec: 0, illusionist: 0, gauntlet: 2, paladin: 0, artificerAttempts: 2 },
+      },
+      events: cmdEvents,
+    });
+
+    const atRetry = projectReplayViewModel({ baseViewModel: cmdBaseVm, events: cmdEvents, upToIndex: 5 });
+    assert.equal(atRetry.state, "IMPLEMENTING");
+    assert.equal(atRetry.retries.gauntlet.used, 1);
+
+    const atLimitBlock = projectReplayViewModel({
+      baseViewModel: cmdBaseVm,
+      events: cmdEvents,
+      upToIndex: 9,
+    });
+    assert.equal(atLimitBlock.state, "BLOCKED_DM");
+    assert.equal(atLimitBlock.interruptedState, "GAUNTLET");
+    assert.equal(atLimitBlock.retries.gauntlet.used, 2);
+  });
 });

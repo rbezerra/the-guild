@@ -4,6 +4,21 @@
   "model": null,
   "effort": null,
   "secretEnvVars": [],
+  "artificerParallel": {
+    "enabled": false,
+    "maxWorkers": 2,
+    "minFilesForWaves": 4
+  },
+  "roleOverrides": {
+    "sage": { "model": null, "effort": "high" },
+    "goldfish": { "model": null, "effort": "high" },
+    "artificerPlanner": { "model": null, "effort": "high" },
+    "artificer": { "model": null, "effort": "medium" },
+    "artificerWorker": { "model": null, "effort": "low" },
+    "artificerFix": { "model": null, "effort": "low" },
+    "paladin": { "model": null, "effort": "medium" },
+    "bard": { "model": null, "effort": "medium" }
+  },
   "adapters": {
     "agy": {
       "binaryPath": null

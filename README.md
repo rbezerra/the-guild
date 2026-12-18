@@ -30,7 +30,18 @@
 ## Configuration
 
 * **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `illusionistEnabled`, `paladinEnabled`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits` (including `retryLimits.illusionist`, default `3`), `timeoutsSec` (including `timeoutsSec.illusionist`, default `300`), optional `handoffHooks`, and `gauntlet` commands without machine-local paths.
-* **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, adapter binary overrides, and `secretEnvVars`.
+* **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, `roleOverrides`, `artificerParallel` overrides, adapter binary overrides, and `secretEnvVars`.
+
+### Cost-Tiered Role Overrides, Wave Tuning & Gauntlet Timeouts
+
+* **Cost-Tiered `roleOverrides` (`guild.local.json`):** Configure per-role `{ "model": "<name-or-null>", "effort": "<level-or-null>" }` overrides for `sage`, `goldfish`, `illusionist`, `artificerPlanner`, `artificer`, `artificerWorker`, `artificerFix`, `paladin`, and `bard` (see `guild.local.example.json` for a recommended preset keeping stronger effort on `sage`, `goldfish`, and `artificerPlanner` while routing leaf workers and surgical fixes to faster/lower-effort tiers).
+  * **Fallback & precedence chains:**
+    * Default roles (`sage`, `goldfish`, `illusionist`, `artificer`, `paladin`, `bard`): CLI `--model`/`--effort` → `roleOverrides.<role>` → `guild.local.json` base `model`/`effort`.
+    * `artificer` (`profile: "planner"`): `roleOverrides.artificerPlanner` → CLI `--model`/`--effort` → `roleOverrides.artificer` → base.
+    * `artificer` (`profile: "leaf"`): CLI `--worker-model`/`--worker-effort` → `roleOverrides.artificerWorker` → CLI `--model`/`--effort` → `roleOverrides.artificer` → base.
+    * `artificer` (`profile: "fix"`, used on surgical post-Gauntlet and post-Paladin retries): CLI `--model`/`--effort` → `roleOverrides.artificerFix` → `roleOverrides.artificer` → base.
+* **Parallel Wave Tuning (`artificerParallel`):** Both `repos/<repo-slug>.json` and `guild.local.json` accept `enabled`, `maxWorkers` (`1..8`), and `minFilesForWaves` (`null` or integer `>= 0`; default `null`). When `minFilesForWaves` is positive, Attempt 1 skips the wave planner and runs single-Artificer mode directly if the spec references fewer than `minFilesForWaves` target files (0 extracted files is treated as indeterminate and still invokes the planner). Set `"minFilesForWaves": 0` in `guild.local.json` to disable a positive manifest threshold locally.
+* **Gauntlet Timeout Escalation (`failureKind: "timeout"`):** When a Gauntlet run fails solely because required command(s) timed out, The Guild halts immediately in `BLOCKED_DM` with an actionable escalation message instead of incrementing `retryCounts.gauntlet` or spending an Artificer retry. After raising `timeoutsSec.gauntlet` or fixing slow/hanging tests, `guild quest resume <quest-id>` re-runs `GAUNTLET` directly without invoking Artificer.
 
 ### Declarative Handoff-Log Hooks (`handoffHooks`)
 

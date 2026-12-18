@@ -800,6 +800,159 @@ test("runGauntlet combines test failure + compiler failure under continueOnFail,
 
     assert.equal(passReport.verdict, "PASS");
     assert.equal(Object.hasOwn(passReport, "failureSummary"), false);
+    assert.equal(Object.hasOwn(passReport, "failureKind"), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runPreflight and runGauntlet classify timedOut and failureKind accurately across preflight, timeout, mixed, and optional failures", async () => {
+  const tmpDir = makeTempDir("guild-gauntlet-kind-");
+  try {
+    // 1. runPreflight reports timedOut: false when unconfigured and timedOut: true on timeout
+    const unconfiguredPreflight = await runPreflight({
+      preflightCmd: null,
+      repoPath: tmpDir,
+    });
+    assert.equal(unconfiguredPreflight.ok, true);
+    assert.equal(unconfiguredPreflight.timedOut, false);
+
+    const timedOutPreflight = await runPreflight({
+      preflightCmd: ["node", "-e", "setTimeout(() => {}, 5000)"],
+      repoPath: tmpDir,
+      timeoutMs: 100,
+      exec: async () => ({
+        exitCode: null,
+        durationMs: 100,
+        timedOut: true,
+        stdoutText: "",
+        stderrText: "",
+      }),
+    });
+    assert.equal(timedOutPreflight.ok, false);
+    assert.equal(timedOutPreflight.timedOut, true);
+
+    // 2. Preflight failure -> failureKind: "preflight"
+    const preflightFailReport = await runGauntlet({
+      manifest: {
+        timeoutsSec: { gauntlet: 10 },
+        gauntlet: {
+          preflightCmd: ["db-check"],
+          commands: [{ name: "test", cmd: ["node", "--test"], required: true }],
+        },
+      },
+      repoPath: tmpDir,
+      attempt: 1,
+      exec: async () => ({
+        exitCode: 1,
+        durationMs: 15,
+        timedOut: false,
+        stdoutText: "",
+        stderrText: "db unavailable",
+      }),
+    });
+    assert.equal(preflightFailReport.verdict, "FAIL");
+    assert.equal(preflightFailReport.preflightOk, false);
+    assert.equal(preflightFailReport.failureKind, "preflight");
+
+    // 3. Required command timeout -> failureKind: "timeout" & commands[0].timedOut === true
+    const timeoutReport = await runGauntlet({
+      manifest: {
+        timeoutsSec: { gauntlet: 1 },
+        gauntlet: {
+          commands: [{ name: "slow-tests", cmd: ["node", "--test"], required: true }],
+        },
+      },
+      repoPath: tmpDir,
+      attempt: 1,
+      exec: async () => ({
+        exitCode: null,
+        durationMs: 1000,
+        timedOut: true,
+        stdoutText: "hanging...",
+        stderrText: "",
+      }),
+    });
+    assert.equal(timeoutReport.verdict, "FAIL");
+    assert.equal(timeoutReport.failureKind, "timeout");
+    assert.equal(timeoutReport.commands[0].timedOut, true);
+    assert.equal(timeoutReport.commands[0].passed, false);
+
+    // 4. Non-zero exit code -> failureKind: "command_failure"
+    const exitFailReport = await runGauntlet({
+      manifest: {
+        timeoutsSec: { gauntlet: 10 },
+        gauntlet: {
+          commands: [{ name: "test", cmd: ["node", "--test"], required: true }],
+        },
+      },
+      repoPath: tmpDir,
+      attempt: 1,
+      exec: async () => ({
+        exitCode: 1,
+        durationMs: 25,
+        timedOut: false,
+        stdoutText: "assertion failed",
+        stderrText: "",
+      }),
+    });
+    assert.equal(exitFailReport.verdict, "FAIL");
+    assert.equal(exitFailReport.failureKind, "command_failure");
+    assert.equal(exitFailReport.commands[0].timedOut, false);
+
+    // 5. Mixed failures under continueOnFail: true (required exit failure + required timeout) -> "command_failure"
+    let callIdx = 0;
+    const mixedReport = await runGauntlet({
+      manifest: {
+        timeoutsSec: { gauntlet: 10 },
+        gauntlet: {
+          commands: [
+            { name: "unit", cmd: ["node", "unit"], required: true, continueOnFail: true },
+            { name: "e2e", cmd: ["node", "e2e"], required: true },
+          ],
+        },
+      },
+      repoPath: tmpDir,
+      attempt: 1,
+      exec: async () => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return { exitCode: 1, durationMs: 20, timedOut: false, stdoutText: "unit failed", stderrText: "" };
+        }
+        return { exitCode: null, durationMs: 1000, timedOut: true, stdoutText: "", stderrText: "" };
+      },
+    });
+    assert.equal(mixedReport.verdict, "FAIL");
+    assert.equal(mixedReport.failureKind, "command_failure");
+    assert.equal(mixedReport.commands[0].timedOut, false);
+    assert.equal(mixedReport.commands[1].timedOut, true);
+
+    // 6. Optional exit failure + required timeout -> failureKind: "timeout"
+    let optIdx = 0;
+    const optPlusTimeout = await runGauntlet({
+      manifest: {
+        timeoutsSec: { gauntlet: 10 },
+        gauntlet: {
+          commands: [
+            { name: "lint", cmd: ["node", "lint"], required: false },
+            { name: "test", cmd: ["node", "test"], required: true },
+          ],
+        },
+      },
+      repoPath: tmpDir,
+      attempt: 1,
+      exec: async () => {
+        optIdx += 1;
+        if (optIdx === 1) {
+          return { exitCode: 1, durationMs: 15, timedOut: false, stdoutText: "lint warn", stderrText: "" };
+        }
+        return { exitCode: null, durationMs: 1000, timedOut: true, stdoutText: "", stderrText: "" };
+      },
+    });
+    assert.equal(optPlusTimeout.verdict, "FAIL");
+    assert.equal(optPlusTimeout.failureKind, "timeout");
+    assert.equal(optPlusTimeout.commands[0].timedOut, false);
+    assert.equal(optPlusTimeout.commands[1].timedOut, true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

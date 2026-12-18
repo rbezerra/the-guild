@@ -316,6 +316,12 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
         DEFAULT_ARTIFICER_PARALLEL.fallbackToSingle
       )
     ),
+    minFilesForWaves: resolveSetting(
+      undefined,
+      localParallel.minFilesForWaves,
+      manifestParallel.minFilesForWaves,
+      DEFAULT_ARTIFICER_PARALLEL.minFilesForWaves
+    ),
     workerModel: cliWorkerModel !== undefined ? cliWorkerModel : null,
     workerEffort: cliWorkerEffort !== undefined ? cliWorkerEffort : null,
   };
@@ -363,7 +369,7 @@ function pickFirstNonEmpty(...candidates) {
 
 /**
  * Resolve effective model and effort for a specific role and optional profile
- * (`"default"`, `"planner"`, or `"leaf"`) while preserving CLI-vs-local provenance
+ * (`"default"`, `"planner"`, `"leaf"`, or `"fix"`) while preserving CLI-vs-local provenance
  * so workstation-local `localConfig.model`/`effort` never shadows `roleOverrides`.
  */
 export function resolveRoleModelEffort({
@@ -441,6 +447,19 @@ export function resolveRoleModelEffort({
     resolvedEffort = pickFirstNonEmpty(
       overrides.artificerPlanner?.effort,
       explicitCliEffort,
+      overrides.artificer?.effort,
+      baseEffort
+    );
+  } else if (role === "artificer" && profile === "fix") {
+    resolvedModel = pickFirstNonEmpty(
+      explicitCliModel,
+      overrides.artificerFix?.model,
+      overrides.artificer?.model,
+      baseModel
+    );
+    resolvedEffort = pickFirstNonEmpty(
+      explicitCliEffort,
+      overrides.artificerFix?.effort,
       overrides.artificer?.effort,
       baseEffort
     );
