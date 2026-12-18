@@ -485,6 +485,25 @@ describe("core/comments formatters and helpers", () => {
     assert.ok(specialChars.includes("``` `weird``path`:3 ```"));
     assert.ok(specialChars.includes("**handles \\*bold\\* \\_italic\\_ line2**"));
     assert.ok(specialChars.includes("expected \\<b\\>ok\\</b\\> with \\`tick\\`"));
+
+    // 7. blocked_timeout outcome renders distinct heading, flavor, default key, and (exit timeout, ...)
+    const blockedTimeout = formatGauntletComment({
+      questId: "q-27",
+      attempt: 2,
+      outcome: "blocked_timeout",
+      durationMs: 300000,
+      report: {
+        failureKind: "timeout",
+        commands: [
+          { name: "test", passed: false, exitCode: null, timedOut: true, durationMs: 300000 },
+        ],
+        excerpt: "[command: test exit=timeout]\n[timed out after 300000ms]",
+      },
+    });
+    assert.ok(blockedTimeout.includes("### ⚔️ Gauntlet — Trial Timed Out (Attempt #2)"));
+    assert.ok(blockedTimeout.includes("timeoutsSec.gauntlet"));
+    assert.ok(blockedTimeout.includes("- `test`: **FAIL** (exit timeout, 5m 0s)"));
+    assert.ok(blockedTimeout.includes("<!-- guild-comment: q-27:gauntlet-attempt-2-timeout -->"));
   });
 
   it("formats Paladin comments distinctly for approve, request_changes_retry, and request_changes_blocked", () => {

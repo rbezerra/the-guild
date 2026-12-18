@@ -34,6 +34,8 @@ You are **strictly restricted** to creating, modifying, renaming, or deleting fi
 
 ## Approved Specification
 
+_Note: The specification below may be scoped to the headings relevant to task `{{TASK_ID}}`. If a read-only full spec reference path is listed below, you may read it on demand if broader context is needed._
+
 {{SPEC_MD}}
 
 ## Approved Visual & UX Design Specification
@@ -45,5 +47,7 @@ You are **strictly restricted** to creating, modifying, renaming, or deleting fi
 {{FEEDBACK}}
 
 ## Context Pack
+
+_Note: `leaf` workers receive a compact metadata and pointer summary here. Read repository files directly from your worktree `cwd`, or inspect the read-only reference files listed below if broader context is needed._
 
 {{CONTEXT_PACK}}

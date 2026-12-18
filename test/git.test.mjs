@@ -24,6 +24,7 @@ import {
   diffFilesNoIndex,
   getCurrentBranch,
   getDiff,
+  getDiffStat,
   getHeadSha,
   listChangedFiles,
   listModifiedPreexistingTests,
@@ -1019,5 +1020,34 @@ describe("allowedProtectedPaths audit and handoff hook commit/recovery", () => {
     );
     assert.equal(rawGit(repoDir, ["show", "-s", "--format=%P", nonHookCommit.sha]), hookCommit.sha);
     assert.equal(await detectUnpersistedHandoffCommit(repoDir, hookCommit.sha, opts), null);
+  });
+
+  it("getDiffStat returns accurate --stat output, handles identical SHAs, and redacts secretValues", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", "feature/diff-stat-test", opts);
+
+    // Identical SHAs -> empty string
+    assert.equal(await getDiffStat(repoDir, baseSha, baseSha, opts), "");
+    assert.equal(await getDiffStat(repoDir, null, baseSha, opts), "");
+
+    const secretToken = "ghp_secretfilename1234567890";
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Updated README\nLine 2\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, `note-${secretToken}.txt`), "hello\n", "utf8");
+    const cp = await createCheckpointCommit(
+      repoDir,
+      1,
+      path.join(guildRoot, "artifacts/diff-stat-1.patch"),
+      opts
+    );
+
+    const stat = await getDiffStat(repoDir, baseSha, cp.sha, {
+      ...opts,
+      secretValues: [secretToken],
+    });
+    assert.ok(stat.includes("README.md"));
+    assert.ok(stat.includes("2 files changed"));
+    assert.equal(stat.includes(secretToken), false);
+    assert.ok(stat.includes("[REDACTED]"));
   });
 });

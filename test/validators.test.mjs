@@ -17,7 +17,9 @@ import {
   DEFAULT_TIMEOUTS_SEC,
   HANDOFF_PLACEHOLDER_RE,
   compileGlobMatcher,
+  estimateSpecTargetFiles,
   extractFirstH1Heading,
+  extractSpecSections,
   findUnresolvedCheckpoints,
   getEffectiveProtectedPaths,
   isForbiddenSecretFile,
@@ -1100,6 +1102,7 @@ test("validateManifest and validateLocalConfig validate artificerParallel and ro
     plannerTimeoutSec: 180,
     workerTimeoutSec: null,
     fallbackToSingle: true,
+    minFilesForWaves: null,
   });
   assert.deepEqual(ALLOWED_ROLE_OVERRIDE_KEYS, [
     "sage",
@@ -1108,6 +1111,7 @@ test("validateManifest and validateLocalConfig validate artificerParallel and ro
     "artificer",
     "artificerPlanner",
     "artificerWorker",
+    "artificerFix",
     "paladin",
     "bard",
   ]);
@@ -1840,4 +1844,441 @@ test("getEffectiveProtectedPaths deduplicates, preserves immutability, and block
     { protectedPaths: effectiveProtected }
   );
   assert.equal(allowedPlan.ok, true, JSON.stringify(allowedPlan.errors));
+});
+
+test("validateManifest, validateLocalConfig, resolveConfig, resolveRoleModelEffort, and guild.local.example.json support artificerFix and minFilesForWaves", () => {
+  // 1. Validate guild.local.example.json directly against validateLocalConfig
+  const exampleRaw = JSON.parse(
+    fs.readFileSync(path.join(ROOT, "guild.local.example.json"), "utf8")
+  );
+  const exampleRes = validateLocalConfig(exampleRaw, { fromFile: true });
+  assert.equal(exampleRes.ok, true, JSON.stringify(exampleRes.errors));
+  assert.equal(exampleRes.value.artificerParallel.minFilesForWaves, 4);
+  assert.deepEqual(exampleRes.value.roleOverrides.artificerFix, { model: null, effort: "low" });
+
+  // 2. minFilesForWaves accepts null, 0, and positive integers in both manifest and local config
+  for (const validThreshold of [null, 0, 4]) {
+    const mRes = validateManifest(
+      minimalManifest({ artificerParallel: { minFilesForWaves: validThreshold } })
+    );
+    assert.equal(mRes.ok, true, `manifest minFilesForWaves=${String(validThreshold)}`);
+    assert.equal(mRes.value.artificerParallel.minFilesForWaves, validThreshold);
+
+    const lRes = validateLocalConfig({
+      schemaVersion: 1,
+      artificerParallel: { minFilesForWaves: validThreshold },
+    });
+    assert.equal(lRes.ok, true, `local minFilesForWaves=${String(validThreshold)}`);
+    assert.equal(lRes.value.artificerParallel.minFilesForWaves, validThreshold);
+  }
+
+  // 3. minFilesForWaves rejects negative, float, string, boolean
+  for (const invalidThreshold of [-1, 1.5, "4", true]) {
+    const mBad = validateManifest(
+      minimalManifest({ artificerParallel: { minFilesForWaves: invalidThreshold } })
+    );
+    assert.equal(mBad.ok, false);
+    assert.equal(mBad.code, "SCHEMA_VIOLATION");
+    assert.ok(mBad.errors.some((e) => e.path === "$.artificerParallel.minFilesForWaves"));
+
+    const lBad = validateLocalConfig({
+      schemaVersion: 1,
+      artificerParallel: { minFilesForWaves: invalidThreshold },
+    });
+    assert.equal(lBad.ok, false);
+    assert.equal(lBad.code, "SCHEMA_VIOLATION");
+    assert.ok(lBad.errors.some((e) => e.path === "$.artificerParallel.minFilesForWaves"));
+  }
+
+  // 4. roleOverrides.artificerFix validation
+  const fixValid = validateLocalConfig({
+    schemaVersion: 1,
+    roleOverrides: {
+      artificerFix: { model: "fix-fast", effort: "low" },
+      artificer: { model: null, effort: null },
+    },
+  });
+  assert.equal(fixValid.ok, true, JSON.stringify(fixValid.errors));
+  assert.deepEqual(fixValid.value.roleOverrides.artificerFix, {
+    model: "fix-fast",
+    effort: "low",
+  });
+
+  const fixInvalid = validateLocalConfig({
+    schemaVersion: 1,
+    roleOverrides: {
+      artificerFix: { model: "", extraKey: "nope" },
+    },
+  });
+  assert.equal(fixInvalid.ok, false);
+  const fixErrPaths = new Set(fixInvalid.errors.map((e) => e.path));
+  assert.ok(fixErrPaths.has("$.roleOverrides.artificerFix.model"));
+  assert.ok(fixErrPaths.has("$.roleOverrides.artificerFix.extraKey"));
+
+  // 5. resolveConfig merging minFilesForWaves (0 in local overrides positive manifest; null inherits)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "guild-fix-cfg-"));
+  try {
+    const reposDir = path.join(tmpDir, "repos");
+    fs.mkdirSync(reposDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(reposDir, "demo.json"),
+      JSON.stringify(
+        minimalManifest({
+          name: "demo",
+          artificerParallel: { enabled: true, maxWorkers: 2, minFilesForWaves: 5 },
+        })
+      ),
+      "utf8"
+    );
+
+    fs.writeFileSync(
+      path.join(tmpDir, "guild.local.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        model: "base-model",
+        effort: "medium",
+        artificerParallel: { minFilesForWaves: 0 },
+        roleOverrides: {
+          artificer: { model: "artificer-main", effort: "high" },
+          artificerFix: { model: "fix-fast", effort: "low" },
+        },
+      }),
+      "utf8"
+    );
+
+    const resolvedZero = resolveConfig({ guildRoot: tmpDir, repoArg: "demo" });
+    assert.equal(resolvedZero.effective.artificerParallel.minFilesForWaves, 0);
+
+    // Null in localConfig inherits manifest minFilesForWaves (5)
+    fs.writeFileSync(
+      path.join(tmpDir, "guild.local.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        model: "base-model",
+        effort: "medium",
+        artificerParallel: { minFilesForWaves: null },
+        roleOverrides: {
+          artificer: { model: "artificer-main", effort: "high" },
+          artificerFix: { model: "fix-fast", effort: "low" },
+        },
+      }),
+      "utf8"
+    );
+    const resolvedInherit = resolveConfig({ guildRoot: tmpDir, repoArg: "demo" });
+    assert.equal(resolvedInherit.effective.artificerParallel.minFilesForWaves, 5);
+
+    // 6. resolveRoleModelEffort precedence for profile: "fix"
+    const stateNoCli = {
+      model: resolvedInherit.effective.model,
+      effort: resolvedInherit.effective.effort,
+      cliModel: null,
+      cliEffort: null,
+    };
+    assert.deepEqual(
+      resolveRoleModelEffort({
+        role: "artificer",
+        profile: "fix",
+        state: stateNoCli,
+        localConfig: resolvedInherit.localConfig,
+      }),
+      { model: "fix-fast", effort: "low" }
+    );
+
+    // CLI --model / --effort takes precedence over roleOverrides.artificerFix
+    assert.deepEqual(
+      resolveRoleModelEffort({
+        role: "artificer",
+        profile: "fix",
+        state: { ...stateNoCli, cliModel: "cli-strong", cliEffort: "max" },
+        localConfig: resolvedInherit.localConfig,
+      }),
+      { model: "cli-strong", effort: "max" }
+    );
+
+    // Fallback: artificerFix unset -> artificer -> base
+    assert.deepEqual(
+      resolveRoleModelEffort({
+        role: "artificer",
+        profile: "fix",
+        state: stateNoCli,
+        localConfig: {
+          model: "base-model",
+          effort: "medium",
+          roleOverrides: {
+            artificer: { model: "artificer-main", effort: "high" },
+          },
+        },
+      }),
+      { model: "artificer-main", effort: "high" }
+    );
+
+    assert.deepEqual(
+      resolveRoleModelEffort({
+        role: "artificer",
+        profile: "fix",
+        state: stateNoCli,
+        localConfig: {
+          model: "base-model",
+          effort: "medium",
+          roleOverrides: {},
+        },
+      }),
+      { model: "base-model", effort: "medium" }
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("validateWavePlan validates optional specSections in lockstep with schemas/wave-plan.schema.json", () => {
+  const wavePlanSchema = JSON.parse(
+    fs.readFileSync(path.join(ROOT, "schemas", "wave-plan.schema.json"), "utf8")
+  );
+  const taskProps = wavePlanSchema.properties.waves.items.properties.tasks.items.properties;
+  assert.deepEqual(taskProps.specSections, {
+    type: "array",
+    items: {
+      type: "string",
+      minLength: 1,
+    },
+  });
+  assert.deepEqual(
+    wavePlanSchema.properties.waves.items.properties.tasks.items.required,
+    ["id", "title", "instructions", "ownedPaths"]
+  );
+
+  // Valid plan with specSections trimmed & deduplicated case-insensitively, plus task omitting specSections
+  const valid = validateWavePlan({
+    mode: "waves",
+    rationale: "Scoped tasks",
+    waves: [
+      {
+        index: 1,
+        name: "parallel-work",
+        kind: "parallel",
+        tasks: [
+          {
+            id: "task-a",
+            title: "Task A",
+            instructions: "Do A",
+            ownedPaths: ["src/a.mjs"],
+            specSections: ["  Component A  ", "component a", "Shared Helpers"],
+          },
+          {
+            id: "task-b",
+            title: "Task B",
+            instructions: "Do B",
+            ownedPaths: ["src/b.mjs"],
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(valid.ok, true, JSON.stringify(valid.errors));
+  assert.deepEqual(valid.value.waves[0].tasks[0].specSections, [
+    "Component A",
+    "Shared Helpers",
+  ]);
+  assert.equal(Object.hasOwn(valid.value.waves[0].tasks[1], "specSections"), false);
+
+  // Reject non-array or empty/non-string items in specSections
+  const badPlan = validateWavePlan({
+    mode: "waves",
+    rationale: "Invalid specSections",
+    waves: [
+      {
+        index: 1,
+        name: "parallel-work",
+        kind: "parallel",
+        tasks: [
+          {
+            id: "bad-a",
+            title: "Bad A",
+            instructions: "Do A",
+            ownedPaths: ["src/a.mjs"],
+            specSections: "not-an-array",
+          },
+          {
+            id: "bad-b",
+            title: "Bad B",
+            instructions: "Do B",
+            ownedPaths: ["src/b.mjs"],
+            specSections: ["Valid", "   ", 42],
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(badPlan.ok, false);
+  assert.equal(badPlan.code, "SCHEMA_VIOLATION");
+  const errPaths = new Set(badPlan.errors.map((e) => e.path));
+  assert.ok(errPaths.has("$.waves[0].tasks[0].specSections"));
+  assert.ok(errPaths.has("$.waves[0].tasks[1].specSections[1]"));
+  assert.ok(errPaths.has("$.waves[0].tasks[1].specSections[2]"));
+});
+
+test("extractSpecSections extracts scoped sections, merges parent/child spans, handles duplicates/mismatches, and ignores fences/comments/preamble frontmatter", () => {
+  const sampleSpec = [
+    "---",
+    "title: Frontmatter Should Be Ignored",
+    "# fake heading inside yaml frontmatter",
+    "---",
+    "",
+    "# Issue #27: Scoped Extraction",
+    "",
+    "## 1. Component A",
+    "Body of Component A.",
+    "",
+    "### Sub A1",
+    "Details of Sub A1.",
+    "",
+    "```md",
+    "## Component A",
+    "# Fake Fenced Heading",
+    "```",
+    "",
+    "~~~text",
+    "## Fake Tilde Heading",
+    "~~~",
+    "",
+    "<!--",
+    "## Commented Heading",
+    "-->",
+    "",
+    "---",
+    "key: value after horizontal rule must NOT be swallowed as frontmatter",
+    "---",
+    "",
+    "## 2. Component B",
+    "Body of Component B.",
+    "",
+    "### Repeated Notes",
+    "First repeated notes block.",
+    "",
+    "## 3. Component C",
+    "Body of Component C.",
+    "",
+    "### Repeated Notes",
+    "Second repeated notes block.",
+  ].join("\n");
+
+  // 1. Exact/numbered/case-insensitive/leading-# normalization + parent/child dedup
+  const parentAndChild = extractSpecSections(sampleSpec, ["## component a", "Sub A1"]);
+  assert.equal(parentAndChild.fallbackToFull, false);
+  assert.deepEqual(parentAndChild.matched, ["## component a", "Sub A1"]);
+  assert.deepEqual(parentAndChild.unmatched, []);
+  assert.ok(parentAndChild.text.includes("# Issue #27: Scoped Extraction"));
+  assert.ok(parentAndChild.text.includes("Body of Component A."));
+  assert.ok(parentAndChild.text.includes("Details of Sub A1."));
+  // Horizontal rule + key: value after Component A stays inside Component A and does NOT swallow Component B
+  assert.ok(parentAndChild.text.includes("key: value after horizontal rule"));
+  assert.equal(parentAndChild.text.includes("Body of Component B."), false);
+  // Sub A1 emitted only once (no duplicate lines)
+  assert.equal(parentAndChild.text.split("Details of Sub A1.").length - 1, 1);
+
+  // Verify fenced, commented, and frontmatter headings were ignored in allHeadings
+  const allTitles = parentAndChild.allHeadings.map((h) => h.title);
+  assert.ok(allTitles.includes("1. Component A"));
+  assert.ok(allTitles.includes("2. Component B"));
+  assert.equal(allTitles.includes("Fake Fenced Heading"), false);
+  assert.equal(allTitles.includes("Fake Tilde Heading"), false);
+  assert.equal(allTitles.includes("Commented Heading"), false);
+
+  // 2. Duplicate heading titles collect ALL matching spans
+  const dupRes = extractSpecSections(sampleSpec, ["Repeated Notes"]);
+  assert.equal(dupRes.fallbackToFull, false);
+  assert.deepEqual(dupRes.matched, ["Repeated Notes"]);
+  assert.ok(dupRes.text.includes("First repeated notes block."));
+  assert.ok(dupRes.text.includes("Second repeated notes block."));
+  assert.equal(dupRes.text.includes("Body of Component A."), false);
+
+  // 3. Partial mismatch populates unmatched while returning matched spans
+  const partial = extractSpecSections(sampleSpec, ["Component B", "Nonexistent Heading"]);
+  assert.equal(partial.fallbackToFull, false);
+  assert.deepEqual(partial.matched, ["Component B"]);
+  assert.deepEqual(partial.unmatched, ["Nonexistent Heading"]);
+  assert.ok(partial.text.includes("Body of Component B."));
+  assert.equal(partial.text.includes("Body of Component C."), false);
+
+  // 4. Safe fallback to full spec when omitted, empty, or completely unmatched
+  const omitted = extractSpecSections(sampleSpec, undefined);
+  assert.equal(omitted.fallbackToFull, true);
+  assert.equal(omitted.text, sampleSpec);
+
+  const empty = extractSpecSections(sampleSpec, []);
+  assert.equal(empty.fallbackToFull, true);
+  assert.equal(empty.text, sampleSpec);
+
+  const unmatched = extractSpecSections(sampleSpec, ["Does Not Exist"]);
+  assert.equal(unmatched.fallbackToFull, true);
+  assert.deepEqual(unmatched.matched, []);
+  assert.deepEqual(unmatched.unmatched, ["Does Not Exist"]);
+  assert.equal(unmatched.text, sampleSpec);
+});
+
+test("estimateSpecTargetFiles scans non-excluded sections, filters noise/globs/URLs/quest artifacts, and returns [] on prose-only specs", () => {
+  const richSpec = [
+    "+++",
+    'title = "TOML frontmatter"',
+    'ignored = "src/from-frontmatter.mjs"',
+    "+++",
+    "",
+    "# Feature Spec",
+    "",
+    "## Design",
+    "Update `src/core/validators.mjs`, `./test/validators.test.mjs`, and `README.md`.",
+    "Also touch `guild.local.example.json` and prompts/roles/artificer-fix.md.",
+    "Ignore JS properties like `timeoutsSec.gauntlet` and `roleOverrides.artificerFix`.",
+    "Ignore URLs https://github.com/org/repo/blob/main/src/url-only.mjs and `https://example.com/a.js`.",
+    "Ignore globs/templates `repos/<slug>.json`, `prompts/roles/*`, `logs/prompt-artificer-*.md`.",
+    "Ignore quest/local paths `quests/demo/issue-1/spec.md`, `logs/spec-ref.md`, `artifacts/report.json`, `.git/config`.",
+    "Ignore bare quest files `spec.md`, `spec.draft.md`, `design.md`, `context-pack.md`, `state.json`, `events.jsonl`, `guild.local.json`.",
+    "",
+    "```js",
+    "// Fenced code path must be ignored: src/fenced-only.mjs",
+    "```",
+    "",
+    "<!-- HTML comment path must be ignored: src/comment-only.mjs -->",
+    "",
+    "## Changes",
+    "Add src\\core\\helper.mjs.",
+    "",
+    "## Live Codebase Audit",
+    "Inspected `src/audit-only.mjs`.",
+    "",
+    "### Audit Subsection",
+    "Also checked `src/audit-sub.mjs`.",
+    "",
+    "## Out of Scope",
+    "Do not edit `src/out-of-scope.mjs` or `package.json`.",
+    "",
+    "### Explicitly Out of Scope",
+    "Do not edit `src/explicitly-out.mjs`.",
+    "",
+    "## Non-Goals",
+    "Skip `src/non-goal.mjs`.",
+    "",
+    "## Open Human Decisions",
+    "Maybe `src/open-decision.mjs`.",
+    "",
+    "## Alternatives Considered",
+    "Considered `src/alternative.mjs`.",
+    "",
+    "## Post-PR DM Checklist",
+    "- [ ] Inspect `src/checklist-only.mjs`.",
+  ].join("\n");
+
+  const files = estimateSpecTargetFiles(richSpec);
+  assert.deepEqual(files, [
+    "README.md",
+    "guild.local.example.json",
+    "prompts/roles/artificer-fix.md",
+    "src/core/helper.mjs",
+    "src/core/validators.mjs",
+    "test/validators.test.mjs",
+  ]);
+
+  // Prose-only spec returns empty array
+  const proseOnly = "# Simple Goal\n\nImprove clarity and reduce latency across the system.\n";
+  assert.deepEqual(estimateSpecTargetFiles(proseOnly), []);
 });

@@ -400,6 +400,64 @@ function formatPaladinFeedback(report) {
   return lines.join("\n");
 }
 
+function formatGauntletRetryFeedback(report) {
+  if (
+    !report ||
+    report.verdict !== "FAIL" ||
+    report.preflightOk === false ||
+    report.failureKind === "timeout"
+  ) {
+    return "";
+  }
+
+  const parts = [];
+  const failures = Array.isArray(report.failureSummary?.failures)
+    ? report.failureSummary.failures
+    : [];
+  if (failures.length > 0) {
+    const MAX_SUMMARY_FAILURES = 20;
+    const listed = failures.slice(0, MAX_SUMMARY_FAILURES);
+    const total =
+      Number.isInteger(report.failureSummary?.totalFailures) &&
+      report.failureSummary.totalFailures >= failures.length
+        ? report.failureSummary.totalFailures
+        : failures.length;
+    const summaryLines = ["### Failing Tests Summary"];
+    for (const f of listed) {
+      const cmdTag = f.command ? `[${f.command}] ` : "";
+      const loc = f.file
+        ? Number.isInteger(f.line) && f.line > 0
+          ? `${f.file}:${f.line}`
+          : f.file
+        : "";
+      const name = String(f.name ?? "").replace(/\s+/g, " ").trim();
+      const reason = f.reason ? String(f.reason).replace(/\s+/g, " ").trim() : "";
+      let line = `- ${cmdTag}`;
+      if (loc && name) {
+        line += `${loc} — ${name}`;
+      } else if (loc) {
+        line += loc;
+      } else {
+        line += name || "failing test";
+      }
+      if (reason) {
+        line += `: ${reason}`;
+      }
+      summaryLines.push(line);
+    }
+    if (total > listed.length) {
+      summaryLines.push(`_(+${total - listed.length} more failing test(s))_`);
+    }
+    parts.push(summaryLines.join("\n"));
+  }
+
+  const excerpt = typeof report.excerpt === "string" ? report.excerpt.trim() : "";
+  if (excerpt.length > 0) {
+    parts.push(excerpt);
+  }
+  return parts.join("\n\n");
+}
+
 function reconstructFeedback(questDir, state, { prevState = null } = {}) {
   const effectivePrev = prevState ?? state?.state ?? null;
   const attempt = state.retryCounts?.artificerAttempts ?? 0;
@@ -410,8 +468,14 @@ function reconstructFeedback(questDir, state, { prevState = null } = {}) {
       return { feedback: formatPaladinFeedback(review), hasCodeFeedback: true };
     }
     const gauntlet = readLatestJsonArtifact(questDir, "gauntlet-report-");
-    if (gauntlet && gauntlet.verdict === "FAIL" && gauntlet.excerpt) {
-      return { feedback: gauntlet.excerpt, hasCodeFeedback: true };
+    if (gauntlet && gauntlet.verdict === "FAIL") {
+      if (gauntlet.preflightOk === false || gauntlet.failureKind === "timeout") {
+        return { feedback: "", hasCodeFeedback: false };
+      }
+      const gauntletFeedback = formatGauntletRetryFeedback(gauntlet);
+      if (gauntletFeedback) {
+        return { feedback: gauntletFeedback, hasCodeFeedback: true };
+      }
     }
     if (review && review.verdict === "REQUEST_CHANGES") {
       return { feedback: formatPaladinFeedback(review), hasCodeFeedback: true };
@@ -529,7 +593,8 @@ function buildPrBody({ questDir, state, gauntletReport, modifiedTests, secretVal
     for (const cmd of gauntletReport.commands) {
       const statusLabel = cmd.passed ? "PASS" : "FAIL";
       const reqLabel = cmd.required ? "required" : "optional";
-      lines.push(`- \`${cmd.name}\` (${reqLabel}): **${statusLabel}** (exit ${cmd.exitCode}, ${cmd.durationMs}ms)`);
+      const exitVal = cmd.timedOut ? "timeout" : cmd.exitCode;
+      lines.push(`- \`${cmd.name}\` (${reqLabel}): **${statusLabel}** (exit ${exitVal}, ${cmd.durationMs}ms)`);
     }
   } else {
     lines.push("- **Verdict:** PASS");
@@ -1109,6 +1174,7 @@ async function runExecutionLoop({
           adapter: null,
           attempt,
           status: "fail",
+          failureKind: "preflight",
           durationMs,
           gitShaBefore: state.lastCheckpointSha,
           gitShaAfter: state.lastCheckpointSha,
@@ -1207,6 +1273,86 @@ async function runExecutionLoop({
         continue;
       }
 
+      if (report.failureKind === "timeout") {
+        const timedOutCmds = (report.commands ?? [])
+          .filter((c) => c.required && c.timedOut)
+          .map((c) => c.name);
+        const timeoutSec = manifest.timeoutsSec?.gauntlet ?? 300;
+        const reason = `Gauntlet timed out on required command(s): ${timedOutCmds.join(", ") || "unknown"} (timeoutsSec.gauntlet=${timeoutSec}s). Raise timeoutsSec.gauntlet in repos/${state.repoSlug}.json or inspect slow/hanging tests, then run \`guild quest resume ${state.questId}\`.`;
+        state.interruptedState = "GAUNTLET";
+        state.state = "BLOCKED_DM";
+        state.escalation = {
+          reason,
+          failedState: "GAUNTLET",
+          summary: report.excerpt || reason,
+          archiveDir: null,
+          occurredAt: new Date().toISOString(),
+        };
+        await persistState(state);
+        await recordEvent({
+          questId: state.questId,
+          eventType: "gauntlet_failed",
+          fromState: "GAUNTLET",
+          toState: "BLOCKED_DM",
+          actor: "guild",
+          adapter: null,
+          attempt,
+          status: "fail",
+          failureKind: "timeout",
+          durationMs,
+          gitShaBefore: state.lastCheckpointSha,
+          gitShaAfter: state.lastCheckpointSha,
+          summary: reason,
+          artifactRefs,
+        });
+        await recordEvent({
+          questId: state.questId,
+          eventType: "quest_blocked",
+          fromState: "GAUNTLET",
+          toState: "BLOCKED_DM",
+          actor: "guild",
+          adapter: null,
+          attempt,
+          status: "fail",
+          gitShaBefore: state.lastCheckpointSha,
+          gitShaAfter: state.lastCheckpointSha,
+          summary: reason,
+        });
+        const timeoutKey = `gauntlet-attempt-${attempt}-timeout`;
+        await postPersonaComment({
+          questDir,
+          state,
+          repoPath,
+          gh,
+          ghOpts,
+          commentKey: timeoutKey,
+          role: "gauntlet",
+          body: formatGauntletComment({
+            questId: state.questId,
+            commentKey: timeoutKey,
+            attempt,
+            report,
+            outcome: "blocked_timeout",
+            durationMs,
+          }),
+          secretValues,
+          persistState,
+          enabled: commentsEnabled,
+          onWarning: warningCb,
+        });
+        safeNotify(
+          onProgress,
+          {
+            type: "quest_blocked",
+            persona: "guild",
+            stage: "GAUNTLET",
+            summary: reason,
+          },
+          secretValues
+        );
+        return { ok: false, questId: state.questId, questDir, state, pauseOrBlock: "BLOCKED_DM", reason };
+      }
+
       state.retryCounts.gauntlet = (state.retryCounts.gauntlet ?? 0) + 1;
       const canRetry =
         hasRetryBudget(state, manifest, "gauntlet") &&
@@ -1224,6 +1370,7 @@ async function runExecutionLoop({
           adapter: null,
           attempt,
           status: "fail",
+          failureKind: "command_failure",
           durationMs,
           gitShaBefore: state.lastCheckpointSha,
           gitShaAfter: state.lastCheckpointSha,
@@ -1252,7 +1399,7 @@ async function runExecutionLoop({
           enabled: commentsEnabled,
           onWarning: warningCb,
         });
-        feedback = report.excerpt || "Gauntlet verification failed.";
+        feedback = formatGauntletRetryFeedback(report) || "Gauntlet verification failed.";
         hasCodeFeedback = true;
         continue;
       }
@@ -1277,6 +1424,7 @@ async function runExecutionLoop({
         adapter: null,
         attempt,
         status: "fail",
+        failureKind: "command_failure",
         durationMs,
         gitShaBefore: state.lastCheckpointSha,
         gitShaAfter: state.lastCheckpointSha,
@@ -3726,6 +3874,13 @@ export async function resumeQuest({
           PALADIN: "paladin",
         };
         const gate = gateMap[failedState];
+        const latestGauntlet =
+          failedState === "GAUNTLET"
+            ? readLatestJsonArtifact(questDir, "gauntlet-report-")
+            : null;
+        const isNonCodeGauntletBlock =
+          failedState === "GAUNTLET" &&
+          (latestGauntlet?.preflightOk === false || latestGauntlet?.failureKind === "timeout");
         const explicitGrant = grantRetries !== undefined;
         let grantAmount = 0;
 
@@ -3735,9 +3890,10 @@ export async function resumeQuest({
             throw createCodeError(`--grant-retries must be a positive integer, got: ${String(grantRetries)}`, "INVALID_ARGUMENT");
           }
           grantAmount = parsedGrant;
-        } else if (gate && !hasRetryBudget(state, manifest, gate)) {
+        } else if (!isNonCodeGauntletBlock && gate && !hasRetryBudget(state, manifest, gate)) {
           grantAmount = 1;
         } else if (
+          !isNonCodeGauntletBlock &&
           (failedState === "GAUNTLET" || failedState === "PALADIN") &&
           !hasRetryBudget(state, manifest, "artificerAttempts")
         ) {
@@ -3762,9 +3918,8 @@ export async function resumeQuest({
         }
 
         if (failedState === "GAUNTLET") {
-          const latestGauntlet = readLatestJsonArtifact(questDir, "gauntlet-report-");
           if (
-            latestGauntlet?.preflightOk !== false &&
+            !isNonCodeGauntletBlock &&
             (grantAmount > 0 || !hasRetryBudget(state, manifest, "gauntlet"))
           ) {
             resumeTarget = "IMPLEMENTING";

@@ -9,6 +9,7 @@ import {
   auditWriteChanges,
   createCheckpointCommit,
   createWorktree,
+  getDiffStat,
   getHeadSha,
   listChangedFiles,
   listModifiedPreexistingTests,
@@ -31,6 +32,8 @@ import {
   DEFAULT_ARTIFICER_PARALLEL,
   DEFAULT_RETRY_LIMITS,
   DEFAULT_TIMEOUTS_SEC,
+  estimateSpecTargetFiles,
+  extractSpecSections,
   getEffectiveProtectedPaths,
   validateWavePlan,
 } from "../core/validators.mjs";
@@ -115,6 +118,145 @@ function formatOwnedPathsList(ownedPaths) {
 
 function formatWavePlanErrors(errors) {
   return (errors ?? []).map((e) => `${e.path}: ${e.message}`).join("; ");
+}
+
+const MAX_DIFF_STAT_CHARS = 4096;
+
+function writeReadOnlyPromptRefs(questDir, promptInputs, secretValues) {
+  const specRef = writeArtifact(
+    questDir,
+    "logs/spec-ref.md",
+    redact(promptInputs.specText, secretValues)
+  );
+  const contextPackRef = writeArtifact(
+    questDir,
+    "logs/context-pack-ref.md",
+    redact(promptInputs.contextPackText, secretValues)
+  );
+  let designRefPath = null;
+  if (promptInputs.hasDesign) {
+    const designRef = writeArtifact(
+      questDir,
+      "logs/design-ref.md",
+      redact(promptInputs.designText, secretValues)
+    );
+    designRefPath = designRef.absPath;
+  } else {
+    fs.rmSync(path.join(questDir, "logs", "design-ref.md"), { force: true });
+  }
+  return {
+    specRefPath: specRef.absPath,
+    contextPackRefPath: contextPackRef.absPath,
+    designRefPath,
+  };
+}
+
+function formatSpecToc(specText) {
+  const headings = extractSpecSections(specText, []).allHeadings.filter((h) => h.level <= 3);
+  if (headings.length === 0) {
+    return "_(No headings detected)_";
+  }
+  return headings
+    .map((h) => `${"  ".repeat(h.level - 1)}- ${"#".repeat(h.level)} ${h.title}`)
+    .join("\n");
+}
+
+function formatIssueHeader(issueSnapshot) {
+  if (!issueSnapshot || typeof issueSnapshot !== "object") {
+    return "Not available";
+  }
+  const num =
+    issueSnapshot.number !== undefined && issueSnapshot.number !== null
+      ? `#${issueSnapshot.number}`
+      : "#?";
+  const title =
+    typeof issueSnapshot.title === "string" && issueSnapshot.title.trim().length > 0
+      ? issueSnapshot.title.trim()
+      : "Untitled issue";
+  const lines = [`${num} — ${title}`];
+  const meta = [];
+  if (Array.isArray(issueSnapshot.labels) && issueSnapshot.labels.length > 0) {
+    meta.push(`Labels: ${issueSnapshot.labels.join(", ")}`);
+  }
+  if (typeof issueSnapshot.url === "string" && issueSnapshot.url.trim().length > 0) {
+    meta.push(`URL: ${issueSnapshot.url.trim()}`);
+  }
+  if (meta.length > 0) {
+    lines.push(meta.join(" · "));
+  }
+  return lines.join("\n");
+}
+
+function buildCompactWorkerContext({ state, manifest, task, refs }) {
+  const contextFiles = Array.isArray(manifest?.contextFiles) ? manifest.contextFiles : [];
+  const lines = [
+    "Compact context summary for `leaf` worker (read repository files directly from your worktree `cwd` as needed).",
+    "",
+    `- **Repository:** \`${state.repoSlug}\` (base: \`${state.baseBranch}\`, branch: \`${state.branchName}\`)`,
+    `- **Issue:** ${formatIssueHeader(state.issueSnapshot).replace(/\n/g, " — ")}`,
+    `- **Task:** \`${task.id}\` — ${task.title}`,
+  ];
+  if (contextFiles.length > 0) {
+    lines.push(
+      `- **Repository Context Files (read directly from \`cwd\`):** ${contextFiles.map((f) => `\`${f}\``).join(", ")}`
+    );
+  }
+  lines.push(
+    "",
+    "### Read-Only Reference Files (On-Demand)",
+    `- Full spec: \`${refs.specRefPath}\``,
+    `- Full context pack: \`${refs.contextPackRefPath}\``
+  );
+  if (refs.designRefPath) {
+    lines.push(`- Visual design spec: \`${refs.designRefPath}\``);
+  }
+  return lines.join("\n");
+}
+
+function normalizeSectionLookupKey(raw) {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^#{1,6}[ \t]+/, "")
+    .replace(/[ \t]+#+[ \t]*$/, "")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function buildScopedWorkerSpec(specText, requestedSections, specRefPath) {
+  const result = extractSpecSections(specText, requestedSections);
+  if (result.fallbackToFull) {
+    return specText;
+  }
+
+  const footerLines = ["", "---", ""];
+  if (result.unmatched.length > 0) {
+    footerLines.push(
+      `> **Warning:** Requested specSections not found in spec.md: ${result.unmatched.join(", ")} — inspect the full read-only spec reference below if needed.`
+    );
+  }
+
+  const matchedKeys = new Set(result.matched.map((m) => normalizeSectionLookupKey(m)));
+  const strippedMatchedKeys = new Set(
+    [...matchedKeys].map((k) => k.replace(/^\d+(?:\.\d+)*\.?\s+/, "").trim())
+  );
+  const firstH1 = result.allHeadings.find((h) => h.level === 1) ?? null;
+  const omittedTopHeadings = result.allHeadings
+    .filter((h) => h.level <= 2 && h !== firstH1)
+    .filter((h) => {
+      const norm = normalizeSectionLookupKey(h.title);
+      const stripped = norm.replace(/^\d+(?:\.\d+)*\.?\s+/, "").trim();
+      return !matchedKeys.has(norm) && !strippedMatchedKeys.has(stripped);
+    })
+    .map((h) => h.title);
+
+  if (omittedTopHeadings.length > 0) {
+    footerLines.push(`- **Omitted top-level spec sections:** ${omittedTopHeadings.join(", ")}`);
+  }
+  footerLines.push(`- **Full read-only spec reference (on-demand):** \`${specRefPath}\``);
+
+  return `${result.text.trimEnd()}\n${footerLines.join("\n")}\n`;
 }
 
 function sanitizeTaskStem(taskId) {
@@ -312,10 +454,11 @@ export async function runArtificerAttempt({
     const contextPackText = fs.readFileSync(contextPackInfo.absPath, "utf8").replace(/\r\n/g, "\n");
     const specText = fs.readFileSync(path.join(questDir, "spec.md"), "utf8").replace(/\r\n/g, "\n");
     const designPath = path.join(questDir, "design.md");
-    const designText = fs.existsSync(designPath)
+    const hasDesign = fs.existsSync(designPath);
+    const designText = hasDesign
       ? fs.readFileSync(designPath, "utf8").replace(/\r\n/g, "\n")
       : "None (Illusionist stage was not enabled for this quest).";
-    return { contextPackText, specText, designText };
+    return { contextPackText, specText, designText, hasDesign };
   }
 
   async function finalizeAttempt({
@@ -444,9 +587,11 @@ export async function runArtificerAttempt({
     attemptBaseSha = expectedHeadSha,
   }) {
     const stepId = continuation ? `artificer-${attempt}-continuation` : `artificer-${attempt}`;
+    const isSurgicalFix = Boolean(hasCodeFeedback) && !continuation;
+    const modelProfile = isSurgicalFix ? "fix" : "default";
     const singleRoleMeta = resolveRoleModelEffort({
       role: "artificer",
-      profile: "default",
+      profile: modelProfile,
       state,
       localConfig,
       cliModel: effective?.cliModel,
@@ -494,18 +639,50 @@ export async function runArtificerAttempt({
       feedbackText = priorFeedback || "None (initial implementation attempt).";
     }
 
-    const assembledPrompt = renderPromptTemplate(
-      path.join(guildRoot, "prompts", "roles", "artificer.md"),
-      {
-        REPO_SLUG: state.repoSlug,
-        ATTEMPT: String(attempt),
-        BRANCH_NAME: state.branchName,
-        SPEC_MD: promptInputs.specText,
-        DESIGN_MD: promptInputs.designText,
-        CONTEXT_PACK: promptInputs.contextPackText,
-        FEEDBACK: feedbackText,
-      }
-    );
+    let assembledPrompt;
+    if (isSurgicalFix) {
+      const refs = writeReadOnlyPromptRefs(questDir, promptInputs, secretValues);
+      const changedFiles = await listChangedFiles(repoPath, state.baseSha, expectedHeadSha, gitOpts);
+      const rawDiffStat = await getDiffStat(repoPath, state.baseSha, expectedHeadSha, gitOpts);
+      const diffStat =
+        rawDiffStat.length > MAX_DIFF_STAT_CHARS
+          ? `${rawDiffStat.slice(0, MAX_DIFF_STAT_CHARS)}\n... [truncated]`
+          : rawDiffStat;
+
+      assembledPrompt = renderPromptTemplate(
+        path.join(guildRoot, "prompts", "roles", "artificer-fix.md"),
+        {
+          REPO_SLUG: state.repoSlug,
+          BRANCH_NAME: state.branchName,
+          ATTEMPT: String(attempt),
+          FEEDBACK: feedbackText,
+          CHANGED_FILES:
+            changedFiles.length > 0
+              ? changedFiles.map((f) => `- ${f}`).join("\n")
+              : "None (no committed diff from baseSha yet).",
+          DIFF_STAT: diffStat || "None (no diff stat available).",
+          ISSUE_HEADER: formatIssueHeader(state.issueSnapshot),
+          SPEC_TOC: formatSpecToc(promptInputs.specText),
+          SPEC_REF_PATH: refs.specRefPath,
+          DESIGN_REF_PATH:
+            refs.designRefPath ?? "None (Illusionist stage was not enabled for this quest).",
+          CONTEXT_PACK_REF_PATH: refs.contextPackRefPath,
+        }
+      );
+    } else {
+      assembledPrompt = renderPromptTemplate(
+        path.join(guildRoot, "prompts", "roles", "artificer.md"),
+        {
+          REPO_SLUG: state.repoSlug,
+          ATTEMPT: String(attempt),
+          BRANCH_NAME: state.branchName,
+          SPEC_MD: promptInputs.specText,
+          DESIGN_MD: promptInputs.designText,
+          CONTEXT_PACK: promptInputs.contextPackText,
+          FEEDBACK: feedbackText,
+        }
+      );
+    }
     const promptArtifact = writeArtifact(
       questDir,
       continuation
@@ -519,7 +696,7 @@ export async function runArtificerAttempt({
     try {
       adapterRes = await invokeAdapter({
         role: "artificer",
-        modelProfile: "default",
+        modelProfile,
         stage: "IMPLEMENTING",
         attempt,
         promptFile: promptArtifact.absPath,
@@ -947,6 +1124,49 @@ export async function runArtificerAttempt({
       return await runSingleArtificer({ promptInputs, continuation: false });
     }
 
+    if (
+      Number.isInteger(effectiveParallel.minFilesForWaves) &&
+      effectiveParallel.minFilesForWaves > 0
+    ) {
+      const estimatedFiles = estimateSpecTargetFiles(promptInputs.specText);
+      if (estimatedFiles.length > 0 && estimatedFiles.length < effectiveParallel.minFilesForWaves) {
+        const planStepId = `artificer-plan-${attempt}`;
+        await emitEvent({
+          questId: state.questId,
+          eventType: "wave_plan_ready",
+          fromState: "IMPLEMENTING",
+          toState: "IMPLEMENTING",
+          actor: "artificer",
+          adapter: state.adapter ?? null,
+          step: planStepId,
+          attempt,
+          status: "skipped_threshold",
+          mode: "single",
+          totalWaves: 0,
+          maxWorkers: effectiveParallel.maxWorkers,
+          durationMs: 0,
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: expectedHeadSha,
+          summary: `Skipped wave planner: estimated ${estimatedFiles.length} target file(s) < minFilesForWaves (${effectiveParallel.minFilesForWaves}); running single-Artificer mode.`,
+          artifactRefs: [],
+        });
+        safeNotify(
+          onProgress,
+          {
+            type: "step_completed",
+            persona: "artificer",
+            stage: "IMPLEMENTING",
+            step: planStepId,
+            label: `Wave planner skipped (${estimatedFiles.length} < ${effectiveParallel.minFilesForWaves} files) -> single mode`,
+            durationMs: 0,
+            attempt,
+          },
+          secretValues
+        );
+        return await runSingleArtificer({ promptInputs, continuation: false });
+      }
+    }
+
     // Read-only wave planning step
     const planStepId = `artificer-plan-${attempt}`;
     const planSchemaPath = path.join(guildRoot, "schemas", "wave-plan.schema.json");
@@ -994,6 +1214,7 @@ export async function runArtificerAttempt({
           ATTEMPT: String(attempt),
           MAX_WORKERS: String(effectiveParallel.maxWorkers),
           PROTECTED_PATHS: formatProtectedPathsList(effectiveProtectedPaths),
+          SPEC_HEADINGS: formatSpecToc(promptInputs.specText),
           SPEC_MD: promptInputs.specText,
           DESIGN_MD: promptInputs.designText,
           FEEDBACK:
@@ -1394,6 +1615,7 @@ export async function runArtificerAttempt({
   // -------------------------------------------------------------------------
   // Step 3: Bounded parallel wave execution loop
   // -------------------------------------------------------------------------
+  const promptRefs = writeReadOnlyPromptRefs(questDir, promptInputs, secretValues);
   const runtimeDirs = ensureRuntimeDirs(guildRoot);
   const questHash8 = computeStringSha256(state.questId).slice(0, 8);
   const waveSummaries = [];
@@ -1638,13 +1860,20 @@ export async function runArtificerAttempt({
               TASK_INSTRUCTIONS: task.instructions,
               OWNED_PATHS: formatOwnedPathsList(task.ownedPaths),
               COMPLETED_WAVES_SUMMARY: completedWavesSummary,
-              SPEC_MD: promptInputs.specText,
+              SPEC_MD: buildScopedWorkerSpec(
+                promptInputs.specText,
+                task.specSections,
+                promptRefs.specRefPath
+              ),
               DESIGN_MD: promptInputs.designText,
               FEEDBACK:
                 typeof feedback === "string" && feedback.trim().length > 0
                   ? feedback.trim()
                   : "None (initial implementation attempt).",
-              CONTEXT_PACK: promptInputs.contextPackText,
+              CONTEXT_PACK:
+                modelProfile === "leaf"
+                  ? buildCompactWorkerContext({ state, manifest, task, refs: promptRefs })
+                  : promptInputs.contextPackText,
             }
           );
 
