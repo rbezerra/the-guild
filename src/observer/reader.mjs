@@ -1168,6 +1168,9 @@ export function discoverQuestArtifacts(questDir, state = {}, secretValues = []) 
     } else if (name === "pr-body.md") {
       category = "patches";
       label = "Pull Request Body";
+    } else if (name === "pr-feedback.md") {
+      category = "patches";
+      label = "PR Review Feedback";
     } else if (name === "handoff-hooks.patch") {
       category = "patches";
       label = "Handoff Hooks Patch";

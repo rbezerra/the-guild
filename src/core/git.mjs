@@ -249,6 +249,26 @@ export async function getHeadSha(repoPath, opts = {}) {
 }
 
 /**
+ * Returns the full commit SHA of a local branch (`refs/heads/<branchName>`), or `null` if missing.
+ */
+export async function getBranchHeadSha(repoPath, branchName, opts = {}) {
+  if (typeof branchName !== "string" || branchName.trim().length === 0) {
+    return null;
+  }
+  const result = await runGit(
+    repoPath,
+    ["rev-parse", "--verify", `refs/heads/${branchName}`],
+    opts,
+    { allowExitCodes: [0, 128] }
+  );
+  if (result.exitCode !== 0) {
+    return null;
+  }
+  const sha = result.stdoutText.trim();
+  return sha.length > 0 ? sha : null;
+}
+
+/**
  * Switches to an existing branch using `git checkout`.
  */
 export async function switchBranch(repoPath, branchName, opts = {}) {
@@ -420,11 +440,18 @@ export async function checkoutFeatureBranch(repoPath, baseBranch, branchName, op
 }
 
 /**
- * Idempotently pushes `branchName` to `origin`, verifying remote state against `expectedSquashedSha`.
+ * Idempotently pushes `branchName` to `origin`, verifying remote state against `expectedSquashedSha`
+ * (and optional `opts.expectedRemoteSha` for non-force fast-forward rework pushes).
  */
 export async function pushBranch(repoPath, branchName, expectedSquashedSha, opts = {}) {
+  const normalized = normalizeOpts(opts);
+  const expectedRemoteSha =
+    typeof normalized.expectedRemoteSha === "string" &&
+    normalized.expectedRemoteSha.trim().length > 0
+      ? normalized.expectedRemoteSha.trim()
+      : null;
   const ref = `refs/heads/${branchName}`;
-  const lsRemote = await runGit(repoPath, ["ls-remote", "origin", ref], opts);
+  const lsRemote = await runGit(repoPath, ["ls-remote", "origin", ref], normalized);
   const firstLine = lsRemote.stdoutText.trim().split(/\r?\n/).filter(Boolean)[0] ?? "";
   const remoteSha = firstLine ? firstLine.split(/\s+/)[0] : null;
 
@@ -432,14 +459,24 @@ export async function pushBranch(repoPath, branchName, expectedSquashedSha, opts
     if (remoteSha === expectedSquashedSha) {
       return { pushed: false, remoteSha };
     }
-    throw createGitError(
-      `Remote branch "origin/${branchName}" already exists at ${remoteSha}, expected ${expectedSquashedSha}. Refusing to force-push.`,
-      "REMOTE_DIVERGED",
-      { branchName, remoteSha, expectedSha: expectedSquashedSha }
-    );
+    if (!expectedRemoteSha || remoteSha !== expectedRemoteSha) {
+      const expectedDesc = expectedRemoteSha
+        ? `${expectedRemoteSha} (or ${expectedSquashedSha})`
+        : expectedSquashedSha;
+      throw createGitError(
+        `Remote branch "origin/${branchName}" is at ${remoteSha}, expected ${expectedDesc}. Refusing to force-push.`,
+        "REMOTE_DIVERGED",
+        {
+          branchName,
+          remoteSha,
+          expectedSha: expectedSquashedSha,
+          ...(expectedRemoteSha ? { expectedRemoteSha } : {}),
+        }
+      );
+    }
   }
 
-  await runGit(repoPath, ["push", "-u", "origin", branchName], opts);
+  await runGit(repoPath, ["push", "-u", "origin", branchName], normalized);
   return { pushed: true, remoteSha: expectedSquashedSha };
 }
 
@@ -586,6 +623,15 @@ export async function auditWriteChanges(
       .map(normalizeExactPath)
       .filter((p) => p.length > 0)
   );
+  const allowedCommittedProtSet = new Set(
+    (Array.isArray(normalizedOpts.allowedCommittedProtectedPaths)
+      ? normalizedOpts.allowedCommittedProtectedPaths
+      : []
+    )
+      .filter((p) => typeof p === "string")
+      .map(normalizeExactPath)
+      .filter((p) => p.length > 0)
+  );
 
   const protectedViolations = new Set();
   if (Array.isArray(protectedPaths) && protectedPaths.length > 0) {
@@ -599,7 +645,9 @@ export async function auditWriteChanges(
         { extraGlobalArgs: ["-c", "core.quotepath=false"] }
       );
       for (const file of parseNameOnlyLines(committedProtected.stdoutText)) {
-        protectedViolations.add(file);
+        if (!allowedCommittedProtSet.has(normalizeExactPath(file))) {
+          protectedViolations.add(file);
+        }
       }
     }
 

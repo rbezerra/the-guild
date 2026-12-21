@@ -102,7 +102,7 @@ When `stderr` is an interactive TTY, active CLI commands (`guild doctor`, `guild
 ## Human Checkpoints
 
 1. **Checkpoint 1 (Local Spec & Visual Design Review):** Inspect `quests/<repo-slug>/issue-<N>/<quest-id>/spec.md` (and `design.md` when Illusionist is enabled) in your editor, optionally run `guild quest revise <quest-id>`, and advance with `guild quest approve <quest-id>`.
-2. **Checkpoint 2 (GitHub PR Review):** Inspect the opened Pull Request on GitHub, verify Gauntlet summary and modified test list, and merge manually. Run `guild quest resume <quest-id>` later to sync terminal PR state before running `guild bard <quest-id>`.
+2. **Checkpoint 2 (GitHub PR Review & On-Demand Rework Loop):** Inspect the opened Pull Request on GitHub, verify the Gauntlet summary and modified test list, and either merge manually or submit a `CHANGES_REQUESTED` review with inline diff comments. Run `guild quest resume <quest-id>` on demand to synchronize terminal PR state (`MERGED -> COMPLETED`, `CLOSED -> ABORTED`) or—when new trusted `CHANGES_REQUESTED` feedback is present and `remoteHeadSha` has not drifted—serialize redacted review feedback into `artifacts/pr-feedback.md`, re-run `IMPLEMENTING -> GAUNTLET -> [PALADIN] -> PR_PUBLISHING` (pushing a single fast-forward rework commit with zero force-pushing), and return to `AWAITING_PR_APPROVAL`. Manual commits pushed to the PR branch trigger `REMOTE_HEAD_DRIFT` escalation to `BLOCKED_DM` without mutating the local repository, and The Guild never auto-merges Pull Requests.
 
 ## Optional 16-Bit RPG Guild Hall Visual Observer (`guild ui`)
 

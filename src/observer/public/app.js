@@ -767,7 +767,7 @@ function renderPartyAndBudgets(vm) {
 
   // Retry Budget Meters
   dom.retryMeters.replaceChildren();
-  const meterKeys = ["spec", "illusionist", "artificerAttempts", "gauntlet", "paladin"];
+  const meterKeys = ["spec", "illusionist", "artificerAttempts", "gauntlet", "paladin", "prRework"];
   for (const key of meterKeys) {
     const m = vm.retries?.[key];
     if (!m) continue;

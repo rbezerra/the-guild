@@ -83,6 +83,7 @@ test("exported default constants match specification", () => {
     illusionist: 3,
     gauntlet: 3,
     paladin: 2,
+    prRework: 2,
     maxArtificerAttempts: 5,
   });
   assert.deepEqual(DEFAULT_TIMEOUTS_SEC, {
@@ -154,6 +155,7 @@ test("validateManifest accepts optional fields, partial maps, and preflightCmd",
     illusionist: 2,
     gauntlet: 4,
     paladin: 2,
+    prRework: 2,
     maxArtificerAttempts: 5,
   });
   assert.deepEqual(res.value.timeoutsSec, {

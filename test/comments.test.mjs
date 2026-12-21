@@ -21,8 +21,10 @@ import {
   formatIllusionistComment,
   formatOptionalDuration,
   formatPaladinComment,
+  formatPrReworkComment,
   formatSageComment,
   postPersonaComment,
+  postPullRequestComment,
   sanitizeCommentKey,
   sliceCharsSafe,
 } from "../src/core/comments.mjs";
@@ -971,5 +973,143 @@ describe("core/comments postPersonaComment dispatcher", () => {
     } finally {
       process.stderr.write = origStderrWrite;
     }
+  });
+
+  it("formats and posts idempotent, redacted, non-fatal PR rework summary comments", async () => {
+    const questDir = makeTempDir();
+    const state = {
+      questId: "q-pr-rework-1",
+      pr: { number: 101, url: "https://github.com/example/demo/pull/101", state: "OPEN" },
+      postedComments: {},
+    };
+
+    const manyFiles = Array.from({ length: MAX_LISTED_FILES + 3 }, (_, i) => `src/file-${i}.mjs`);
+    const body = formatPrReworkComment({
+      questId: state.questId,
+      commentKey: "pr-rework-round-1",
+      reworkRound: 1,
+      prNumber: 101,
+      pushedSha: "abcdef1234567890abcdef1234567890abcdef12",
+      gauntletReport: {
+        verdict: "PASS",
+        commands: [{ name: "test", passed: true, exitCode: 0, durationMs: 420 }],
+      },
+      filesChanged: manyFiles,
+      durationMs: 1200,
+    });
+    assert.ok(body.includes("PR #101 Rework Round #1"));
+    assert.ok(body.includes("`abcdef1`"));
+    assert.ok(body.includes("**PASS**"));
+    assert.ok(body.includes("`test`: **PASS** (exit 0, 420ms)"));
+    assert.ok(body.includes(`Files Changed (${MAX_LISTED_FILES + 3})`));
+    assert.ok(body.includes("(+3 more)"));
+    assert.ok(body.endsWith("<!-- guild-comment: q-pr-rework-1:pr-rework-round-1 -->"));
+
+    const secret = "ghp_prcommentsecret1234567890abcdef";
+    const calls = [];
+    let persistedCount = 0;
+    const gh = {
+      async commentOnPullRequest({ repoPath, prNumber, bodyFile }) {
+        calls.push({
+          repoPath,
+          prNumber,
+          bodyFile,
+          text: fs.readFileSync(bodyFile, "utf8"),
+        });
+        return {
+          number: prNumber,
+          url: `https://github.com/example/demo/pull/${prNumber}#issuecomment-1`,
+        };
+      },
+    };
+
+    const first = await postPullRequestComment({
+      questDir,
+      state,
+      repoPath: "/repos/demo",
+      gh,
+      commentKey: "pr-rework-round-1",
+      body: `${body}\nLeaked ${secret}\n${"z".repeat(MAX_COMMENT_CHARS + 500)}`,
+      secretValues: [secret],
+      persistState: async () => {
+        persistedCount += 1;
+      },
+      enabled: true,
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.skipped, false);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].prNumber, 101);
+    assert.equal(calls[0].text.includes(secret), false);
+    assert.ok(calls[0].text.includes("[REDACTED]"));
+    assert.ok(calls[0].text.length <= MAX_COMMENT_CHARS);
+    assert.equal(hasLoneSurrogate(calls[0].text), false);
+    assert.equal(persistedCount, 1);
+    assert.ok(state.postedComments["pr-rework-round-1"]);
+
+    // Second call with same commentKey deduplicates
+    const duplicate = await postPullRequestComment({
+      questDir,
+      state,
+      repoPath: "/repos/demo",
+      gh,
+      commentKey: "pr-rework-round-1",
+      body,
+      enabled: true,
+    });
+    assert.equal(duplicate.ok, true);
+    assert.equal(duplicate.skipped, true);
+    assert.equal(duplicate.reason, "already_posted");
+    assert.equal(calls.length, 1);
+
+    // Disabled / missing prNumber / unsupported gh skip cleanly
+    const disabled = await postPullRequestComment({
+      questDir,
+      state,
+      repoPath: "/repos/demo",
+      gh,
+      commentKey: "pr-rework-round-2",
+      body,
+      enabled: false,
+    });
+    assert.equal(disabled.skipped, true);
+    assert.equal(disabled.reason, "disabled");
+
+    const unsupported = await postPullRequestComment({
+      questDir,
+      state,
+      repoPath: "/repos/demo",
+      gh: {},
+      commentKey: "pr-rework-round-2",
+      body,
+      enabled: true,
+    });
+    assert.equal(unsupported.skipped, true);
+    assert.equal(unsupported.reason, "unsupported_github_api");
+
+    // Non-fatal failure logs redacted warning and never throws
+    const warnings = [];
+    const failed = await postPullRequestComment({
+      questDir,
+      state,
+      repoPath: "/repos/demo",
+      gh: {
+        async commentOnPullRequest() {
+          throw new Error(`PR comment failed with ${secret}`);
+        },
+      },
+      commentKey: "pr-rework-round-2",
+      body,
+      secretValues: [secret],
+      onWarning: (line, stream) => warnings.push({ line, stream }),
+      enabled: true,
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.error.includes(secret), false);
+    assert.ok(failed.error.includes("[REDACTED]"));
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].stream, "stderr");
+    assert.equal(warnings[0].line.includes(secret), false);
+    assert.equal(state.postedComments["pr-rework-round-2"], undefined);
   });
 });

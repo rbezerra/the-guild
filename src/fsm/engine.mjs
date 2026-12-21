@@ -13,8 +13,10 @@ import {
   formatGoldfishComment,
   formatIllusionistComment,
   formatPaladinComment,
+  formatPrReworkComment,
   formatSageComment,
   postPersonaComment,
+  postPullRequestComment,
 } from "../core/comments.mjs";
 import { ensureFreshContextPack } from "../core/context-pack.mjs";
 import { runGauntlet } from "../core/gauntlet.mjs";
@@ -31,6 +33,7 @@ import {
   detectUnpersistedSquash,
   detectUnpersistedWaveCheckpoint,
   diffFilesNoIndex,
+  getBranchHeadSha,
   getCurrentBranch,
   getHeadSha,
   listChangedFiles,
@@ -54,6 +57,10 @@ import {
   createAdapterExec,
   ensureRuntimeDirs,
 } from "../core/process.mjs";
+import {
+  formatPrFeedbackMarkdown,
+  selectActionablePrFeedback,
+} from "../core/pr-feedback.mjs";
 import { normalizePersona, safeNotify } from "../core/progress.mjs";
 import { collectSecretValues, redact } from "../core/redactor.mjs";
 import {
@@ -102,6 +109,11 @@ const ACTIVE_STATES = new Set([
 ]);
 
 const TERMINAL_STATES = new Set(["COMPLETED", "ABORTED", "FAILED"]);
+const NON_CAP_PR_BLOCK_CODES = new Set([
+  "REMOTE_HEAD_DRIFT",
+  "LOCAL_HEAD_DRIFT",
+  "EMPTY_PR_FEEDBACK",
+]);
 
 function defaultSleep(ms, signal = null) {
   if (signal?.aborted) {
@@ -237,6 +249,7 @@ function hasRetryBudget(state, manifest, key) {
     illusionist: manifest.retryLimits.illusionist,
     gauntlet: manifest.retryLimits.gauntlet,
     paladin: manifest.retryLimits.paladin,
+    prRework: manifest.retryLimits.prRework ?? 2,
     artificerAttempts: manifest.retryLimits.maxArtificerAttempts,
   };
   const used = state.retryCounts?.[key] ?? 0;
@@ -364,7 +377,21 @@ function formatCommitMessage(issueNumber, issueTitle) {
   return `${prefix}${clipped}`;
 }
 
-function readLatestJsonArtifact(questDir, prefix) {
+function formatReworkCommitMessage(issueNumber, prNumber, reworkRound) {
+  const round = Number.isInteger(reworkRound) && reworkRound > 0 ? reworkRound : 1;
+  const prPart =
+    Number.isInteger(Number(prNumber)) && Number(prNumber) > 0
+      ? `PR #${Number(prNumber)}`
+      : "PR";
+  const full = `fix(issue-${issueNumber}): address ${prPart} review feedback (r${round})`;
+  if (full.length <= 72) {
+    return full;
+  }
+  const compact = `fix(issue-${issueNumber}): address ${prPart} feedback (r${round})`;
+  return compact.length <= 72 ? compact : compact.slice(0, 72).trimEnd();
+}
+
+function readLatestJsonArtifactWithAttempt(questDir, prefix) {
   const artifactsDir = path.join(questDir, "artifacts");
   if (!fs.existsSync(artifactsDir)) {
     return null;
@@ -381,10 +408,29 @@ function readLatestJsonArtifact(questDir, prefix) {
   if (files.length === 0) {
     return null;
   }
+  const file = files[0];
+  const attempt = Number.parseInt(file.slice(prefix.length), 10) || 0;
   try {
-    return JSON.parse(fs.readFileSync(path.join(artifactsDir, files[0]), "utf8"));
+    const data = JSON.parse(fs.readFileSync(path.join(artifactsDir, file), "utf8"));
+    return { data, attempt, file };
   } catch {
     return null;
+  }
+}
+
+function readLatestJsonArtifact(questDir, prefix) {
+  return readLatestJsonArtifactWithAttempt(questDir, prefix)?.data ?? null;
+}
+
+function readPrFeedbackArtifact(questDir) {
+  const prFeedbackPath = path.join(questDir, "artifacts", "pr-feedback.md");
+  if (!fs.existsSync(prFeedbackPath)) {
+    return "";
+  }
+  try {
+    return fs.readFileSync(prFeedbackPath, "utf8");
+  } catch {
+    return "";
   }
 }
 
@@ -461,24 +507,77 @@ function formatGauntletRetryFeedback(report) {
 function reconstructFeedback(questDir, state, { prevState = null } = {}) {
   const effectivePrev = prevState ?? state?.state ?? null;
   const attempt = state.retryCounts?.artificerAttempts ?? 0;
+  const reworkActive =
+    Array.isArray(state.pr?.pendingReviewIds) && state.pr.pendingReviewIds.length > 0;
+  const reworkStartAttempt = Number.isInteger(state.pr?.reworkStartAttempt)
+    ? state.pr.reworkStartAttempt
+    : 0;
 
-  if (attempt > 0) {
-    const review = readLatestJsonArtifact(questDir, "review-report-");
-    if (review && review.attempt === attempt && review.verdict === "REQUEST_CHANGES") {
-      return { feedback: formatPaladinFeedback(review), hasCodeFeedback: true };
+  const paladinEntry = readLatestJsonArtifactWithAttempt(questDir, "review-report-");
+  const gauntletEntry = readLatestJsonArtifactWithAttempt(questDir, "gauntlet-report-");
+  const gauntletAttempt = Number.isInteger(gauntletEntry?.data?.attempt)
+    ? gauntletEntry.data.attempt
+    : (gauntletEntry?.attempt ?? 0);
+
+  if (reworkActive) {
+    if (
+      attempt > 0 &&
+      paladinEntry &&
+      paladinEntry.attempt === attempt &&
+      paladinEntry.attempt > reworkStartAttempt &&
+      paladinEntry.data?.verdict === "REQUEST_CHANGES"
+    ) {
+      return { feedback: formatPaladinFeedback(paladinEntry.data), hasCodeFeedback: true };
     }
-    const gauntlet = readLatestJsonArtifact(questDir, "gauntlet-report-");
-    if (gauntlet && gauntlet.verdict === "FAIL") {
-      if (gauntlet.preflightOk === false || gauntlet.failureKind === "timeout") {
+    if (
+      gauntletEntry &&
+      gauntletAttempt > reworkStartAttempt &&
+      gauntletEntry.data?.verdict === "FAIL"
+    ) {
+      if (
+        gauntletEntry.data.preflightOk === false ||
+        gauntletEntry.data.failureKind === "timeout"
+      ) {
         return { feedback: "", hasCodeFeedback: false };
       }
-      const gauntletFeedback = formatGauntletRetryFeedback(gauntlet);
+      const gauntletFeedback = formatGauntletRetryFeedback(gauntletEntry.data);
       if (gauntletFeedback) {
         return { feedback: gauntletFeedback, hasCodeFeedback: true };
       }
     }
-    if (review && review.verdict === "REQUEST_CHANGES") {
-      return { feedback: formatPaladinFeedback(review), hasCodeFeedback: true };
+    if (
+      paladinEntry &&
+      paladinEntry.attempt > reworkStartAttempt &&
+      paladinEntry.data?.verdict === "REQUEST_CHANGES"
+    ) {
+      return { feedback: formatPaladinFeedback(paladinEntry.data), hasCodeFeedback: true };
+    }
+    const prFeedback = readPrFeedbackArtifact(questDir);
+    if (prFeedback.trim().length > 0) {
+      return { feedback: prFeedback, hasCodeFeedback: true };
+    }
+  } else if (attempt > 0) {
+    if (
+      paladinEntry &&
+      paladinEntry.attempt === attempt &&
+      paladinEntry.data?.verdict === "REQUEST_CHANGES"
+    ) {
+      return { feedback: formatPaladinFeedback(paladinEntry.data), hasCodeFeedback: true };
+    }
+    if (gauntletEntry && gauntletEntry.data?.verdict === "FAIL") {
+      if (
+        gauntletEntry.data.preflightOk === false ||
+        gauntletEntry.data.failureKind === "timeout"
+      ) {
+        return { feedback: "", hasCodeFeedback: false };
+      }
+      const gauntletFeedback = formatGauntletRetryFeedback(gauntletEntry.data);
+      if (gauntletFeedback) {
+        return { feedback: gauntletFeedback, hasCodeFeedback: true };
+      }
+    }
+    if (paladinEntry && paladinEntry.data?.verdict === "REQUEST_CHANGES") {
+      return { feedback: formatPaladinFeedback(paladinEntry.data), hasCodeFeedback: true };
     }
   }
 
@@ -506,12 +605,41 @@ function ensurePublishingState(state) {
   state.publishing = {
     handoffHooksApplied: Boolean(existing.handoffHooksApplied),
     handoffHooksSha: existing.handoffHooksSha ?? null,
+    squashBaseSha: existing.squashBaseSha ?? null,
+    expectedRemoteSha: existing.expectedRemoteSha ?? null,
     squashedSha: existing.squashedSha ?? null,
     pushedSha: existing.pushedSha ?? null,
     prNumber: existing.prNumber ?? null,
     prUrl: existing.prUrl ?? null,
   };
   return state.publishing;
+}
+
+function ensurePrState(state) {
+  const existing = state.pr && typeof state.pr === "object" ? state.pr : {};
+  state.pr = {
+    number: existing.number ?? null,
+    url: existing.url ?? null,
+    state: existing.state ?? null,
+    headSha: existing.headSha ?? null,
+    reviewDecision: existing.reviewDecision ?? null,
+    reworkRound:
+      Number.isInteger(existing.reworkRound) && existing.reworkRound >= 0
+        ? existing.reworkRound
+        : 0,
+    reworkStartAttempt: Number.isInteger(existing.reworkStartAttempt)
+      ? existing.reworkStartAttempt
+      : null,
+    processedReviewIds: Array.isArray(existing.processedReviewIds)
+      ? [...new Set(existing.processedReviewIds.map(String).filter(Boolean))]
+      : [],
+    pendingReviewIds: Array.isArray(existing.pendingReviewIds)
+      ? [...new Set(existing.pendingReviewIds.map(String).filter(Boolean))]
+      : [],
+    lastFeedbackSha256: existing.lastFeedbackSha256 ?? null,
+    lastSyncedAt: existing.lastSyncedAt ?? null,
+  };
+  return state.pr;
 }
 
 async function adoptUnpersistedHandoffCommitIfPresent({
@@ -1032,10 +1160,23 @@ async function runExecutionLoop({
 
       if (artRes.zeroDiff) {
         if (hasRetryBudget(state, manifest, "artificerAttempts")) {
-          feedback =
-            artRes.reason ||
-            "Previous Artificer attempt produced zero working-tree changes. Apply the required edits in the target repository.";
-          hasCodeFeedback = false;
+          const isReworkZeroDiff =
+            Array.isArray(state.pr?.pendingReviewIds) && state.pr.pendingReviewIds.length > 0;
+          if (isReworkZeroDiff) {
+            const prFeedbackBody =
+              readPrFeedbackArtifact(questDir).trim() ||
+              (typeof feedback === "string" ? feedback.trim() : "");
+            feedback = prFeedbackBody
+              ? `Previous Artificer attempt produced zero working-tree changes. Apply the required edits in the target repository to address the PR review feedback below.\n\n${prFeedbackBody}`
+              : artRes.reason ||
+                "Previous Artificer attempt produced zero working-tree changes. Apply the required edits in the target repository.";
+            hasCodeFeedback = true;
+          } else {
+            feedback =
+              artRes.reason ||
+              "Previous Artificer attempt produced zero working-tree changes. Apply the required edits in the target repository.";
+            hasCodeFeedback = false;
+          }
           continue;
         }
         const reason =
@@ -1671,6 +1812,17 @@ async function runExecutionLoop({
 
     if (state.state === "PR_PUBLISHING") {
       ensurePublishingState(state);
+      ensurePrState(state);
+      if (!state.publishing.prNumber && state.pr.number) {
+        state.publishing.prNumber = state.pr.number;
+      }
+      if (!state.publishing.prUrl && state.pr.url) {
+        state.publishing.prUrl = state.pr.url;
+      }
+      const isPrRework = Boolean(
+        (state.publishing.prNumber || state.pr?.number) && state.publishing.squashBaseSha
+      );
+      const squashParentSha = state.publishing.squashBaseSha || state.baseSha;
       const currentBranch = await getCurrentBranch(repoPath, gitOpts);
       if (currentBranch !== state.branchName) {
         throw createCodeError(
@@ -1688,22 +1840,24 @@ async function runExecutionLoop({
           );
         }
       } else if (headSha !== state.lastCheckpointSha) {
-        const adoptedHookSha = await adoptUnpersistedHandoffCommitIfPresent({
-          repoPath,
-          questDir,
-          state,
-          gitOpts,
-          persistState,
-          recordEvent,
-        });
-        if (adoptedHookSha) {
-          headSha = adoptedHookSha;
+        if (!isPrRework) {
+          const adoptedHookSha = await adoptUnpersistedHandoffCommitIfPresent({
+            repoPath,
+            questDir,
+            state,
+            gitOpts,
+            persistState,
+            recordEvent,
+          });
+          if (adoptedHookSha) {
+            headSha = adoptedHookSha;
+          }
         }
 
         if (headSha !== state.lastCheckpointSha) {
           const adopted = await detectUnpersistedSquash(
             repoPath,
-            state.baseSha,
+            squashParentSha,
             state.lastCheckpointSha,
             gitOpts
           );
@@ -1733,6 +1887,7 @@ async function runExecutionLoop({
       }
 
       if (
+        !isPrRework &&
         !state.publishing.squashedSha &&
         !state.publishing.handoffHooksApplied &&
         Array.isArray(manifest.handoffHooks) &&
@@ -2029,13 +2184,16 @@ async function runExecutionLoop({
           },
           secretValues
         );
-        const commitMsg = formatCommitMessage(
-          state.issueSnapshot.number,
-          state.issueSnapshot.title
-        );
+        const commitMsg = isPrRework
+          ? formatReworkCommitMessage(
+              state.issueSnapshot.number,
+              state.publishing.prNumber || state.pr.number,
+              state.pr.reworkRound || 1
+            )
+          : formatCommitMessage(state.issueSnapshot.number, state.issueSnapshot.title);
         const { squashedSha } = await createSquashedCommit(
           repoPath,
-          state.baseSha,
+          squashParentSha,
           state.lastCheckpointSha,
           commitMsg,
           gitOpts
@@ -2087,7 +2245,12 @@ async function runExecutionLoop({
             repoPath,
             state.branchName,
             state.publishing.squashedSha,
-            gitOpts
+            {
+              ...gitOpts,
+              ...(state.publishing.expectedRemoteSha
+                ? { expectedRemoteSha: state.publishing.expectedRemoteSha }
+                : {}),
+            }
           );
           state.publishing.pushedSha = state.publishing.squashedSha;
           await persistState(state);
@@ -2278,26 +2441,93 @@ async function runExecutionLoop({
         }
       }
 
+      if (isPrRework && commentsEnabled) {
+        const reworkRound = state.pr.reworkRound || 1;
+        const reworkCommentKey = `pr-rework-round-${reworkRound}`;
+        const gauntletReport =
+          lastGauntletReport ?? readLatestJsonArtifact(questDir, "gauntlet-report-");
+        const reworkFilesChanged = await listChangedFiles(
+          repoPath,
+          squashParentSha,
+          state.publishing.pushedSha || state.publishing.squashedSha,
+          gitOpts
+        );
+        const reworkBody = formatPrReworkComment({
+          questId: state.questId,
+          commentKey: reworkCommentKey,
+          reworkRound,
+          prNumber: state.publishing.prNumber || state.pr.number,
+          pushedSha: state.publishing.pushedSha || state.publishing.squashedSha,
+          gauntletReport,
+          filesChanged: reworkFilesChanged,
+        });
+        await postPullRequestComment({
+          questDir,
+          state,
+          repoPath,
+          gh,
+          ghOpts,
+          commentKey: reworkCommentKey,
+          role: "guild",
+          body: reworkBody,
+          secretValues,
+          persistState,
+          enabled: commentsEnabled,
+          onWarning: warningCb,
+        });
+      }
+
+      const mergedProcessedIds = [
+        ...new Set(
+          [
+            ...(Array.isArray(state.pr.processedReviewIds) ? state.pr.processedReviewIds : []),
+            ...(Array.isArray(state.pr.pendingReviewIds) ? state.pr.pendingReviewIds : []),
+          ]
+            .map(String)
+            .filter(Boolean)
+        ),
+      ];
+      const finalPrNumber = state.publishing.prNumber ?? state.pr.number;
+      const finalPrUrl = state.publishing.prUrl ?? state.pr.url;
+      const finalHeadSha =
+        state.publishing.pushedSha ?? state.publishing.squashedSha ?? state.pr.headSha;
+      const finalReworkRound = state.pr.reworkRound ?? 0;
+
       state.pr = {
-        number: state.publishing.prNumber,
-        url: state.publishing.prUrl,
+        ...state.pr,
+        number: finalPrNumber,
+        url: finalPrUrl,
         state: "OPEN",
+        headSha: finalHeadSha,
+        reviewDecision: isPrRework ? null : state.pr.reviewDecision,
+        reworkRound: finalReworkRound,
+        reworkStartAttempt: null,
+        processedReviewIds: mergedProcessedIds,
+        pendingReviewIds: [],
+        lastSyncedAt: new Date().toISOString(),
       };
+      state.publishing.squashBaseSha = null;
+      state.publishing.expectedRemoteSha = null;
       releaseCheckoutLease(guildRoot, state.repoSlug, state.questId);
       state.state = "AWAITING_PR_APPROVAL";
       state.interruptedState = null;
       await persistState(state);
       await recordEvent({
         questId: state.questId,
-        eventType: "pr_opened",
+        eventType: isPrRework ? "pr_updated" : "pr_opened",
         fromState: "PR_PUBLISHING",
         toState: "AWAITING_PR_APPROVAL",
         actor: "guild",
         adapter: null,
         status: "ok",
-        gitShaBefore: state.publishing.squashedSha,
-        gitShaAfter: state.publishing.squashedSha,
-        summary: `PR #${state.pr.number} opened: ${state.pr.url}`,
+        prNumber: state.pr.number,
+        prUrl: state.pr.url,
+        ...(isPrRework ? { reworkRound: finalReworkRound } : {}),
+        gitShaBefore: isPrRework ? squashParentSha : state.publishing.squashedSha,
+        gitShaAfter: finalHeadSha,
+        summary: isPrRework
+          ? `PR #${state.pr.number} updated (rework round #${finalReworkRound}, ${(finalHeadSha || "").slice(0, 7)})`
+          : `PR #${state.pr.number} opened: ${state.pr.url}`,
       });
       safeNotify(
         onProgress,
@@ -2305,7 +2535,9 @@ async function runExecutionLoop({
           type: "quest_checkpoint",
           persona: "guild",
           stage: "AWAITING_PR_APPROVAL",
-          summary: `Checkpoint 2 ready — PR #${state.pr.number} awaiting review`,
+          summary: isPrRework
+            ? `Checkpoint 2 updated — PR #${state.pr.number} rework round #${finalReworkRound} pushed`
+            : `Checkpoint 2 ready — PR #${state.pr.number} awaiting review`,
         },
         secretValues
       );
@@ -3640,6 +3872,418 @@ export async function approveSpec({
 }
 
 /**
+ * Shared Checkpoint 2 (`AWAITING_PR_APPROVAL`) handler: polls GitHub PR status/reviews,
+ * synchronizes terminal `MERGED`/`CLOSED` states, runs pre-rework safety gates (drift,
+ * actionable content, retry caps, checkout lease, clean tree/branch check), writes
+ * `artifacts/pr-feedback.md`, and loops back into `IMPLEMENTING` on `CHANGES_REQUESTED`.
+ */
+async function handleAwaitingPrApproval({
+  guildRoot,
+  questDir,
+  questId,
+  repoSlug,
+  repoPath,
+  state,
+  manifest,
+  localConfig,
+  effective,
+  gh,
+  ghOpts,
+  gitOpts,
+  secretValues,
+  persistState,
+  recordEvent,
+  commentsEnabled,
+  sleepFn,
+  verbose,
+  onVerboseLine,
+  onProgress,
+  onWarning,
+  signalContext,
+}) {
+  ensurePrState(state);
+  ensurePublishingState(state);
+  if (!state.pr?.number) {
+    throw createCodeError(
+      "Quest is in AWAITING_PR_APPROVAL without state.pr.number.",
+      "INVALID_STATE"
+    );
+  }
+
+  safeNotify(
+    onProgress,
+    {
+      type: "quest_init",
+      persona: "guild",
+      stage: "AWAITING_PR_APPROVAL",
+      questMeta: buildQuestMeta(state),
+    },
+    secretValues
+  );
+  const syncStart = Date.now();
+  safeNotify(
+    onProgress,
+    {
+      type: "step_started",
+      persona: "guild",
+      stage: "AWAITING_PR_APPROVAL",
+      step: "pr_sync",
+      label: `Syncing PR #${state.pr.number} status`,
+      detail: state.branchName,
+    },
+    secretValues
+  );
+
+  const prStatus =
+    typeof gh.viewPullRequestReview === "function"
+      ? await gh.viewPullRequestReview(repoPath, state.pr.number, ghOpts)
+      : await gh.viewPullRequestState(repoPath, state.pr.number, ghOpts);
+  const normalizedPrState = String(prStatus?.state ?? "").trim().toUpperCase();
+  state.pr.state = normalizedPrState || state.pr.state;
+  if (prStatus?.url) {
+    state.pr.url = prStatus.url;
+  }
+  state.pr.reviewDecision = prStatus?.reviewDecision ?? null;
+  state.pr.lastSyncedAt = new Date().toISOString();
+
+  safeNotify(
+    onProgress,
+    {
+      type: "step_completed",
+      persona: "guild",
+      stage: "AWAITING_PR_APPROVAL",
+      step: "pr_sync",
+      label: `PR #${state.pr.number} is ${state.pr.state}`,
+      durationMs: Date.now() - syncStart,
+    },
+    secretValues
+  );
+
+  // Terminal PR states take strict precedence over review status and head drift checks.
+  if (normalizedPrState === "MERGED") {
+    state.state = "COMPLETED";
+    state.interruptedState = null;
+    releaseCheckoutLease(guildRoot, repoSlug, questId);
+    await persistState(state);
+    await recordEvent({
+      questId,
+      eventType: "quest_terminal",
+      fromState: "AWAITING_PR_APPROVAL",
+      toState: "COMPLETED",
+      actor: "dm",
+      status: "ok",
+      summary: `PR #${state.pr.number} merged`,
+    });
+    safeNotify(
+      onProgress,
+      {
+        type: "quest_completed",
+        persona: "guild",
+        stage: "COMPLETED",
+        summary: `PR #${state.pr.number} merged — Quest COMPLETED`,
+      },
+      secretValues
+    );
+    return { ok: true, questId, questDir, state, pr: state.pr };
+  }
+
+  if (normalizedPrState === "CLOSED") {
+    state.state = "ABORTED";
+    state.interruptedState = null;
+    releaseCheckoutLease(guildRoot, repoSlug, questId);
+    await persistState(state);
+    await recordEvent({
+      questId,
+      eventType: "quest_terminal",
+      fromState: "AWAITING_PR_APPROVAL",
+      toState: "ABORTED",
+      actor: "dm",
+      status: "closed",
+      summary: `PR #${state.pr.number} closed without merge`,
+    });
+    safeNotify(
+      onProgress,
+      {
+        type: "quest_aborted",
+        persona: "guild",
+        stage: "AWAITING_PR_APPROVAL",
+        summary: `PR #${state.pr.number} closed without merge — Quest ABORTED`,
+      },
+      secretValues
+    );
+    return { ok: true, questId, questDir, state, pr: state.pr };
+  }
+
+  const selection = selectActionablePrFeedback(prStatus, {
+    processedReviewIds: state.pr.processedReviewIds,
+  });
+
+  if (!selection.hasChangesRequested) {
+    await persistState(state);
+    return { ok: true, questId, questDir, state, pr: state.pr, awaiting: "checkpoint2" };
+  }
+
+  const escalateFromPrApproval = async ({
+    code,
+    reason,
+    gitShaBefore = null,
+    gitShaAfter = null,
+    extraEscalation = {},
+  }) => {
+    const safeReason = redact(reason, secretValues);
+    state.interruptedState = "AWAITING_PR_APPROVAL";
+    state.state = "BLOCKED_DM";
+    state.escalation = {
+      reason: safeReason,
+      failedState: "AWAITING_PR_APPROVAL",
+      code,
+      summary: safeReason,
+      archiveDir: null,
+      occurredAt: new Date().toISOString(),
+      ...extraEscalation,
+    };
+    await persistState(state);
+    await recordEvent({
+      questId,
+      eventType: "quest_blocked",
+      fromState: "AWAITING_PR_APPROVAL",
+      toState: "BLOCKED_DM",
+      actor: "guild",
+      adapter: state.adapter ?? null,
+      status: "fail",
+      code,
+      gitShaBefore,
+      gitShaAfter,
+      summary: safeReason,
+    });
+    safeNotify(
+      onProgress,
+      {
+        type: "quest_blocked",
+        persona: "guild",
+        stage: "AWAITING_PR_APPROVAL",
+        summary: safeReason,
+      },
+      secretValues
+    );
+    return {
+      ok: false,
+      questId,
+      questDir,
+      state,
+      pauseOrBlock: "BLOCKED_DM",
+      reason: safeReason,
+    };
+  };
+
+  // Gate 1: remoteHeadSha drift check (before empty-review check and before any local Git mutation or lease acquisition)
+  const expectedHeadSha =
+    state.pr.headSha || state.publishing?.pushedSha || state.publishing?.squashedSha || null;
+  const remoteHeadSha = prStatus?.remoteHeadSha || null;
+  if (!remoteHeadSha || !expectedHeadSha || remoteHeadSha !== expectedHeadSha) {
+    const reason =
+      `Remote PR #${state.pr.number} head SHA drifted (expected ${expectedHeadSha ?? "unknown"}, remote ${remoteHeadSha ?? "unknown"}). ` +
+      `Manual commits or force-pushes were detected on origin/${state.branchName}; refusing to mutate local branch.`;
+    return await escalateFromPrApproval({
+      code: "REMOTE_HEAD_DRIFT",
+      reason,
+      gitShaBefore: expectedHeadSha,
+      gitShaAfter: remoteHeadSha,
+      extraEscalation: { expectedHeadSha, remoteHeadSha },
+    });
+  }
+
+  // Gate 2: Actionable feedback content check
+  if (!selection.hasActionableContent) {
+    const reason =
+      `PR #${state.pr.number} has CHANGES_REQUESTED review(s) (${selection.reviewIds.join(", ")}) ` +
+      `with empty review text and 0 unresolved inline diff comments.`;
+    return await escalateFromPrApproval({
+      code: "EMPTY_PR_FEEDBACK",
+      reason,
+      gitShaBefore: expectedHeadSha,
+      gitShaAfter: expectedHeadSha,
+    });
+  }
+
+  // Gate 3: Retry & attempt cap enforcement
+  if (
+    !hasRetryBudget(state, manifest, "prRework") ||
+    !hasRetryBudget(state, manifest, "artificerAttempts")
+  ) {
+    const prReworkUsed = state.retryCounts?.prRework ?? 0;
+    const prReworkLimit =
+      (manifest.retryLimits.prRework ?? 2) + (state.grantedRetries?.prRework ?? 0);
+    const artUsed = state.retryCounts?.artificerAttempts ?? 0;
+    const artLimit =
+      manifest.retryLimits.maxArtificerAttempts + (state.grantedRetries?.artificerAttempts ?? 0);
+    const reason =
+      `PR rework retry limit reached (prRework=${prReworkUsed}/${prReworkLimit}, artificerAttempts=${artUsed}/${artLimit}). ` +
+      `Run \`guild quest resume ${questId} --grant-retries 1\` to grant another rework round.`;
+    return await escalateFromPrApproval({
+      code: "PR_REWORK_LIMIT_REACHED",
+      reason,
+      gitShaBefore: expectedHeadSha,
+      gitShaAfter: expectedHeadSha,
+    });
+  }
+
+  // Gate 4: Checkout lease + clean tree + local branch integrity + atomic transition
+  acquireCheckoutLease(guildRoot, repoSlug, {
+    questId,
+    repoSlug,
+    branchName: state.branchName,
+  });
+
+  let feedbackMarkdown = "";
+  try {
+    await assertCleanWorkingTree(repoPath, gitOpts);
+    const localBranchSha = await getBranchHeadSha(repoPath, state.branchName, gitOpts);
+    if (!localBranchSha || localBranchSha !== expectedHeadSha) {
+      throw createCodeError(
+        `Local branch "${state.branchName}" is at ${localBranchSha ?? "missing"}, expected ${expectedHeadSha}. Refusing to mutate local checkout.`,
+        "LOCAL_HEAD_DRIFT",
+        { expectedHeadSha, localBranchSha }
+      );
+    }
+
+    const currentBranch = await getCurrentBranch(repoPath, gitOpts);
+    if (currentBranch !== state.branchName) {
+      await switchBranch(repoPath, state.branchName, gitOpts);
+    }
+
+    const verifiedHeadSha = await getHeadSha(repoPath, gitOpts);
+    if (verifiedHeadSha !== expectedHeadSha) {
+      throw createCodeError(
+        `Checked-out HEAD on "${state.branchName}" is ${verifiedHeadSha}, expected ${expectedHeadSha}.`,
+        "LOCAL_HEAD_DRIFT",
+        { expectedHeadSha, localBranchSha: verifiedHeadSha }
+      );
+    }
+
+    const nextReworkRound = (state.pr.reworkRound ?? 0) + 1;
+    const capturedAt = new Date().toISOString();
+    feedbackMarkdown = formatPrFeedbackMarkdown({
+      prNumber: state.pr.number,
+      prUrl: state.pr.url,
+      remoteHeadSha,
+      reworkRound: nextReworkRound,
+      reviews: selection.reviews,
+      inlineComments: selection.inlineComments,
+      capturedAt,
+      secretValues,
+    });
+    const feedbackArtifact = writeArtifact(questDir, "artifacts/pr-feedback.md", feedbackMarkdown);
+
+    if (!state.retryCounts || typeof state.retryCounts !== "object") {
+      state.retryCounts = {
+        spec: 0,
+        illusionist: 0,
+        gauntlet: 0,
+        paladin: 0,
+        prRework: 0,
+        artificerAttempts: 0,
+      };
+    }
+    state.publishing.prNumber = state.publishing.prNumber ?? state.pr.number;
+    state.publishing.prUrl = state.publishing.prUrl ?? state.pr.url;
+    state.lastCheckpointSha = expectedHeadSha;
+    state.publishing.squashBaseSha = expectedHeadSha;
+    state.publishing.expectedRemoteSha = expectedHeadSha;
+    state.publishing.squashedSha = null;
+    state.publishing.pushedSha = null;
+    state.retryCounts.prRework = (state.retryCounts.prRework ?? 0) + 1;
+    state.pr.reworkRound = nextReworkRound;
+    state.pr.reworkStartAttempt = state.retryCounts.artificerAttempts ?? 0;
+    state.pr.pendingReviewIds = [...selection.reviewIds];
+    state.pr.lastFeedbackSha256 = feedbackArtifact.sha256;
+    state.state = "IMPLEMENTING";
+    state.interruptedState = null;
+
+    await persistState(state);
+    await recordEvent({
+      questId,
+      eventType: "pr_feedback_received",
+      fromState: "AWAITING_PR_APPROVAL",
+      toState: "IMPLEMENTING",
+      actor: "dm",
+      adapter: state.adapter ?? null,
+      status: "ok",
+      prNumber: state.pr.number,
+      prUrl: state.pr.url,
+      reworkRound: nextReworkRound,
+      gitShaBefore: expectedHeadSha,
+      gitShaAfter: expectedHeadSha,
+      summary: `PR #${state.pr.number} CHANGES_REQUESTED received (rework round #${nextReworkRound}, ${selection.reviews.length} review(s), ${selection.inlineComments.length} inline comment(s))`,
+      artifactRefs: [
+        {
+          name: "pr_feedback",
+          path: feedbackArtifact.path,
+          sha256: feedbackArtifact.sha256,
+        },
+      ],
+    });
+  } catch (err) {
+    releaseCheckoutLease(guildRoot, repoSlug, questId);
+    if (err?.code === "DIRTY_WORKING_TREE" || err?.code === "LOCAL_HEAD_DRIFT") {
+      return await escalateFromPrApproval({
+        code: "LOCAL_HEAD_DRIFT",
+        reason: err.message,
+        gitShaBefore: expectedHeadSha,
+        gitShaAfter: err.localBranchSha ?? null,
+      });
+    }
+    throw err;
+  }
+
+  const invokeAdapter = createRateLimitedRunner({
+    guildRoot,
+    questDir,
+    state,
+    manifest,
+    localConfig,
+    adapterName: state.adapter,
+    cliModel: effective.cliModel,
+    cliEffort: effective.cliEffort,
+    workerModel: effective.artificerParallel?.workerModel,
+    workerEffort: effective.artificerParallel?.workerEffort,
+    secretValues,
+    verbose,
+    sleepFn,
+    onVerboseLine,
+    onProgress,
+    onUsageRecorded: createUsageRecorder(state, persistState),
+    onRateLimitUsageEvent: createRateLimitEventRecorder(state, recordEvent),
+    signalContext,
+  });
+
+  return await runExecutionLoop({
+    guildRoot,
+    questDir,
+    state,
+    manifest,
+    localConfig,
+    effective,
+    repoPath,
+    secretValues,
+    persistState,
+    recordEvent,
+    invokeAdapter,
+    gitOpts,
+    ghOpts,
+    gh,
+    commentsEnabled,
+    initialFeedback: feedbackMarkdown,
+    initialHasCodeFeedback: true,
+    verbose,
+    onVerboseLine,
+    onProgress,
+    onWarning,
+    signalContext,
+  });
+}
+
+/**
  * Resumes an interrupted, quota-paused, blocked, or PR-awaiting quest.
  */
 export async function resumeQuest({
@@ -3760,96 +4404,30 @@ export async function resumeQuest({
     }
 
     if (state.state === "AWAITING_PR_APPROVAL") {
-      if (!state.pr?.number) {
-        throw createCodeError("Quest is in AWAITING_PR_APPROVAL without state.pr.number.", "INVALID_STATE");
-      }
-      safeNotify(
+      return await handleAwaitingPrApproval({
+        guildRoot,
+        questDir,
+        questId,
+        repoSlug,
+        repoPath,
+        state,
+        manifest,
+        localConfig,
+        effective,
+        gh,
+        ghOpts,
+        gitOpts,
+        secretValues,
+        persistState,
+        recordEvent,
+        commentsEnabled,
+        sleepFn,
+        verbose,
+        onVerboseLine,
         onProgress,
-        {
-          type: "quest_init",
-          persona: "guild",
-          stage: "AWAITING_PR_APPROVAL",
-          questMeta: buildQuestMeta(state),
-        },
-        secretValues
-      );
-      const syncStart = Date.now();
-      safeNotify(
-        onProgress,
-        {
-          type: "step_started",
-          persona: "guild",
-          stage: "AWAITING_PR_APPROVAL",
-          step: "pr_sync",
-          label: `Syncing PR #${state.pr.number} status`,
-          detail: state.branchName,
-        },
-        secretValues
-      );
-      const prStatus = await gh.viewPullRequestState(repoPath, state.pr.number, ghOpts);
-      state.pr.state = prStatus.state;
-      safeNotify(
-        onProgress,
-        {
-          type: "step_completed",
-          persona: "guild",
-          stage: "AWAITING_PR_APPROVAL",
-          step: "pr_sync",
-          label: `PR #${state.pr.number} is ${prStatus.state}`,
-          durationMs: Date.now() - syncStart,
-        },
-        secretValues
-      );
-      if (prStatus.state === "MERGED") {
-        state.state = "COMPLETED";
-        releaseCheckoutLease(guildRoot, repoSlug, questId);
-        await persistState(state);
-        await recordEvent({
-          questId,
-          eventType: "quest_terminal",
-          fromState: "AWAITING_PR_APPROVAL",
-          toState: "COMPLETED",
-          actor: "dm",
-          status: "ok",
-          summary: `PR #${state.pr.number} merged`,
-        });
-        safeNotify(
-          onProgress,
-          {
-            type: "quest_completed",
-            persona: "guild",
-            stage: "COMPLETED",
-            summary: `PR #${state.pr.number} merged — Quest COMPLETED`,
-          },
-          secretValues
-        );
-      } else if (prStatus.state === "CLOSED") {
-        state.state = "ABORTED";
-        releaseCheckoutLease(guildRoot, repoSlug, questId);
-        await persistState(state);
-        await recordEvent({
-          questId,
-          eventType: "quest_terminal",
-          fromState: "AWAITING_PR_APPROVAL",
-          toState: "ABORTED",
-          actor: "dm",
-          status: "closed",
-          summary: `PR #${state.pr.number} closed without merge`,
-        });
-        safeNotify(
-          onProgress,
-          {
-            type: "quest_aborted",
-            persona: "guild",
-            stage: "AWAITING_PR_APPROVAL",
-            summary: `PR #${state.pr.number} closed without merge — Quest ABORTED`,
-          },
-          secretValues
-        );
-      } else {
-        await persistState(state);
-      }
-      return { ok: true, questId, questDir, state, pr: state.pr };
+        onWarning,
+        signalContext,
+      });
     }
 
     let resumeTarget = state.state;
@@ -3872,6 +4450,7 @@ export async function resumeQuest({
           IMPLEMENTING: "artificerAttempts",
           GAUNTLET: "gauntlet",
           PALADIN: "paladin",
+          AWAITING_PR_APPROVAL: "prRework",
         };
         const gate = gateMap[failedState];
         const latestGauntlet =
@@ -3881,6 +4460,9 @@ export async function resumeQuest({
         const isNonCodeGauntletBlock =
           failedState === "GAUNTLET" &&
           (latestGauntlet?.preflightOk === false || latestGauntlet?.failureKind === "timeout");
+        const isNonCapPrApprovalBlock =
+          failedState === "AWAITING_PR_APPROVAL" &&
+          NON_CAP_PR_BLOCK_CODES.has(state.escalation?.code);
         const explicitGrant = grantRetries !== undefined;
         let grantAmount = 0;
 
@@ -3890,11 +4472,19 @@ export async function resumeQuest({
             throw createCodeError(`--grant-retries must be a positive integer, got: ${String(grantRetries)}`, "INVALID_ARGUMENT");
           }
           grantAmount = parsedGrant;
-        } else if (!isNonCodeGauntletBlock && gate && !hasRetryBudget(state, manifest, gate)) {
+        } else if (
+          !isNonCodeGauntletBlock &&
+          !isNonCapPrApprovalBlock &&
+          gate &&
+          !hasRetryBudget(state, manifest, gate)
+        ) {
           grantAmount = 1;
         } else if (
           !isNonCodeGauntletBlock &&
-          (failedState === "GAUNTLET" || failedState === "PALADIN") &&
+          !isNonCapPrApprovalBlock &&
+          (failedState === "GAUNTLET" ||
+            failedState === "PALADIN" ||
+            failedState === "AWAITING_PR_APPROVAL") &&
           !hasRetryBudget(state, manifest, "artificerAttempts")
         ) {
           grantAmount = 1;
@@ -3907,11 +4497,16 @@ export async function resumeQuest({
               illusionist: 0,
               gauntlet: 0,
               paladin: 0,
+              prRework: 0,
               artificerAttempts: 0,
             };
           }
           state.grantedRetries[gate] = (state.grantedRetries[gate] ?? 0) + grantAmount;
-          if (failedState === "GAUNTLET" || failedState === "PALADIN") {
+          if (
+            failedState === "GAUNTLET" ||
+            failedState === "PALADIN" ||
+            failedState === "AWAITING_PR_APPROVAL"
+          ) {
             state.grantedRetries.artificerAttempts =
               (state.grantedRetries.artificerAttempts ?? 0) + grantAmount;
           }
@@ -3954,6 +4549,33 @@ export async function resumeQuest({
       };
     }
     await persistState(state);
+
+    if (resumeTarget === "AWAITING_PR_APPROVAL") {
+      return await handleAwaitingPrApproval({
+        guildRoot,
+        questDir,
+        questId,
+        repoSlug,
+        repoPath,
+        state,
+        manifest,
+        localConfig,
+        effective,
+        gh,
+        ghOpts,
+        gitOpts,
+        secretValues,
+        persistState,
+        recordEvent,
+        commentsEnabled,
+        sleepFn,
+        verbose,
+        onVerboseLine,
+        onProgress,
+        onWarning,
+        signalContext,
+      });
+    }
 
     safeNotify(
       onProgress,
@@ -4096,6 +4718,11 @@ export async function resumeQuest({
 
     if (resumeTarget === "PR_PUBLISHING") {
       ensurePublishingState(state);
+      ensurePrState(state);
+      const isPrRework = Boolean(
+        (state.publishing.prNumber || state.pr?.number) && state.publishing.squashBaseSha
+      );
+      const squashParentSha = state.publishing.squashBaseSha || state.baseSha;
       let headSha = await getHeadSha(repoPath, gitOpts);
       let rollbackTarget = state.publishing.squashedSha || state.lastCheckpointSha;
 
@@ -4107,23 +4734,25 @@ export async function resumeQuest({
           );
         }
       } else if (headSha !== state.lastCheckpointSha) {
-        const adoptedHookSha = await adoptUnpersistedHandoffCommitIfPresent({
-          repoPath,
-          questDir,
-          state,
-          gitOpts,
-          persistState,
-          recordEvent,
-        });
-        if (adoptedHookSha) {
-          rollbackTarget = adoptedHookSha;
-          headSha = adoptedHookSha;
+        if (!isPrRework) {
+          const adoptedHookSha = await adoptUnpersistedHandoffCommitIfPresent({
+            repoPath,
+            questDir,
+            state,
+            gitOpts,
+            persistState,
+            recordEvent,
+          });
+          if (adoptedHookSha) {
+            rollbackTarget = adoptedHookSha;
+            headSha = adoptedHookSha;
+          }
         }
 
         if (headSha !== state.lastCheckpointSha) {
           const adopted = await detectUnpersistedSquash(
             repoPath,
-            state.baseSha,
+            squashParentSha,
             state.lastCheckpointSha,
             gitOpts
           );
@@ -4411,8 +5040,20 @@ export async function abortQuest({
     }
 
     if (!skipGitStates.has(prevState) && activeCheckout?.questId === questId) {
+      const hasPushedPrCommit = Boolean(
+        state.publishing?.squashBaseSha ||
+          state.pr?.headSha ||
+          (state.pr?.number && state.publishing?.pushedSha)
+      );
+      const safeToBaseSha = hasPushedPrCommit
+        ? (state.publishing?.squashBaseSha ||
+            state.pr?.headSha ||
+            state.publishing?.pushedSha ||
+            state.lastCheckpointSha ||
+            state.baseSha)
+        : (state.baseSha || state.lastCheckpointSha);
       const targetSha = toBase
-        ? (state.baseSha || state.lastCheckpointSha)
+        ? safeToBaseSha
         : (state.lastCheckpointSha || state.baseSha);
       if (targetSha) {
         const archiveDir = path.join(questDir, "artifacts", `aborted-${prevState}-${Date.now()}`);

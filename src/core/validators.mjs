@@ -35,6 +35,7 @@ export const DEFAULT_RETRY_LIMITS = Object.freeze({
   illusionist: 3,
   gauntlet: 3,
   paladin: 2,
+  prRework: 2,
   maxArtificerAttempts: 5,
 });
 

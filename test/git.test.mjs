@@ -22,6 +22,7 @@ import {
   detectUnpersistedSquash,
   detectUnpersistedWaveCheckpoint,
   diffFilesNoIndex,
+  getBranchHeadSha,
   getCurrentBranch,
   getDiff,
   getDiffStat,
@@ -1049,5 +1050,190 @@ describe("allowedProtectedPaths audit and handoff hook commit/recovery", () => {
     assert.ok(stat.includes("2 files changed"));
     assert.equal(stat.includes(secretToken), false);
     assert.ok(stat.includes("[REDACTED]"));
+  });
+
+  it("getBranchHeadSha resolves local branch refs without checkout and returns null when missing", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const mainSha = await getHeadSha(repoDir, opts);
+    assert.equal(await getBranchHeadSha(repoDir, "main", opts), mainSha);
+
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", "feature/branch-head-test", opts);
+    assert.equal(baseSha, mainSha);
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Feature edit\n", "utf8");
+    const cp = await createCheckpointCommit(
+      repoDir,
+      1,
+      path.join(guildRoot, "artifacts/attempt-1.patch"),
+      opts
+    );
+
+    // Switch back to main and resolve feature branch head without switching back
+    await switchBranch(repoDir, "main", opts);
+    assert.equal(await getCurrentBranch(repoDir, opts), "main");
+    const featureSha = await getBranchHeadSha(repoDir, "feature/branch-head-test", opts);
+    assert.match(featureSha, /^[0-9a-f]{40}$/);
+    assert.equal(featureSha, cp.sha);
+    assert.equal(await getBranchHeadSha(repoDir, "feature/does-not-exist", opts), null);
+    assert.equal(await getBranchHeadSha(repoDir, "", opts), null);
+  });
+
+  it("pushBranch supports fast-forward rework pushes via expectedRemoteSha and rejects unexpected divergence", async () => {
+    const { repoDir, bareDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const branch = "feature/rework-push";
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", branch, opts);
+
+    // Round 0 initial commit S1
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Round 0\n", "utf8");
+    const cp1 = await createCheckpointCommit(
+      repoDir,
+      1,
+      path.join(guildRoot, "artifacts/attempt-1.patch"),
+      opts
+    );
+    const { squashedSha: s1 } = await createSquashedCommit(
+      repoDir,
+      baseSha,
+      cp1.sha,
+      "feat(issue-2): initial implementation",
+      opts
+    );
+    const initialPush = await pushBranch(repoDir, branch, s1, opts);
+    assert.equal(initialPush.pushed, true);
+    assert.equal(initialPush.remoteSha, s1);
+
+    // Round 1 fast-forward commit S2 parented on S1
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Round 1 rework\n", "utf8");
+    const cp2 = await createCheckpointCommit(
+      repoDir,
+      2,
+      path.join(guildRoot, "artifacts/attempt-2.patch"),
+      opts
+    );
+    const { squashedSha: s2 } = await createSquashedCommit(
+      repoDir,
+      s1,
+      cp2.sha,
+      "fix(issue-2): address PR #1 review feedback (r1)",
+      opts
+    );
+
+    // Without expectedRemoteSha, existing remote S1 is still rejected as REMOTE_DIVERGED
+    await assert.rejects(
+      () => pushBranch(repoDir, branch, s2, opts),
+      (err) => err.code === "REMOTE_DIVERGED"
+    );
+
+    // With matching expectedRemoteSha === s1, fast-forward push succeeds
+    const reworkPush = await pushBranch(repoDir, branch, s2, { ...opts, expectedRemoteSha: s1 });
+    assert.equal(reworkPush.pushed, true);
+    assert.equal(reworkPush.remoteSha, s2);
+    assert.equal(rawGit(bareDir, ["rev-parse", `refs/heads/${branch}`]), s2);
+
+    // Re-pushing identical squashedSha is idempotent
+    const idemPush = await pushBranch(repoDir, branch, s2, { ...opts, expectedRemoteSha: s1 });
+    assert.equal(idemPush.pushed, false);
+    assert.equal(idemPush.remoteSha, s2);
+
+    // Simulate concurrent remote push M1 from a second clone
+    const cloneDir = makeTempDir("guild-git-clone-");
+    rawGit(cloneDir, ["clone", bareDir, "."]);
+    rawGit(cloneDir, ["config", "user.name", "Other Dev"]);
+    rawGit(cloneDir, ["config", "user.email", "other@example.com"]);
+    rawGit(cloneDir, ["checkout", branch]);
+    fs.writeFileSync(path.join(cloneDir, "manual.txt"), "manual remote edit\n", "utf8");
+    rawGit(cloneDir, ["add", "manual.txt"]);
+    rawGit(cloneDir, ["commit", "--no-verify", "-m", "chore: manual remote commit"]);
+    rawGit(cloneDir, ["push", "origin", branch]);
+    const remoteM1 = rawGit(bareDir, ["rev-parse", `refs/heads/${branch}`]);
+
+    // Local round 2 commit S3 still expects s2 -> must fail with REMOTE_DIVERGED and NOT force-push
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Round 2 rework\n", "utf8");
+    const cp3 = await createCheckpointCommit(
+      repoDir,
+      3,
+      path.join(guildRoot, "artifacts/attempt-3.patch"),
+      opts
+    );
+    const { squashedSha: s3 } = await createSquashedCommit(
+      repoDir,
+      s2,
+      cp3.sha,
+      "fix(issue-2): address PR #1 review feedback (r2)",
+      opts
+    );
+    await assert.rejects(
+      () => pushBranch(repoDir, branch, s3, { ...opts, expectedRemoteSha: s2 }),
+      (err) => err.code === "REMOTE_DIVERGED" && err.remoteSha === remoteM1
+    );
+    assert.equal(rawGit(bareDir, ["rev-parse", `refs/heads/${branch}`]), remoteM1);
+  });
+
+  it("auditWriteChanges allows committed handoff-hook protected paths via allowedCommittedProtectedPaths while still blocking working-tree edits and non-allowlisted committed paths", async () => {
+    const { repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const { baseSha } = await checkoutFeatureBranch(repoDir, "main", "feature/rework-audit", opts);
+
+    // Commit a handoff-hook protected file (docs/notes/progress.md) in the initial PR commit
+    fs.mkdirSync(path.join(repoDir, "docs/notes"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "docs/notes/progress.md"), "# Progress\n- Initial\n", "utf8");
+    rawGit(repoDir, ["add", "docs/notes/progress.md"]);
+    rawGit(repoDir, ["commit", "--no-verify", "-m", "feat(issue-2): initial PR with handoff hook"]);
+    const s1 = await getHeadSha(repoDir, opts);
+
+    const protectedPaths = [".github/workflows/**", "docs/notes/progress.md"];
+    const testFilePatterns = ["test/**", "*.test.*"];
+    const preIgnored = await snapshotIgnoredFiles(repoDir, opts);
+
+    // Artificer edits README.md during rework
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Rework fix\n", "utf8");
+
+    // Without allowedCommittedProtectedPaths, fails on committed docs/notes/progress.md
+    await assert.rejects(
+      () => auditWriteChanges(repoDir, baseSha, s1, protectedPaths, testFilePatterns, preIgnored, opts),
+      (err) => err.code === "PROTECTED_PATH_VIOLATION" && err.files.includes("docs/notes/progress.md")
+    );
+
+    // With allowedCommittedProtectedPaths: ["docs/notes/progress.md"], rework edit passes
+    const okRes = await auditWriteChanges(
+      repoDir,
+      baseSha,
+      s1,
+      protectedPaths,
+      testFilePatterns,
+      preIgnored,
+      { ...opts, allowedCommittedProtectedPaths: ["docs/notes/progress.md"] }
+    );
+    assert.equal(okRes.ok, true);
+    assert.deepEqual(okRes.filesChanged, ["README.md"]);
+
+    // Working-tree edit to docs/notes/progress.md is STILL rejected even with allowedCommittedProtectedPaths
+    fs.writeFileSync(path.join(repoDir, "docs/notes/progress.md"), "# Progress\n- Tampered by LLM\n", "utf8");
+    await assert.rejects(
+      () =>
+        auditWriteChanges(repoDir, baseSha, s1, protectedPaths, testFilePatterns, preIgnored, {
+          ...opts,
+          allowedCommittedProtectedPaths: ["docs/notes/progress.md"],
+        }),
+      (err) => err.code === "PROTECTED_PATH_VIOLATION" && err.files.includes("docs/notes/progress.md")
+    );
+    rawGit(repoDir, ["checkout", "--", "docs/notes/progress.md"]);
+
+    // Non-allowlisted committed protected path (.github/workflows/ci.yml) is STILL rejected
+    fs.mkdirSync(path.join(repoDir, ".github/workflows"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, ".github/workflows/ci.yml"), "name: Tampered\n", "utf8");
+    rawGit(repoDir, ["add", ".github/workflows/ci.yml"]);
+    rawGit(repoDir, ["commit", "--no-verify", "-m", "rogue ci edit"]);
+    const sBad = await getHeadSha(repoDir, opts);
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Rework fix 2\n", "utf8");
+    await assert.rejects(
+      () =>
+        auditWriteChanges(repoDir, baseSha, sBad, protectedPaths, testFilePatterns, preIgnored, {
+          ...opts,
+          allowedCommittedProtectedPaths: ["docs/notes/progress.md"],
+        }),
+      (err) => err.code === "PROTECTED_PATH_VIOLATION" && err.files.includes(".github/workflows/ci.yml")
+    );
   });
 });

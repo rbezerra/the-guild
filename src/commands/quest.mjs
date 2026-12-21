@@ -137,7 +137,7 @@ function printQuestDetail(questDir, state, stdout) {
   stdout.write(`Branch: ${state.branchName} (base=${state.baseBranch})\n`);
   stdout.write(`Spec Revision: ${state.specRevision} (mode=${substeps.mode ?? "none"}, lenses=${completedLenses.join(", ") || "none"})\n`);
   stdout.write(
-    `Retries: spec=${state.retryCounts?.spec ?? 0}, illusionist=${state.retryCounts?.illusionist ?? 0}, artificer=${state.retryCounts?.artificerAttempts ?? 0}, gauntlet=${state.retryCounts?.gauntlet ?? 0}, paladin=${state.retryCounts?.paladin ?? 0}\n`
+    `Retries: spec=${state.retryCounts?.spec ?? 0}, illusionist=${state.retryCounts?.illusionist ?? 0}, artificer=${state.retryCounts?.artificerAttempts ?? 0}, gauntlet=${state.retryCounts?.gauntlet ?? 0}, paladin=${state.retryCounts?.paladin ?? 0}, prRework=${state.retryCounts?.prRework ?? 0}\n`
   );
   if (state.artificer?.activeAttempt) {
     const wavesObj = state.artificer.waves ?? {};
@@ -201,7 +201,11 @@ function printQuestDetail(questDir, state, stdout) {
     }
   }
   if (state.pr?.url) {
-    stdout.write(`PR: #${state.pr.number} (${state.pr.state}) ${state.pr.url}\n`);
+    const reworkTag =
+      Number.isInteger(state.pr?.reworkRound) && state.pr.reworkRound > 0
+        ? ` [rework r${state.pr.reworkRound}]`
+        : "";
+    stdout.write(`PR: #${state.pr.number} (${state.pr.state})${reworkTag} ${state.pr.url}\n`);
   }
   if (state.escalation?.reason) {
     stdout.write(`Escalation: [${state.escalation.failedState}] ${state.escalation.reason}\n`);
@@ -211,6 +215,10 @@ function printQuestDetail(questDir, state, stdout) {
   const designPath = path.join(questDir, "design.md");
   if (state.illusionistEnabled || fs.existsSync(designPath)) {
     stdout.write(`Design Path: ${designPath}\n`);
+  }
+  const prFeedbackPath = path.join(questDir, "artifacts", "pr-feedback.md");
+  if (fs.existsSync(prFeedbackPath)) {
+    stdout.write(`PR Feedback: ${prFeedbackPath}\n`);
   }
   stdout.write(`Chronicle: ${path.join(questDir, "events.jsonl")}\n`);
   stdout.write(`Artifacts: ${path.join(questDir, "artifacts")}\n`);
