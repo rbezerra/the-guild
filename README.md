@@ -29,8 +29,8 @@
 
 ## Configuration
 
-* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `illusionistEnabled`, `paladinEnabled`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits` (including `retryLimits.illusionist`, default `3`), `timeoutsSec` (including `timeoutsSec.illusionist`, default `300`), optional `handoffHooks`, and `gauntlet` commands without machine-local paths.
-* **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, `roleOverrides`, `artificerParallel` overrides, adapter binary overrides, and `secretEnvVars`.
+* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `illusionistEnabled`, `paladinEnabled`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits` (including `retryLimits.illusionist`, default `3`), `timeoutsSec` (including `timeoutsSec.illusionist`, default `300`), optional `handoffHooks`, optional `worktree` (including `dockerCompose` overrides), and `gauntlet` commands without machine-local paths.
+* **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, `roleOverrides`, `artificerParallel` overrides, `worktree` overrides (global and per-repo `repos.<slug>.worktree`), adapter binary overrides, and `secretEnvVars`.
 
 ### Cost-Tiered Role Overrides, Wave Tuning & Gauntlet Timeouts
 
@@ -73,15 +73,52 @@ Target repositories can opt into deterministic, non-LLM handoff-log updates (suc
   * **Transactional safety & secret redaction:** Validates containment (rejecting symlink escapes and non-regular files) and renders all hooks in memory before touching disk (zero partial writes on failure), passes every rendered block through The Guild's secret redactor (`redact`), and fails closed to `BLOCKED_DM` on missing markers, missing target files, path escapes, or `.gitignore`d targets.
   * **Automatic `protectedPaths` coverage:** Every configured `handoffHooks[].path` is automatically unioned into Artificer's effective `protectedPaths` (covering single-mode audits, wave planner prompts and static validation, parallel worker audits, and post-merge audits) even if omitted from `manifest.protectedPaths`. Only the control-plane hook runner in `PR_PUBLISHING` is authorized to update those exact target paths.
 
+### Parallel Quests via `git worktree` & Docker Compose Overrides
+
+Multiple quests can run concurrently against the same target repository by enabling opt-in per-quest `git worktree` isolation (via `worktree.enabled: true` in `repos/<repo-slug>.json`, `guild.local.json`, or `--worktree` on `guild quest start` / `guild quest approve`):
+
+```json
+"worktree": {
+  "enabled": true,
+  "cleanupOn": "pr_opened",
+  "maxSlots": 16,
+  "dockerCompose": {
+    "enabled": true,
+    "files": ["docker-compose.yml"],
+    "projectNameTemplate": "{repo_slug}-q{slot}",
+    "portOffsetStep": 100,
+    "portEnvVars": { "POSTGRES_PORT": 5432, "API_PORT": 4000 },
+    "servicePorts": {
+      "db": [{ "baseHostPort": 5432, "containerPort": 5432, "hostIp": "127.0.0.1" }]
+    },
+    "env": { "MIX_ENV": "test", "COMPOSE_ENV_TAG": "{compose_project}" },
+    "overrideFile": null,
+    "gitWorktreeMount": {
+      "mode": "auto",
+      "services": ["api"],
+      "containerRepoPath": "/app",
+      "containerGitDir": "/guild-git"
+    },
+    "startupCmd": ["docker", "compose", "up", "-d", "db"],
+    "teardownOnCleanup": true
+  }
+}
+```
+
+* **Isolation & concurrency:** Each worktree quest holds a per-quest `<questDir>/.proc.lock`, an atomic slot lease (`quests/<repo-slug>/leases/slot-<N>.json`), and serializes shared `.git` metadata mutations via a brief async `quests/<repo-slug>/.git-ops.lock`. Primary checkouts remain untouched (even with local uncommitted edits).
+* **Docker Compose & Windows `.git` handling:** Sibling worktrees receive unique Compose project names (`-p`), slot-offset host ports (`portEnvVars` and generated `ports: !override` YAML requiring Docker Compose `>= 2.24.0`), isolated project-scoped volumes, optional `startupCmd`, and deterministic `docker compose down -v --remove-orphans` teardown. On Windows, linked worktree `.git` pointer files are resolved inside Linux containers via ephemeral read-only long-syntax bind mounts (`/guild-git` and `container-gitfile`) without mutating the host `.git` file.
+* **Safe disk pruning (`guild gc`):** Prunes terminal quests (`COMPLETED`, `ABORTED`, `FAILED`) beyond `--keep-last` (default `10`) and `--max-age` (default `30` days), old rollback archives (`--archive-max-age`, default `7` days) and logs (`--logs-max-age`, default `14` days) inside retained terminal quests, orphaned `.runtime/` worktrees/Compose override directories, and empty `issue-<N>/` folders while strictly protecting non-terminal, live-locked, active-leased, and corrupt-state quests. Always preview with `guild gc --dry-run`.
+
 ## CLI Subcommands
 
 * `guild doctor [--repo <path-or-name> | --config <path>] [--no-anim] [--verbose]`
-* `guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]`
+* `guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--worktree | --no-worktree] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]`
 * `guild quest revise <quest-id> [--re-audit] [--no-comments] [--no-anim] [--verbose]`
-* `guild quest approve <quest-id> [--with-paladin] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]`
+* `guild quest approve <quest-id> [--with-paladin] [--worktree | --no-worktree] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]`
 * `guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]`
 * `guild quest status [<quest-id>]`
 * `guild quest abort <quest-id> [--to-base]`
+* `guild gc [--repo <slug>] [--dry-run] [--keep-last <N>] [--max-age <days>] [--logs-max-age <days>] [--archive-max-age <days>] [--no-worktrees] [--json]`
 * `guild bard <quest-id> [--lang pt-BR|en] [--no-anim] [--verbose]`
 * `guild ui [--port 4173] [--host 127.0.0.1] [--quest <quest-id>] [--repo <name>] [--poll-ms 1000] [--open]`
 

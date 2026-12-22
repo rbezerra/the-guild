@@ -157,11 +157,15 @@ export function ensureRuntimeDirs(guildRoot) {
   const emptyHooksDir = path.join(runtimeRoot, "empty-hooks");
   const emptyGitConfigFile = path.join(runtimeRoot, "empty-gitconfig");
   const worktreesRoot = path.join(runtimeRoot, "wt");
+  const questWorktreesRoot = path.join(runtimeRoot, "quest-wt");
+  const composeRoot = path.join(runtimeRoot, "compose");
 
   fs.mkdirSync(emptyGhConfig, { recursive: true });
   fs.mkdirSync(emptyGitConfigDir, { recursive: true });
   fs.mkdirSync(emptyHooksDir, { recursive: true });
   fs.mkdirSync(worktreesRoot, { recursive: true });
+  fs.mkdirSync(questWorktreesRoot, { recursive: true });
+  fs.mkdirSync(composeRoot, { recursive: true });
 
   let needsCreateOrTruncate = true;
   try {
@@ -182,6 +186,8 @@ export function ensureRuntimeDirs(guildRoot) {
     emptyGitConfigFile,
     emptyHooksDir,
     worktreesRoot,
+    questWorktreesRoot,
+    composeRoot,
   };
 }
 
@@ -634,5 +640,73 @@ export async function cleanupDockerContainers(questId, { exec = null } = {}) {
     return { removed: confirmed.length > 0 ? confirmed : ids };
   } catch {
     return { removed: [] };
+  }
+}
+
+/**
+ * Best-effort teardown of an isolated Docker Compose project and its named volumes
+ * (`docker compose -p <projectName> [-f ...] down -v --remove-orphans`).
+ * Safely omits `-f` flags if any compose file is missing so teardown still works after
+ * worktree or runtime directory deletion.
+ */
+export async function teardownDockerComposeProject({
+  projectName,
+  composeFiles = [],
+  cwd = process.cwd(),
+  env = process.env,
+  exec = null,
+} = {}) {
+  if (typeof projectName !== "string" || projectName.trim().length === 0) {
+    return { ok: false, exitCode: null, detail: "Missing projectName" };
+  }
+
+  const trimmedProject = projectName.trim();
+  const effectiveCwd = cwd && fs.existsSync(cwd) ? cwd : process.cwd();
+  const useFiles =
+    Array.isArray(composeFiles) &&
+    composeFiles.length > 0 &&
+    composeFiles.every((f) => typeof f === "string" && f.length > 0 && fs.existsSync(f));
+
+  const args = ["compose", "-p", trimmedProject];
+  if (useFiles) {
+    for (const f of composeFiles) {
+      args.push("-f", f);
+    }
+  }
+  args.push("down", "-v", "--remove-orphans");
+
+  const runner =
+    typeof exec === "function"
+      ? exec
+      : (opts) =>
+          spawnProcess({
+            ...opts,
+            cwd: effectiveCwd,
+            env,
+          });
+
+  try {
+    const res = await runner({
+      command: "docker",
+      args,
+      cwd: effectiveCwd,
+      env,
+      timeoutMs: 30000,
+    });
+    const ok = Boolean(res && !res.timedOut && res.exitCode === 0);
+    const detail = ok
+      ? `Tore down Compose project "${trimmedProject}"`
+      : (res?.stderrText || res?.stdoutText || `exit ${res?.exitCode ?? "null"}`).trim();
+    return {
+      ok,
+      exitCode: res?.exitCode ?? null,
+      detail,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      exitCode: null,
+      detail: err?.message || String(err),
+    };
   }
 }

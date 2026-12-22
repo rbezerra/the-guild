@@ -135,6 +135,18 @@ function printQuestDetail(questDir, state, stdout) {
   stdout.write(`State: ${state.state}\n`);
   stdout.write(`Adapter: ${state.adapter ?? "default"} (model=${state.model ?? "default"}, effort=${state.effort ?? "default"})\n`);
   stdout.write(`Branch: ${state.branchName} (base=${state.baseBranch})\n`);
+  if (state.checkoutMode === "worktree") {
+    stdout.write("Checkout Mode: worktree\n");
+    if (state.worktree && typeof state.worktree === "object") {
+      const wtStatus = state.worktree.removedAt ? "removed" : "active";
+      stdout.write(
+        `Worktree: ${state.worktree.path} (slot=${state.worktree.slot}, status=${wtStatus})\n`
+      );
+      if (state.worktree.composeProject) {
+        stdout.write(`Compose Project: ${state.worktree.composeProject}\n`);
+      }
+    }
+  }
   stdout.write(`Spec Revision: ${state.specRevision} (mode=${substeps.mode ?? "none"}, lenses=${completedLenses.join(", ") || "none"})\n`);
   stdout.write(
     `Retries: spec=${state.retryCounts?.spec ?? 0}, illusionist=${state.retryCounts?.illusionist ?? 0}, artificer=${state.retryCounts?.artificerAttempts ?? 0}, gauntlet=${state.retryCounts?.gauntlet ?? 0}, paladin=${state.retryCounts?.paladin ?? 0}, prRework=${state.retryCounts?.prRework ?? 0}\n`
@@ -265,6 +277,15 @@ function parseParallelCliFlags(values, stderr) {
   return { ok: true, parallel, maxWorkers, workerModel, workerEffort };
 }
 
+function parseWorktreeCliFlags(values, stderr) {
+  if (values.worktree && values["no-worktree"]) {
+    stderr.write("Cannot pass both --worktree and --no-worktree.\n");
+    return { ok: false };
+  }
+  const worktree = values.worktree ? true : values["no-worktree"] ? false : undefined;
+  return { ok: true, worktree };
+}
+
 /**
  * Executes `guild quest <start|revise|approve|resume|status|abort>` subcommands.
  */
@@ -313,6 +334,10 @@ export async function runQuestCommand({
   if (subcommand === "start") {
     const parallelFlags = parseParallelCliFlags(values, stderr);
     if (!parallelFlags.ok) {
+      return { exitCode: 1 };
+    }
+    const worktreeFlags = parseWorktreeCliFlags(values, stderr);
+    if (!worktreeFlags.ok) {
       return { exitCode: 1 };
     }
     let issueNumber;
@@ -386,6 +411,7 @@ export async function runQuestCommand({
         maxWorkers: parallelFlags.maxWorkers,
         workerModel: parallelFlags.workerModel,
         workerEffort: parallelFlags.workerEffort,
+        worktree: worktreeFlags.worktree,
         verbose: Boolean(values.verbose),
         onVerboseLine,
         onProgress: dispatchProgress,
@@ -476,6 +502,10 @@ export async function runQuestCommand({
     if (!parallelFlags.ok) {
       return { exitCode: 1 };
     }
+    const worktreeFlags = parseWorktreeCliFlags(values, stderr);
+    if (!worktreeFlags.ok) {
+      return { exitCode: 1 };
+    }
     const { animator, dispatchProgress, onVerboseLine, onWarning, cleanup } =
       createAnimatorSession();
     try {
@@ -487,6 +517,7 @@ export async function runQuestCommand({
         maxWorkers: parallelFlags.maxWorkers,
         workerModel: parallelFlags.workerModel,
         workerEffort: parallelFlags.workerEffort,
+        worktree: worktreeFlags.worktree,
         comments: values["no-comments"] ? false : undefined,
         allowOpenCheckpoints: Boolean(values["allow-open-checkpoints"]),
         force: Boolean(values.force),

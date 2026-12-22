@@ -174,7 +174,10 @@ export function createQuestWatcher({
     const artifacts = discoverQuestArtifacts(sub.questDir, stateObj, secrets);
     const artifactsFp = JSON.stringify(artifacts);
     const retryLimits = loadRepoRetryLimits(guildRoot, sub.repoSlug);
-    const lockInfo = readRepoLockInfo(guildRoot, sub.repoSlug, sub.questId, lockOptions);
+    const lockInfo = readRepoLockInfo(guildRoot, sub.repoSlug, sub.questId, {
+      ...lockOptions,
+      questDir: sub.questDir,
+    });
     const viewModel = redactValueDeep(
       buildQuestViewModel({
         state: stateObj,
@@ -332,7 +335,10 @@ export function createQuestWatcher({
       const polled = tailer.poll();
       const artifacts = discoverQuestArtifacts(resolved.questDir, stateRes.state, secrets);
       const retryLimits = loadRepoRetryLimits(guildRoot, resolved.repoSlug);
-      const lockInfo = readRepoLockInfo(guildRoot, resolved.repoSlug, questId, lockOptions);
+      const lockInfo = readRepoLockInfo(guildRoot, resolved.repoSlug, questId, {
+        ...lockOptions,
+        questDir: resolved.questDir,
+      });
       const viewModel = redactValueDeep(
         buildQuestViewModel({
           state: stateRes.state,
@@ -371,7 +377,10 @@ export function createQuestWatcher({
     const snap = sub.tailer.getSnapshot();
     const artifacts = discoverQuestArtifacts(sub.questDir, sub.lastStateObj, secrets);
     const retryLimits = loadRepoRetryLimits(guildRoot, sub.repoSlug);
-    const lockInfo = readRepoLockInfo(guildRoot, sub.repoSlug, sub.questId, lockOptions);
+    const lockInfo = readRepoLockInfo(guildRoot, sub.repoSlug, sub.questId, {
+      ...lockOptions,
+      questDir: sub.questDir,
+    });
     const viewModel = redactValueDeep(
       buildQuestViewModel({
         state: sub.lastStateObj,

@@ -4,6 +4,12 @@
   "model": null,
   "effort": null,
   "secretEnvVars": [],
+  "worktree": {
+    "enabled": false,
+    "rootDir": null,
+    "cleanupOn": "pr_opened",
+    "maxSlots": 16
+  },
   "artificerParallel": {
     "enabled": false,
     "maxWorkers": 2,

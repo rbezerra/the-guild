@@ -1150,21 +1150,188 @@ export async function createWorktree(repoPath, worktreePath, baseRef, opts = {})
 
   fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
 
-  const args =
-    typeof normalized.branchName === "string" && normalized.branchName.trim().length > 0
-      ? ["worktree", "add", "-b", normalized.branchName.trim(), worktreePath, baseRef]
-      : ["worktree", "add", "--detach", worktreePath, baseRef];
+  let args;
+  let resolvedBranchName = null;
+  if (normalized.existingBranch === true) {
+    if (typeof normalized.branchName !== "string" || normalized.branchName.trim().length === 0) {
+      throw createGitError(
+        "createWorktree with existingBranch: true requires a non-empty branchName.",
+        "INVALID_WORKTREE_OPTIONS",
+        { repoPath, worktreePath }
+      );
+    }
+    resolvedBranchName = normalized.branchName.trim();
+    args = ["worktree", "add", worktreePath, resolvedBranchName];
+  } else if (typeof normalized.branchName === "string" && normalized.branchName.trim().length > 0) {
+    resolvedBranchName = normalized.branchName.trim();
+    args = ["worktree", "add", "-b", resolvedBranchName, worktreePath, baseRef];
+  } else {
+    args = ["worktree", "add", "--detach", worktreePath, baseRef];
+  }
 
   await runGit(repoPath, args, normalized);
   const headSha = await getHeadSha(worktreePath, normalized);
   return {
     worktreePath,
     headSha,
-    branchName:
-      typeof normalized.branchName === "string" && normalized.branchName.trim().length > 0
-        ? normalized.branchName.trim()
-        : null,
+    branchName: resolvedBranchName,
   };
+}
+
+/**
+ * Returns the first non-prunable worktree entry currently checked out on `branchName`, or `null`.
+ */
+export async function findWorktreeForBranch(repoPath, branchName, opts = {}) {
+  if (typeof branchName !== "string" || branchName.trim().length === 0) {
+    return null;
+  }
+  const trimmed = branchName.trim();
+  const targetRef = trimmed.startsWith("refs/heads/") ? trimmed : `refs/heads/${trimmed}`;
+  const entries = await listWorktrees(repoPath, opts);
+  for (const entry of entries) {
+    if (!entry.prunable && entry.branch === targetRef) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+/**
+ * Pure filesystem inspection of `<worktreePath>/.git` to resolve linked worktree gitdir,
+ * commonGitDir, worktreeName, and whether a Windows host path is embedded in `.git`.
+ */
+export function resolveWorktreeGitDirs(worktreePath) {
+  if (typeof worktreePath !== "string" || worktreePath.trim().length === 0) {
+    throw createGitError("resolveWorktreeGitDirs requires a non-empty worktreePath.", "INVALID_WORKTREE_PATH");
+  }
+
+  const dotGitPath = path.join(worktreePath, ".git");
+  let stat;
+  try {
+    stat = fs.statSync(dotGitPath);
+  } catch (err) {
+    throw createGitError(
+      `Missing .git entry at "${dotGitPath}": ${err.message}`,
+      "MISSING_GIT_DIR",
+      { worktreePath }
+    );
+  }
+
+  if (stat.isDirectory()) {
+    const resolvedDotGit = path.resolve(dotGitPath);
+    return {
+      isLinkedWorktree: false,
+      gitDir: resolvedDotGit,
+      commonGitDir: resolvedDotGit,
+      worktreeName: null,
+      rawGitdirLine: null,
+      hasWindowsHostPath: false,
+    };
+  }
+
+  if (!stat.isFile()) {
+    throw createGitError(
+      `Unsupported .git entry at "${dotGitPath}": expected directory or regular file.`,
+      "INVALID_GIT_FILE",
+      { worktreePath }
+    );
+  }
+
+  const content = fs.readFileSync(dotGitPath, "utf8");
+  const match = content.match(/^gitdir:\s*(.+?)\s*$/m);
+  if (!match || !match[1]) {
+    throw createGitError(
+      `Malformed linked worktree .git file at "${dotGitPath}": missing gitdir line.`,
+      "INVALID_GIT_FILE",
+      { worktreePath }
+    );
+  }
+
+  const rawTarget = match[1].trim();
+  const isWinAbsRaw = /^[a-zA-Z]:[\\/]/.test(rawTarget);
+  const gitDir = isWinAbsRaw
+    ? process.platform === "win32"
+      ? path.normalize(rawTarget)
+      : rawTarget.replace(/\\/g, "/")
+    : path.isAbsolute(rawTarget)
+      ? path.normalize(rawTarget)
+      : path.resolve(worktreePath, rawTarget);
+
+  let commonGitDir;
+  const commondirPath = path.join(gitDir, "commondir");
+  let commondirResolved = false;
+  if (fs.existsSync(commondirPath)) {
+    try {
+      const commondirRaw = fs.readFileSync(commondirPath, "utf8").trim();
+      if (commondirRaw.length > 0) {
+        commonGitDir =
+          isWinAbsRaw && process.platform !== "win32"
+            ? path.posix.resolve(gitDir, commondirRaw.replace(/\\/g, "/"))
+            : path.resolve(gitDir, commondirRaw);
+        commondirResolved = true;
+      }
+    } catch {
+      commondirResolved = false;
+    }
+  }
+  if (!commondirResolved) {
+    commonGitDir =
+      isWinAbsRaw && process.platform !== "win32"
+        ? path.posix.resolve(gitDir, "../..")
+        : path.resolve(gitDir, "../..");
+  }
+
+  const gitDirPosix = gitDir.replace(/\\/g, "/").replace(/\/+$/, "");
+  const worktreesBasePosix = `${commonGitDir.replace(/\\/g, "/").replace(/\/+$/, "")}/worktrees`;
+
+  let worktreeName = path.posix.basename(gitDirPosix);
+  const comparePrefix =
+    process.platform === "win32" || isWinAbsRaw
+      ? `${worktreesBasePosix.toLowerCase()}/`
+      : `${worktreesBasePosix}/`;
+  const compareGitDir =
+    process.platform === "win32" || isWinAbsRaw ? gitDirPosix.toLowerCase() : gitDirPosix;
+  if (compareGitDir.startsWith(comparePrefix)) {
+    const rel = gitDirPosix.slice(worktreesBasePosix.length + 1);
+    const segments = rel.split("/");
+    if (rel.length > 0 && !segments.some((s) => s === "" || s === "." || s === "..")) {
+      worktreeName = rel;
+    }
+  }
+
+  const hasWindowsHostPath = isWinAbsRaw || /^[a-zA-Z]:[\\/]/.test(gitDir);
+
+  return {
+    isLinkedWorktree: true,
+    gitDir,
+    commonGitDir,
+    worktreeName,
+    rawGitdirLine: rawTarget,
+    hasWindowsHostPath,
+  };
+}
+
+/**
+ * Resolves a branch or ref name to its 40-char commit SHA without requiring HEAD to be on that ref.
+ */
+export async function resolveRefSha(repoPath, ref, opts = {}) {
+  if (typeof ref !== "string" || ref.trim().length === 0) {
+    throw createGitError("resolveRefSha requires a non-empty ref.", "INVALID_REF");
+  }
+  const trimmed = ref.trim();
+  if (!trimmed.startsWith("refs/")) {
+    try {
+      const branchRes = await runGit(repoPath, ["rev-parse", "--verify", `refs/heads/${trimmed}`], opts);
+      const sha = branchRes.stdoutText.trim();
+      if (sha) {
+        return sha;
+      }
+    } catch {
+      // Fall through to generic rev-parse
+    }
+  }
+  const res = await runGit(repoPath, ["rev-parse", "--verify", trimmed], opts);
+  return res.stdoutText.trim();
 }
 
 /**

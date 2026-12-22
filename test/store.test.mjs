@@ -8,6 +8,8 @@ import {
   EVENT_TYPES,
   acquireCheckoutLease,
   acquireProcessLock,
+  acquireQuestProcessLock,
+  acquireWorktreeLease,
   appendEvent,
   appendEventSerialized,
   computeSha256,
@@ -17,13 +19,18 @@ import {
   generateQuestId,
   getQuestPaths,
   initQuestStore,
+  isProcessLockFileAlive,
   listQuests,
+  listWorktreeLeases,
   readCheckoutLease,
   readEvents,
   readState,
+  readWorktreeLease,
   releaseCheckoutLease,
+  releaseWorktreeLease,
   repairChronicle,
   withQuestStoreLock,
+  withRepoGitLock,
   writeArtifact,
   writeState,
   writeStateSerialized,
@@ -864,5 +871,188 @@ describe("concurrency-safe serialized store writes (withQuestStoreLock)", () => 
       events.map((e) => e.seq),
       Array.from({ length: 20 }, (_, i) => i + 1)
     );
+  });
+});
+
+describe("per-quest process locks, repo git lock, and worktree slot leases", () => {
+  it("acquireQuestProcessLock isolates sibling quests on the same repo while blocking duplicate questId runs", async () => {
+    const guildRoot = makeTempDir();
+    const s1 = sampleState(guildRoot, { issueNumber: 10, checkoutMode: "worktree" });
+    const s2 = sampleState(guildRoot, { issueNumber: 11, checkoutMode: "worktree" });
+    assert.equal(s1.checkoutMode, "worktree");
+    assert.equal(s1.worktree, null);
+
+    const q1 = initQuestStore(guildRoot, s1);
+    const q2 = initQuestStore(guildRoot, s2);
+
+    const lock1 = await acquireQuestProcessLock(q1.questDir, {
+      repoSlug: "ticket-rush",
+      canonicalRepoPath: "d:/repos/ticket-rush",
+      questId: s1.questId,
+    });
+    const lock2 = await acquireQuestProcessLock(q2.questDir, {
+      repoSlug: "ticket-rush",
+      canonicalRepoPath: "d:/repos/ticket-rush",
+      questId: s2.questId,
+    });
+
+    assert.equal(await isProcessLockFileAlive(lock1.lockPath), true);
+    assert.equal(await isProcessLockFileAlive(lock2.lockPath), true);
+
+    await assert.rejects(
+      () =>
+        acquireQuestProcessLock(q1.questDir, {
+          repoSlug: "ticket-rush",
+          canonicalRepoPath: "d:/repos/ticket-rush",
+          questId: s1.questId,
+        }),
+      (err) => err.code === "LOCK_HELD"
+    );
+
+    lock1.release();
+    lock2.release();
+    assert.equal(await isProcessLockFileAlive(lock1.lockPath), false);
+  });
+
+  it("withRepoGitLock serializes concurrent async callers in the same process and reclaims stale locks", async () => {
+    const guildRoot = makeTempDir();
+    const repoSlug = "ticket-rush";
+    const lockPath = path.join(guildRoot, "quests", repoSlug, ".git-ops.lock");
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+    // Plant a dead-PID lock to confirm stale reclamation
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 999999, startedAtUtc: "2020-01-01T00:00:00.000Z", token: "stale" }),
+      "utf8"
+    );
+
+    let active = 0;
+    let maxConcurrent = 0;
+    const order = [];
+
+    await Promise.all(
+      [1, 2, 3, 4].map((n) =>
+        withRepoGitLock(guildRoot, repoSlug, async () => {
+          active += 1;
+          maxConcurrent = Math.max(maxConcurrent, active);
+          order.push(`start-${n}`);
+          await new Promise((r) => setTimeout(r, 25));
+          order.push(`end-${n}`);
+          active -= 1;
+        })
+      )
+    );
+
+    assert.equal(maxConcurrent, 1);
+    assert.equal(order.length, 8);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // Cross-PID Windows liveness throttling check
+    let psCalls = 0;
+    const nowIso = new Date().toISOString();
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid + 9999, startedAtUtc: nowIso, token: "other-proc" }),
+      "utf8"
+    );
+    await assert.rejects(
+      () =>
+        withRepoGitLock(guildRoot, repoSlug, async () => {}, {
+          timeoutMs: 180,
+          staleCheckIntervalMs: 5000,
+          lockOptions: {
+            platform: "win32",
+            getWindowsProcessStartTimeUtc: async () => {
+              psCalls += 1;
+              return nowIso;
+            },
+          },
+        }),
+      (err) => err.code === "GIT_LOCK_TIMEOUT"
+    );
+    assert.equal(psCalls, 1, "Cross-PID Windows check should be throttled within staleCheckIntervalMs");
+    fs.unlinkSync(lockPath);
+  });
+
+  it("manages atomic worktree slot leases, reuses lowest free slot, recovers corrupt files, and enforces limits", async () => {
+    const guildRoot = makeTempDir();
+    const repoSlug = "ticket-rush";
+    const leasesDir = path.join(guildRoot, "quests", repoSlug, "leases");
+    fs.mkdirSync(leasesDir, { recursive: true });
+
+    // Plant a corrupt 0-byte slot-1.json that must be reclaimed cleanly
+    fs.writeFileSync(path.join(leasesDir, "slot-1.json"), "", "utf8");
+    assert.deepEqual(listWorktreeLeases(guildRoot, repoSlug), []);
+
+    // Concurrent acquisitions for distinct branches allocate distinct slots
+    const [l1, l2] = await Promise.all([
+      acquireWorktreeLease(guildRoot, repoSlug, {
+        questId: "q-1",
+        branchName: "feature/issue-1-a",
+        worktreePath: "/wt/1",
+        maxSlots: 2,
+      }),
+      acquireWorktreeLease(guildRoot, repoSlug, {
+        questId: "q-2",
+        branchName: "feature/issue-2-b",
+        worktreePath: "/wt/2",
+        maxSlots: 2,
+      }),
+    ]);
+
+    assert.deepEqual([l1.slot, l2.slot].sort((a, b) => a - b), [1, 2]);
+    assert.equal(readWorktreeLease(guildRoot, repoSlug, "q-1")?.slot, l1.slot);
+
+    // Same questId update modifies compose metadata atomically
+    const updated = await acquireWorktreeLease(guildRoot, repoSlug, {
+      questId: "q-1",
+      branchName: "feature/issue-1-a",
+      worktreePath: "/wt/1",
+      composeProject: "ticket-rush-q1",
+      portEnv: { API_PORT: "4100" },
+      maxSlots: 2,
+      update: true,
+    });
+    assert.equal(updated.slot, l1.slot);
+    assert.equal(updated.composeProject, "ticket-rush-q1");
+    assert.deepEqual(updated.portEnv, { API_PORT: "4100" });
+
+    // Different quest on same branch -> BRANCH_LEASE_CONFLICT
+    await assert.rejects(
+      () =>
+        acquireWorktreeLease(guildRoot, repoSlug, {
+          questId: "q-3",
+          branchName: "feature/issue-1-a",
+          worktreePath: "/wt/3",
+          maxSlots: 4,
+        }),
+      (err) => err.code === "BRANCH_LEASE_CONFLICT"
+    );
+
+    // Exhausted slots -> WORKTREE_SLOTS_EXHAUSTED
+    await assert.rejects(
+      () =>
+        acquireWorktreeLease(guildRoot, repoSlug, {
+          questId: "q-3",
+          branchName: "feature/issue-3-c",
+          worktreePath: "/wt/3",
+          maxSlots: 2,
+        }),
+      (err) => err.code === "WORKTREE_SLOTS_EXHAUSTED"
+    );
+
+    // Release slot 1 and verify lowest slot is reused
+    const released = await releaseWorktreeLease(guildRoot, repoSlug, l1.slot === 1 ? "q-1" : "q-2");
+    assert.equal(released.released, true);
+    assert.equal(released.slot, 1);
+
+    const l3 = await acquireWorktreeLease(guildRoot, repoSlug, {
+      questId: "q-3",
+      branchName: "feature/issue-3-c",
+      worktreePath: "/wt/3",
+      maxSlots: 2,
+    });
+    assert.equal(l3.slot, 1);
   });
 });

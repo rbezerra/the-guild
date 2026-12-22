@@ -24,6 +24,7 @@ import {
   appendEventSerialized,
   computeSha256,
   computeStringSha256,
+  withRepoGitLock,
   writeArtifact,
   writeStateSerialized,
 } from "../core/store.mjs";
@@ -340,6 +341,8 @@ export async function runArtificerAttempt({
   effective = null,
   localConfig = null,
   repoPath,
+  mainRepoPath = null,
+  withGitLock = null,
   gitGlobalArgs = [],
   feedback = "",
   hasCodeFeedback = false,
@@ -398,6 +401,13 @@ export async function runArtificerAttempt({
   };
 
   const gitOpts = { guildRoot, gitGlobalArgs, secretValues };
+  const worktreeOwnerRepoPath = mainRepoPath || repoPath;
+  const runWithGitLock =
+    typeof withGitLock === "function"
+      ? withGitLock
+      : guildRoot && state?.repoSlug
+        ? (fn) => withRepoGitLock(guildRoot, state.repoSlug, fn)
+        : (fn) => fn();
   const effectiveProtectedPaths = getEffectiveProtectedPaths(manifest);
   const allowedCommittedProtectedPaths =
     (state.publishing?.handoffHooksApplied === true ||
@@ -1789,12 +1799,19 @@ export async function runArtificerAttempt({
           );
 
           try {
-            await createWorktree(repoPath, worktreePath, waveBaseSha, gitOpts);
+            await runWithGitLock(() =>
+              createWorktree(repoPath, worktreePath, waveBaseSha, gitOpts)
+            );
           } catch (wtErr) {
             const existsPartial = fs.existsSync(worktreePath);
             if (existsPartial) {
               createdWorktrees.set(task.id, worktreePath);
-              signalContext?.activeWorktrees?.set(worktreePath, { repoPath, gitOpts });
+              signalContext?.activeWorktrees?.set(worktreePath, {
+                repoPath: worktreeOwnerRepoPath,
+                gitOpts,
+                guildRoot,
+                repoSlug: state?.repoSlug ?? null,
+              });
             }
             const reason = `Failed to create worktree for task "${task.id}": ${wtErr.message}`;
             waveAbortController.abort(wtErr);
@@ -1811,7 +1828,12 @@ export async function runArtificerAttempt({
           }
 
           createdWorktrees.set(task.id, worktreePath);
-          signalContext?.activeWorktrees?.set(worktreePath, { repoPath, gitOpts });
+          signalContext?.activeWorktrees?.set(worktreePath, {
+            repoPath: worktreeOwnerRepoPath,
+            gitOpts,
+            guildRoot,
+            repoSlug: state?.repoSlug ?? null,
+          });
 
           if (waveAbortController.signal.aborted) {
             return {
@@ -2363,7 +2385,7 @@ export async function runArtificerAttempt({
       signalContext?.abortControllers?.delete(waveAbortController);
       for (const [, wtPath] of createdWorktrees.entries()) {
         try {
-          await removeWorktree(repoPath, wtPath, gitOpts);
+          await runWithGitLock(() => removeWorktree(worktreeOwnerRepoPath, wtPath, gitOpts));
         } catch {
           // Best-effort worktree teardown
         }

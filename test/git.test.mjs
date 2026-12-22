@@ -22,6 +22,7 @@ import {
   detectUnpersistedSquash,
   detectUnpersistedWaveCheckpoint,
   diffFilesNoIndex,
+  findWorktreeForBranch,
   getBranchHeadSha,
   getCurrentBranch,
   getDiff,
@@ -33,6 +34,8 @@ import {
   pruneWorktrees,
   pushBranch,
   removeWorktree,
+  resolveRefSha,
+  resolveWorktreeGitDirs,
   snapshotIgnoredFiles,
   switchBranch,
   writeRangePatch,
@@ -1235,5 +1238,89 @@ describe("allowedProtectedPaths audit and handoff hook commit/recovery", () => {
         }),
       (err) => err.code === "PROTECTED_PATH_VIOLATION" && err.files.includes(".github/workflows/ci.yml")
     );
+  });
+
+  it("supports existingBranch worktree attachment, findWorktreeForBranch, resolveRefSha, and resolveWorktreeGitDirs", async () => {
+    const { root, repoDir, guildRoot } = createRepoWithRemote();
+    const opts = { guildRoot };
+    const mainSha = await getHeadSha(repoDir, opts);
+
+    // Create a local feature branch without keeping it checked out in main repo
+    rawGit(repoDir, ["branch", "feature/issue-6-wt", mainSha]);
+    // Switch main repo to another branch to prove resolveRefSha resolves `main` regardless of HEAD
+    rawGit(repoDir, ["checkout", "-b", "other-branch"]);
+    fs.writeFileSync(path.join(repoDir, "other.txt"), "other\n", "utf8");
+    rawGit(repoDir, ["add", "other.txt"]);
+    rawGit(repoDir, ["commit", "--no-verify", "-m", "chore: other branch"]);
+    assert.equal(await resolveRefSha(repoDir, "main", opts), mainSha);
+
+    // Reject existingBranch without branchName
+    const wtPath = path.join(root, "wt-existing");
+    await assert.rejects(
+      () => createWorktree(repoDir, wtPath, "feature/issue-6-wt", { ...opts, existingBranch: true }),
+      (err) => err.code === "INVALID_WORKTREE_OPTIONS"
+    );
+
+    // Branch is not yet checked out in any worktree
+    assert.equal(await findWorktreeForBranch(repoDir, "feature/issue-6-wt", opts), null);
+
+    // Attach worktree to existing local branch
+    const attached = await createWorktree(repoDir, wtPath, "feature/issue-6-wt", {
+      ...opts,
+      existingBranch: true,
+      branchName: "feature/issue-6-wt",
+    });
+    assert.equal(attached.branchName, "feature/issue-6-wt");
+    assert.equal(attached.headSha, mainSha);
+
+    const found = await findWorktreeForBranch(repoDir, "feature/issue-6-wt", opts);
+    assert.ok(found);
+    assert.equal(found.branch, "refs/heads/feature/issue-6-wt");
+
+    // resolveWorktreeGitDirs on standard repo vs linked worktree
+    const mainDirs = resolveWorktreeGitDirs(repoDir);
+    assert.equal(mainDirs.isLinkedWorktree, false);
+    assert.equal(mainDirs.worktreeName, null);
+
+    const linkedDirs = resolveWorktreeGitDirs(wtPath);
+    assert.equal(linkedDirs.isLinkedWorktree, true);
+    assert.equal(linkedDirs.worktreeName, path.basename(wtPath));
+    assert.equal(
+      linkedDirs.commonGitDir.replace(/\\/g, "/").toLowerCase(),
+      path.join(repoDir, ".git").replace(/\\/g, "/").toLowerCase()
+    );
+
+    await removeWorktree(repoDir, wtPath, opts);
+    assert.equal(await findWorktreeForBranch(repoDir, "feature/issue-6-wt", opts), null);
+
+    // Synthetic Windows gitdir pointer + missing commondir fallback + explicit commondir override
+    const synthWinWt = path.join(root, "synth-win-wt");
+    fs.mkdirSync(synthWinWt, { recursive: true });
+    fs.writeFileSync(
+      path.join(synthWinWt, ".git"),
+      "gitdir: D:/Repos/demo/.git/worktrees/demo-i6-abcd1234\r\n",
+      "utf8"
+    );
+    const winDirs = resolveWorktreeGitDirs(synthWinWt);
+    assert.equal(winDirs.isLinkedWorktree, true);
+    assert.equal(winDirs.hasWindowsHostPath, true);
+    assert.equal(winDirs.worktreeName, "demo-i6-abcd1234");
+    assert.equal(winDirs.commonGitDir.replace(/\\/g, "/").toLowerCase(), "d:/repos/demo/.git");
+
+    // Explicit commondir file pointing elsewhere is honored over ../.. fallback
+    const customCommon = path.join(root, "custom-common-git");
+    const customWtGitDir = path.join(customCommon, "worktrees", "nested", "wt-a");
+    fs.mkdirSync(customWtGitDir, { recursive: true });
+    fs.writeFileSync(path.join(customWtGitDir, "commondir"), "../../..\n", "utf8");
+    const synthCustomWt = path.join(root, "synth-custom-wt");
+    fs.mkdirSync(synthCustomWt, { recursive: true });
+    fs.writeFileSync(path.join(synthCustomWt, ".git"), `gitdir: ${customWtGitDir}\n`, "utf8");
+    const customDirs = resolveWorktreeGitDirs(synthCustomWt);
+    assert.equal(customDirs.isLinkedWorktree, true);
+    assert.equal(
+      customDirs.commonGitDir.replace(/\\/g, "/").toLowerCase(),
+      customCommon.replace(/\\/g, "/").toLowerCase()
+    );
+    assert.equal(customDirs.worktreeName, "nested/wt-a");
   });
 });

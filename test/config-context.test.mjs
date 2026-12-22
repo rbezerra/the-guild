@@ -763,3 +763,106 @@ describe("prompts language-neutrality", () => {
     }
   });
 });
+
+describe("config/manifest worktree precedence and rootDir containment", () => {
+  it("merges worktree settings with precedence CLI > local repo > local global > manifest > defaults", () => {
+    const tmpRoot = makeTempDir("guild-wt-cfg-");
+    try {
+      const guildRoot = path.join(tmpRoot, "the-guild");
+      const reposDir = path.join(guildRoot, "repos");
+      const targetRepo = path.join(tmpRoot, "target-repo");
+      const globalWtDir = path.join(tmpRoot, "global-wt");
+      const repoWtDir = path.join(tmpRoot, "repo-wt");
+      fs.mkdirSync(reposDir, { recursive: true });
+      fs.mkdirSync(targetRepo, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(reposDir, "demo.json"),
+        JSON.stringify(
+          makeValidManifest({
+            name: "demo",
+            worktree: {
+              enabled: true,
+              cleanupOn: "terminal",
+              maxSlots: 8,
+            },
+          }),
+          null,
+          2
+        ),
+        "utf8"
+      );
+
+      // 1) Local global overrides manifest; local repo overrides local global
+      fs.writeFileSync(
+        path.join(guildRoot, "guild.local.json"),
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            worktree: {
+              enabled: false,
+              rootDir: globalWtDir,
+              cleanupOn: "manual",
+              maxSlots: 10,
+            },
+            repos: {
+              demo: {
+                repoPath: targetRepo,
+                worktree: {
+                  enabled: true,
+                  rootDir: repoWtDir,
+                  maxSlots: 4,
+                },
+              },
+            },
+          },
+          null,
+          2
+        ),
+        "utf8"
+      );
+
+      const res1 = resolveConfig({ guildRoot, repoArg: "demo" });
+      assert.equal(res1.effective.worktree.enabled, true);
+      assert.equal(res1.effective.worktree.rootDir, path.resolve(repoWtDir));
+      assert.equal(res1.effective.worktree.cleanupOn, "manual");
+      assert.equal(res1.effective.worktree.maxSlots, 4);
+
+      // 2) CLI override beats local repo
+      const resCliOff = resolveConfig({
+        guildRoot,
+        repoArg: "demo",
+        cliOverrides: { worktree: false },
+      });
+      assert.equal(resCliOff.effective.worktree.enabled, false);
+
+      // 3) Rejects worktree.rootDir inside repoPath with INVALID_WORKTREE_ROOT
+      fs.writeFileSync(
+        path.join(guildRoot, "guild.local.json"),
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            repos: {
+              demo: {
+                repoPath: targetRepo,
+                worktree: {
+                  enabled: true,
+                  rootDir: path.join(targetRepo, "nested-wt"),
+                },
+              },
+            },
+          },
+          null,
+          2
+        ),
+        "utf8"
+      );
+      assert.throws(
+        () => resolveConfig({ guildRoot, repoArg: "demo" }),
+        (err) => err.code === "INVALID_WORKTREE_ROOT"
+      );
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
