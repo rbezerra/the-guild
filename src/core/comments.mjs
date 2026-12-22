@@ -960,3 +960,170 @@ export async function postPersonaComment({
     return { ok: false, skipped: false, error: safeErr };
   }
 }
+
+/**
+ * Formats a concise Markdown summary comment posted to the GitHub Pull Request
+ * after a Checkpoint 2 rework round is pushed.
+ */
+export function formatPrReworkComment({
+  questId,
+  commentKey,
+  reworkRound = 1,
+  prNumber,
+  pushedSha,
+  gauntletReport = {},
+  filesChanged = [],
+  durationMs,
+  usage,
+} = {}) {
+  const key = commentKey ?? `pr-rework-round-${reworkRound}`;
+  const shortSha = String(pushedSha ?? "").trim().slice(0, 7) || "unknown";
+  const prTag =
+    Number.isInteger(Number(prNumber)) && Number(prNumber) > 0
+      ? `PR #${Number(prNumber)}`
+      : "Pull Request";
+  const verdict = String(gauntletReport?.verdict ?? "PASS").toUpperCase();
+
+  const lines = [
+    `### ⚒️ The Guild — ${prTag} Rework Round #${reworkRound} Complete`,
+    "",
+    "*Review feedback has been addressed, verified by the Gauntlet, and pushed fast-forward to the PR branch.*",
+    "",
+    `- **Rework Round:** #${reworkRound}`,
+    `- **Commit:** \`${shortSha}\``,
+    `- **Gauntlet Verdict:** **${verdict}**`,
+  ];
+
+  const safeFiles = Array.isArray(filesChanged) ? filesChanged.filter(Boolean) : [];
+  if (safeFiles.length > 0) {
+    const listed = safeFiles.slice(0, MAX_LISTED_FILES);
+    const overflow =
+      safeFiles.length > listed.length ? ` _(+${safeFiles.length - listed.length} more)_` : "";
+    lines.push(
+      `- **Files Changed (${safeFiles.length}):** ${listed.map((f) => formatInlineCode(f)).join(", ")}${overflow}`
+    );
+  } else {
+    lines.push("- **Files Changed (0):** none");
+  }
+
+  const commands = Array.isArray(gauntletReport?.commands) ? gauntletReport.commands : [];
+  if (commands.length > 0) {
+    lines.push("", "**Gauntlet Verification:**", "");
+    for (const cmd of commands) {
+      const statusLabel = cmd.passed ? "PASS" : "FAIL";
+      const exitVal = cmd.timedOut
+        ? "timeout"
+        : cmd.exitCode !== undefined && cmd.exitCode !== null
+          ? cmd.exitCode
+          : "null";
+      const cmdDur = formatOptionalDuration(cmd.durationMs);
+      lines.push(
+        `- ${formatInlineCode(cmd.name)}: **${statusLabel}** (exit ${exitVal}${cmdDur ? `, ${cmdDur}` : ""})`
+      );
+    }
+  }
+
+  return appendMetadataFooter(lines.join("\n"), {
+    questId,
+    commentKey: key,
+    durationMs,
+    usage,
+  });
+}
+
+/**
+ * Redacts, bounds, persists (`artifacts/comments/<sanitizedKey>.md`), deduplicates,
+ * and posts a rework summary comment to the quest's GitHub Pull Request.
+ * Never throws; failures are redacted, logged once, and returned as `{ ok: false }`.
+ */
+export async function postPullRequestComment({
+  questDir,
+  state,
+  repoPath,
+  gh,
+  ghOpts = {},
+  commentKey,
+  role = "guild",
+  body,
+  secretValues = [],
+  persistState,
+  enabled = true,
+  onWarning = null,
+} = {}) {
+  if (!enabled) {
+    return { ok: true, skipped: true, reason: "disabled" };
+  }
+
+  const prNumber = Number(state?.pr?.number ?? state?.publishing?.prNumber);
+  if (!Number.isInteger(prNumber) || prNumber <= 0) {
+    return { ok: true, skipped: true, reason: "no_pr_number" };
+  }
+
+  if (typeof gh?.commentOnPullRequest !== "function") {
+    return { ok: true, skipped: true, reason: "unsupported_github_api" };
+  }
+
+  if (!state.postedComments || typeof state.postedComments !== "object") {
+    state.postedComments = {};
+  }
+
+  if (state.postedComments[commentKey]) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: "already_posted",
+      existing: state.postedComments[commentKey],
+    };
+  }
+
+  const combinedCallerSecrets = [
+    ...(Array.isArray(secretValues) ? secretValues : []),
+    ...(Array.isArray(ghOpts?.secretValues) ? ghOpts.secretValues : []),
+  ];
+  const effectiveSecrets = mergeSecretValues(
+    combinedCallerSecrets,
+    ghOpts?.env ?? process.env
+  );
+
+  try {
+    const marker = buildCommentMarker(state?.questId ?? "", commentKey);
+    const redactedBody = redact(
+      String(body ?? "").replace(/\r\n/g, "\n"),
+      effectiveSecrets
+    );
+    const finalBody = boundCommentBody(redactedBody, marker, MAX_COMMENT_CHARS);
+    const relPath = `artifacts/comments/${sanitizeCommentKey(commentKey)}.md`;
+    const artifact = writeArtifact(questDir, relPath, finalBody);
+    const res = await gh.commentOnPullRequest(
+      {
+        repoPath,
+        prNumber,
+        bodyFile: artifact.absPath,
+      },
+      ghOpts
+    );
+
+    const record = {
+      role,
+      postedAt: new Date().toISOString(),
+      url: res?.url ?? "",
+      artifactPath: artifact.path,
+      sha256: artifact.sha256,
+    };
+    state.postedComments[commentKey] = record;
+    if (typeof persistState === "function") {
+      await persistState(state);
+    }
+
+    return { ok: true, skipped: false, record };
+  } catch (err) {
+    const safeErr = redact(err?.message || String(err), effectiveSecrets);
+    const warningLine = `[guild:warn] Failed to post ${role} comment (${commentKey}) on PR #${prNumber}: ${safeErr}`;
+    if (typeof onWarning === "function") {
+      onWarning(warningLine, "stderr");
+    } else {
+      process.stderr.write(`${warningLine}\n`);
+    }
+    return { ok: false, skipped: false, error: safeErr };
+  }
+}

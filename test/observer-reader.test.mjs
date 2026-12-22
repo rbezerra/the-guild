@@ -553,9 +553,11 @@ describe("observer/reader: redaction defense-in-depth, retry limits, and path-ja
       discovered.some((a) => a.relPath.includes("aborted-") || a.relPath === "state.json"),
       false
     );
-    // Ensure EVENT_TYPES includes handoff_hooks_applied, invocation_failed, and bard_completed (25 total)
-    assert.equal(EVENT_TYPES.length, 25);
+    // Ensure EVENT_TYPES includes handoff_hooks_applied, pr_feedback_received, pr_updated, invocation_failed, and bard_completed (27 total)
+    assert.equal(EVENT_TYPES.length, 27);
     assert.ok(EVENT_TYPES.includes("handoff_hooks_applied"));
+    assert.ok(EVENT_TYPES.includes("pr_feedback_received"));
+    assert.ok(EVENT_TYPES.includes("pr_updated"));
     assert.ok(EVENT_TYPES.includes("invocation_failed"));
     assert.ok(EVENT_TYPES.includes("bard_completed"));
   });
@@ -1931,5 +1933,154 @@ describe("observer/chronicle: artifactRefs deserialization, allowlist parity, sa
     assert.equal(atLimitBlock.state, "BLOCKED_DM");
     assert.equal(atLimitBlock.interruptedState, "GAUNTLET");
     assert.equal(atLimitBlock.retries.gauntlet.used, 2);
+  });
+
+  it("allowlists artifacts/pr-feedback.md under patches, exposes prRework meter, suppresses --grant-retries for non-cap PR blocks, and replays PR rework events", () => {
+    const guildRoot = makeTempDir();
+    const { questDir } = createSampleQuest(guildRoot);
+
+    const allowed = validateArtifactRelPath("artifacts/pr-feedback.md");
+    assert.equal(allowed.ok, true);
+    assert.equal(allowed.normalizedRel, "artifacts/pr-feedback.md");
+
+    const secretToken = "ghp_1234567890abcdefghij1234567890abcd";
+    writeArtifact(
+      questDir,
+      "artifacts/pr-feedback.md",
+      `# Pull Request Review Feedback — PR #42\n\nPlease remove ${secretToken}.\n`
+    );
+
+    const discovered = discoverQuestArtifacts(questDir);
+    const prFeedback = discovered.find((a) => a.relPath === "artifacts/pr-feedback.md");
+    assert.ok(prFeedback);
+    assert.equal(prFeedback.category, "patches");
+    assert.equal(prFeedback.label, "PR Review Feedback");
+
+    const preview = readQuestArtifactPreview(questDir, "artifacts/pr-feedback.md", {
+      secretValues: [secretToken],
+    });
+    assert.equal(preview.ok, true);
+    assert.ok(preview.content.includes("PR #42"));
+    assert.equal(preview.content.includes(secretToken), false);
+    assert.ok(preview.content.includes("[REDACTED]"));
+
+    // Non-cap PR blocks suppress --grant-retries 1 in cliHint; cap blocks retain it
+    for (const code of ["REMOTE_HEAD_DRIFT", "LOCAL_HEAD_DRIFT", "EMPTY_PR_FEEDBACK"]) {
+      const vmDrift = buildQuestViewModel({
+        state: {
+          questId: "q-pr-block",
+          repoSlug: "the-guild",
+          state: "BLOCKED_DM",
+          interruptedState: "AWAITING_PR_APPROVAL",
+          escalation: {
+            reason: `Blocked with ${code}`,
+            failedState: "AWAITING_PR_APPROVAL",
+            code,
+            summary: `Blocked with ${code}`,
+          },
+        },
+      });
+      assert.equal(vmDrift.statusBanner.cliHint, "guild quest resume q-pr-block");
+      assert.equal(vmDrift.retries.prRework.baseLimit, 2);
+      assert.equal(vmDrift.retries.prRework.label, "PR Rework");
+    }
+
+    const vmCap = buildQuestViewModel({
+      state: {
+        questId: "q-pr-cap",
+        repoSlug: "the-guild",
+        state: "BLOCKED_DM",
+        interruptedState: "AWAITING_PR_APPROVAL",
+        retryCounts: { prRework: 2, artificerAttempts: 3 },
+        grantedRetries: { prRework: 1 },
+        escalation: {
+          reason: "PR rework limit reached",
+          failedState: "AWAITING_PR_APPROVAL",
+          code: "PR_REWORK_LIMIT_REACHED",
+          summary: "PR rework limit reached",
+        },
+      },
+    });
+    assert.equal(vmCap.statusBanner.cliHint, "guild quest resume q-pr-cap --grant-retries 1");
+    assert.equal(vmCap.retries.prRework.used, 2);
+    assert.equal(vmCap.retries.prRework.granted, 1);
+    assert.equal(vmCap.retries.prRework.totalLimit, 3);
+
+    // Replay pr_feedback_received -> pr_updated -> quest_blocked (REMOTE_HEAD_DRIFT)
+    const replayEvents = [
+      { seq: 1, ts: "2026-12-18T10:00:00Z", eventType: "quest_started", actor: "guild" },
+      { seq: 2, ts: "2026-12-18T10:01:00Z", eventType: "spec_ready", actor: "sage" },
+      { seq: 3, ts: "2026-12-18T10:02:00Z", eventType: "spec_approved", actor: "dm" },
+      { seq: 4, ts: "2026-12-18T10:03:00Z", eventType: "attempt_started", actor: "guild", attempt: 1 },
+      { seq: 5, ts: "2026-12-18T10:04:00Z", eventType: "attempt_checkpointed", actor: "artificer", attempt: 1 },
+      { seq: 6, ts: "2026-12-18T10:05:00Z", eventType: "gauntlet_passed", actor: "gauntlet" },
+      {
+        seq: 7,
+        ts: "2026-12-18T10:06:00Z",
+        eventType: "pr_opened",
+        actor: "guild",
+        prNumber: 77,
+        prUrl: "https://github.com/org/repo/pull/77",
+      },
+      {
+        seq: 8,
+        ts: "2026-12-18T10:10:00Z",
+        eventType: "pr_feedback_received",
+        actor: "dm",
+        prNumber: 77,
+        prUrl: "https://github.com/org/repo/pull/77",
+        reworkRound: 1,
+      },
+      { seq: 9, ts: "2026-12-18T10:11:00Z", eventType: "attempt_checkpointed", actor: "artificer", attempt: 2 },
+      { seq: 10, ts: "2026-12-18T10:12:00Z", eventType: "gauntlet_passed", actor: "gauntlet" },
+      {
+        seq: 11,
+        ts: "2026-12-18T10:13:00Z",
+        eventType: "pr_updated",
+        actor: "guild",
+        prNumber: 77,
+        prUrl: "https://github.com/org/repo/pull/77",
+        reworkRound: 1,
+      },
+      {
+        seq: 12,
+        ts: "2026-12-18T10:15:00Z",
+        eventType: "quest_blocked",
+        actor: "guild",
+        code: "REMOTE_HEAD_DRIFT",
+        summary: "Remote head SHA drifted",
+      },
+    ];
+
+    const baseVm = buildQuestViewModel({
+      state: {
+        questId: "q-pr-replay",
+        repoSlug: "the-guild",
+        state: "BLOCKED_DM",
+        interruptedState: "AWAITING_PR_APPROVAL",
+        illusionistEnabled: false,
+        paladinEnabled: false,
+        pr: { number: 77, url: "https://github.com/org/repo/pull/77", state: "OPEN" },
+        retryCounts: { prRework: 1, artificerAttempts: 2 },
+      },
+      events: replayEvents,
+    });
+
+    const atFeedback = projectReplayViewModel({ baseViewModel: baseVm, events: replayEvents, upToIndex: 7 });
+    assert.equal(atFeedback.state, "IMPLEMENTING");
+    assert.equal(atFeedback.retries.prRework.used, 1);
+    assert.equal(atFeedback.party.artificer.status, "retrying");
+    assert.equal(atFeedback.encounter.posture, "counter");
+
+    const atUpdated = projectReplayViewModel({ baseViewModel: baseVm, events: replayEvents, upToIndex: 10 });
+    assert.equal(atUpdated.state, "AWAITING_PR_APPROVAL");
+    assert.equal(atUpdated.pr.number, 77);
+    assert.equal(atUpdated.pr.url, "https://github.com/org/repo/pull/77");
+    assert.equal(atUpdated.pr.state, "OPEN");
+
+    const atDriftBlocked = projectReplayViewModel({ baseViewModel: baseVm, events: replayEvents, upToIndex: 11 });
+    assert.equal(atDriftBlocked.state, "BLOCKED_DM");
+    assert.equal(atDriftBlocked.interruptedState, "AWAITING_PR_APPROVAL");
+    assert.equal(atDriftBlocked.statusBanner.cliHint, "guild quest resume q-pr-replay");
   });
 });

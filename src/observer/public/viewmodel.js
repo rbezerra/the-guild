@@ -32,6 +32,7 @@ export const DEFAULT_RETRY_LIMITS_FALLBACK = Object.freeze({
   illusionist: 3,
   gauntlet: 3,
   paladin: 2,
+  prRework: 2,
   maxArtificerAttempts: 5,
 });
 
@@ -70,6 +71,7 @@ const ARTIFACT_EXACT_FILES = new Set([
   "design-diff.patch",
   "handoff-hooks.patch",
   "pr-body.md",
+  "pr-feedback.md",
   "context-pack.md",
 ]);
 
@@ -1061,7 +1063,11 @@ function inferLastReachedStage(state, events) {
         reached = "PR_PUBLISHING";
         break;
       case "pr_opened":
+      case "pr_updated":
         reached = "AWAITING_PR_APPROVAL";
+        break;
+      case "pr_feedback_received":
+        reached = "IMPLEMENTING";
         break;
       default:
         break;
@@ -1138,7 +1144,9 @@ function computeEncounterPosture(rawState, effectiveStage, lastEvent) {
   }
 
   const recentCounter =
-    lastEvent?.eventType === "gauntlet_failed" || isRequestChangesEvent(lastEvent);
+    lastEvent?.eventType === "gauntlet_failed" ||
+    lastEvent?.eventType === "pr_feedback_received" ||
+    isRequestChangesEvent(lastEvent);
   if (recentCounter && (effectiveStage === "IMPLEMENTING" || effectiveStage === "GAUNTLET")) {
     return "counter";
   }
@@ -1259,7 +1267,9 @@ function derivePartyRoster({ state, effectiveStage, analyzingInfo, lastEvent, ba
       : rawState;
 
   const recentRetryTrigger =
-    lastEvent?.eventType === "gauntlet_failed" || isRequestChangesEvent(lastEvent);
+    lastEvent?.eventType === "gauntlet_failed" ||
+    lastEvent?.eventType === "pr_feedback_received" ||
+    isRequestChangesEvent(lastEvent);
   const nextAttempt = resolveActiveAttemptNumber(state, lastEvent);
 
   const setAnalyzingCompleted = () => {
@@ -1517,6 +1527,7 @@ function buildRetryMeters(state, retryLimits) {
     artificerAttempts: makeMeter("artificerAttempts", "maxArtificerAttempts", "Artificer"),
     gauntlet: makeMeter("gauntlet", "gauntlet", "Gauntlet"),
     paladin: makeMeter("paladin", "paladin", "Paladin"),
+    prRework: makeMeter("prRework", "prRework", "PR Rework"),
   };
 }
 
@@ -1634,11 +1645,18 @@ function buildStatusBanner({ state, analyzingInfo, pr, checkpoints, encounter, l
     case "BLOCKED_DM": {
       const reason = state?.escalation?.reason || "DM_INTERVENTION_REQUIRED";
       const summary = state?.escalation?.summary ? ` — ${state.escalation.summary}` : "";
+      const escCode = state?.escalation?.code ?? null;
+      const isNonCapPrBlock =
+        escCode === "REMOTE_HEAD_DRIFT" ||
+        escCode === "LOCAL_HEAD_DRIFT" ||
+        escCode === "EMPTY_PR_FEEDBACK";
       return {
         level: "error",
         title: `Blocked for Dungeon Master (${reason})`,
         detail: `Escalated from ${state?.escalation?.failedState ?? state?.interruptedState ?? "quest"}.${summary}`,
-        cliHint: `guild quest resume ${questId} --grant-retries 1`,
+        cliHint: isNonCapPrBlock
+          ? `guild quest resume ${questId}`
+          : `guild quest resume ${questId} --grant-retries 1`,
       };
     }
 
@@ -1843,6 +1861,7 @@ function extractRetryLimitsFromViewModel(baseViewModel) {
     illusionist: r.illusionist?.baseLimit ?? DEFAULT_RETRY_LIMITS_FALLBACK.illusionist,
     gauntlet: r.gauntlet?.baseLimit ?? DEFAULT_RETRY_LIMITS_FALLBACK.gauntlet,
     paladin: r.paladin?.baseLimit ?? DEFAULT_RETRY_LIMITS_FALLBACK.paladin,
+    prRework: r.prRework?.baseLimit ?? DEFAULT_RETRY_LIMITS_FALLBACK.prRework,
     maxArtificerAttempts:
       r.artificerAttempts?.baseLimit ?? DEFAULT_RETRY_LIMITS_FALLBACK.maxArtificerAttempts,
   };
@@ -1855,6 +1874,7 @@ function extractGrantedRetriesFromViewModel(baseViewModel) {
     illusionist: r?.illusionist?.granted ?? 0,
     gauntlet: r?.gauntlet?.granted ?? 0,
     paladin: r?.paladin?.granted ?? 0,
+    prRework: r?.prRework?.granted ?? 0,
     artificerAttempts: r?.artificerAttempts?.granted ?? 0,
   };
 }
@@ -1906,6 +1926,7 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
       illusionist: 0,
       gauntlet: 0,
       paladin: 0,
+      prRework: 0,
       artificerAttempts: 0,
     },
     grantedRetries: extractGrantedRetriesFromViewModel(baseViewModel),
@@ -2229,6 +2250,38 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
         break;
       }
 
+      case "pr_feedback_received": {
+        syntheticState.retryCounts.prRework += 1;
+        syntheticState.state = "IMPLEMENTING";
+        syntheticState.interruptedState = null;
+        if (!syntheticState.pr.number) {
+          syntheticState.pr.number =
+            Number.isInteger(ev.prNumber) ? ev.prNumber : (baseViewModel?.pr?.number ?? null);
+        }
+        if (!syntheticState.pr.url) {
+          syntheticState.pr.url =
+            sanitizeHttpUrl(ev.prUrl ?? ev.url ?? baseViewModel?.pr?.url ?? "") || null;
+        }
+        break;
+      }
+
+      case "pr_updated": {
+        syntheticState.state = "AWAITING_PR_APPROVAL";
+        syntheticState.interruptedState = null;
+        const prUrl = sanitizeHttpUrl(
+          ev.prUrl ?? ev.url ?? syntheticState.pr.url ?? baseViewModel?.pr?.url ?? ""
+        );
+        const prNumber = Number.isInteger(ev.prNumber)
+          ? ev.prNumber
+          : (syntheticState.pr.number ?? baseViewModel?.pr?.number ?? null);
+        syntheticState.publishing.prUrl = prUrl || syntheticState.publishing.prUrl;
+        syntheticState.publishing.prNumber = prNumber ?? syntheticState.publishing.prNumber;
+        syntheticState.pr.url = prUrl || syntheticState.pr.url;
+        syntheticState.pr.number = prNumber ?? syntheticState.pr.number;
+        syntheticState.pr.state = "OPEN";
+        break;
+      }
+
       case "quest_paused": {
         syntheticState.interruptedState =
           syntheticState.state !== "PAUSED_QUOTA" ? syntheticState.state : syntheticState.interruptedState;
@@ -2243,6 +2296,7 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
         syntheticState.escalation = {
           reason: ev.reason ?? "BLOCKED_DM",
           failedState: syntheticState.interruptedState,
+          code: ev.code ?? null,
           summary: ev.summary ?? null,
         };
         break;

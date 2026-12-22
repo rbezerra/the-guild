@@ -73,7 +73,7 @@ function sampleState(guildRoot, overrides = {}) {
 }
 
 describe("EVENT_TYPES", () => {
-  it("exports the exact 25 event type strings", () => {
+  it("exports the exact 27 event type strings", () => {
     assert.deepEqual(EVENT_TYPES, [
       "quest_started",
       "substep_completed",
@@ -95,13 +95,15 @@ describe("EVENT_TYPES", () => {
       "pr_squashed",
       "pr_pushed",
       "pr_opened",
+      "pr_feedback_received",
+      "pr_updated",
       "quest_paused",
       "quest_blocked",
       "quest_terminal",
       "invocation_failed",
       "bard_completed",
     ]);
-    assert.equal(EVENT_TYPES.length, 25);
+    assert.equal(EVENT_TYPES.length, 27);
   });
 });
 
@@ -141,6 +143,7 @@ describe("quest ID, paths, state initialization, lookup, and listing", () => {
       illusionist: 0,
       gauntlet: 0,
       paladin: 0,
+      prRework: 0,
       artificerAttempts: 0,
     });
     assert.deepEqual(initial.grantedRetries, {
@@ -148,6 +151,7 @@ describe("quest ID, paths, state initialization, lookup, and listing", () => {
       illusionist: 0,
       gauntlet: 0,
       paladin: 0,
+      prRework: 0,
       artificerAttempts: 0,
     });
     assert.deepEqual(initial.substeps, {});
@@ -164,6 +168,8 @@ describe("quest ID, paths, state initialization, lookup, and listing", () => {
     assert.deepEqual(initial.publishing, {
       handoffHooksApplied: false,
       handoffHooksSha: null,
+      squashBaseSha: null,
+      expectedRemoteSha: null,
       squashedSha: null,
       pushedSha: null,
       prNumber: null,
@@ -180,6 +186,14 @@ describe("quest ID, paths, state initialization, lookup, and listing", () => {
       number: null,
       url: null,
       state: null,
+      headSha: null,
+      reviewDecision: null,
+      reworkRound: 0,
+      reworkStartAttempt: null,
+      processedReviewIds: [],
+      pendingReviewIds: [],
+      lastFeedbackSha256: null,
+      lastSyncedAt: null,
     });
     assert.deepEqual(initial.tokenUsage, {
       totals: {

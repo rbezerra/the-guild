@@ -399,6 +399,13 @@ export async function runArtificerAttempt({
 
   const gitOpts = { guildRoot, gitGlobalArgs, secretValues };
   const effectiveProtectedPaths = getEffectiveProtectedPaths(manifest);
+  const allowedCommittedProtectedPaths =
+    (state.publishing?.handoffHooksApplied === true ||
+      Boolean(Array.isArray(state.pr?.pendingReviewIds) && state.pr.pendingReviewIds.length > 0)) &&
+    Array.isArray(manifest?.handoffHooks) &&
+    manifest.handoffHooks.length > 0
+      ? manifest.handoffHooks.map((h) => h.path).filter((p) => typeof p === "string" && p.length > 0)
+      : [];
   const attempt = (state.retryCounts?.artificerAttempts ?? 0) + 1;
   const expectedHeadSha = state.lastCheckpointSha || (await getHeadSha(repoPath, gitOpts));
   const attemptStartMs = Date.now();
@@ -787,6 +794,9 @@ export async function runArtificerAttempt({
         preIgnoredSet,
         {
           ...gitOpts,
+          ...(allowedCommittedProtectedPaths.length > 0
+            ? { allowedCommittedProtectedPaths }
+            : {}),
           allowZeroDiff: continuation && expectedHeadSha !== attemptBaseSha,
         }
       );
@@ -2028,6 +2038,9 @@ export async function runArtificerAttempt({
               preIgnoredSet,
               {
                 ...gitOpts,
+                ...(allowedCommittedProtectedPaths.length > 0
+                  ? { allowedCommittedProtectedPaths }
+                  : {}),
                 ownedPaths: task.ownedPaths,
                 allowZeroDiff: wave.kind === "integration" && priorWavesHadChanges,
               }
@@ -2309,6 +2322,9 @@ export async function runArtificerAttempt({
           mainPreIgnoredSet,
           {
             ...gitOpts,
+            ...(allowedCommittedProtectedPaths.length > 0
+              ? { allowedCommittedProtectedPaths }
+              : {}),
             allowZeroDiff: wave.kind === "integration" && priorWavesHadChanges,
           }
         );
