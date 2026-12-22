@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { applyDockerComposeArgs } from "./docker-compose.mjs";
 import { buildFailureSummary } from "./gauntlet-parser.mjs";
 import { spawnProcess } from "./process.mjs";
 import { safeNotify } from "./progress.mjs";
@@ -9,8 +10,18 @@ export const DEFAULT_PREFLIGHT_TIMEOUT_MS = 60000;
 export const DEFAULT_GAUNTLET_TIMEOUT_SEC = 300;
 export const DEFAULT_EXCERPT_MAX_BYTES = 12288;
 
-function mergeSecrets(secretValues = [], env = process.env) {
-  const fromEnv = collectSecretValues(env);
+const COMPOSE_SECRET_ENV_NAME_RE =
+  /(?:SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|SIGNING_?KEY|ENCRYPTION_?KEY|AUTH_?KEY)|(?:^|_)(?:PASS|AUTH)(?:$|_)/i;
+
+function collectComposeSecretNames(composeEnv) {
+  if (!composeEnv || typeof composeEnv !== "object") {
+    return [];
+  }
+  return Object.keys(composeEnv).filter((key) => COMPOSE_SECRET_ENV_NAME_RE.test(key));
+}
+
+function mergeSecrets(secretValues = [], env = process.env, composeEnv = null) {
+  const fromEnv = collectSecretValues(env, collectComposeSecretNames(composeEnv));
   const extra = Array.isArray(secretValues) ? secretValues : [];
   return [...new Set([...fromEnv, ...extra])];
 }
@@ -278,6 +289,7 @@ export async function runPreflight({
   onProgress = null,
   env = process.env,
   exec = null,
+  composeContext = null,
 }) {
   if (preflightCmd === null || preflightCmd === undefined) {
     return {
@@ -295,9 +307,10 @@ export async function runPreflight({
     throw new TypeError("preflightCmd must be a non-empty array of strings when provided.");
   }
 
-  const effectiveSecrets = mergeSecrets(secretValues, env);
-  const childEnv = sanitizeGauntletEnv(env);
-  const argv = injectDockerQuestLabel(preflightCmd, questId);
+  const effectiveEnv = composeContext?.env ? { ...env, ...composeContext.env } : env;
+  const effectiveSecrets = mergeSecrets(secretValues, effectiveEnv, composeContext?.env);
+  const childEnv = sanitizeGauntletEnv(effectiveEnv);
+  const argv = applyDockerComposeArgs(injectDockerQuestLabel(preflightCmd, questId), composeContext);
   const [command, ...args] = argv;
   const logStream = openSingleLogStream(logFile);
 
@@ -375,6 +388,7 @@ export async function runGauntlet({
   onProgress = null,
   env = process.env,
   exec = null,
+  composeContext = null,
 }) {
   if (!manifest || typeof manifest !== "object") {
     throw new TypeError("manifest must be an object.");
@@ -383,8 +397,9 @@ export async function runGauntlet({
     throw new TypeError("repoPath must be a non-empty string.");
   }
 
-  const effectiveSecrets = mergeSecrets(secretValues, env);
-  const childEnv = sanitizeGauntletEnv(env);
+  const effectiveEnv = composeContext?.env ? { ...env, ...composeContext.env } : env;
+  const effectiveSecrets = mergeSecrets(secretValues, effectiveEnv, composeContext?.env);
+  const childEnv = sanitizeGauntletEnv(effectiveEnv);
   const timeoutSec = manifest.timeoutsSec?.gauntlet ?? DEFAULT_GAUNTLET_TIMEOUT_SEC;
   const timeoutMs = timeoutSec * 1000;
   const logStream = openSingleLogStream(logFile);
@@ -398,6 +413,126 @@ export async function runGauntlet({
   };
 
   try {
+    const startupCmd = composeContext?.startupCmd;
+    if (Array.isArray(startupCmd) && startupCmd.length > 0) {
+      const startupArgv = applyDockerComposeArgs(
+        injectDockerQuestLabel(startupCmd, questId),
+        composeContext
+      );
+      const [startupCommand, ...startupArgs] = startupArgv;
+
+      safeNotify(
+        onProgress,
+        {
+          type: "step_started",
+          persona: "gauntlet",
+          stage: "GAUNTLET",
+          step: "gauntlet:startup",
+          label: "Starting isolated services",
+          detail: composeContext?.projectName || "startup",
+          required: true,
+        },
+        effectiveSecrets
+      );
+
+      logStream?.write(
+        `=== [startup] ${redact(startupArgv.join(" "), effectiveSecrets)} ===\n`
+      );
+
+      const startupRes = await runCommandSafe({
+        command: startupCommand,
+        args: startupArgs,
+        cwd: repoPath,
+        env: childEnv,
+        timeoutMs,
+        secretValues: effectiveSecrets,
+        onVerboseLine: forwardLine,
+        exec,
+      });
+
+      const startupStdout = redact(startupRes.stdoutText ?? "", effectiveSecrets);
+      const startupStderr = redact(startupRes.stderrText ?? "", effectiveSecrets);
+      const startupOk = !startupRes.timedOut && startupRes.exitCode === 0;
+
+      if (!startupOk) {
+        const startupSummary = startupRes.timedOut
+          ? `Startup command timed out after ${timeoutMs}ms`
+          : `Startup command failed (exit ${startupRes.exitCode ?? "null"})${
+              lastNonEmptyLine(startupStderr) || lastNonEmptyLine(startupStdout)
+                ? `: ${lastNonEmptyLine(startupStderr) || lastNonEmptyLine(startupStdout)}`
+                : ""
+            }`;
+
+        safeNotify(
+          onProgress,
+          {
+            type: "step_failed",
+            persona: "gauntlet",
+            stage: "GAUNTLET",
+            step: "gauntlet:startup",
+            label: "startup",
+            passed: false,
+            required: true,
+            exitCode: startupRes.timedOut ? "timeout" : (startupRes.exitCode ?? null),
+            durationMs: startupRes.durationMs ?? 0,
+            summary: redact(startupSummary, effectiveSecrets),
+          },
+          effectiveSecrets
+        );
+
+        const startupOutput =
+          [
+            startupStdout,
+            startupStderr,
+            startupRes.timedOut ? `[timed out after ${timeoutMs}ms]` : "",
+          ]
+            .filter(Boolean)
+            .join("\n") || startupSummary;
+        const startupFailedOutputs = [
+          {
+            name: "startup",
+            exitCode: startupRes.timedOut ? "timeout" : (startupRes.exitCode ?? null),
+            output: redact(startupOutput, effectiveSecrets),
+          },
+        ];
+        const excerpt = redact(distillFailureExcerpt(startupFailedOutputs), effectiveSecrets);
+        const failureSummary = buildFailureSummary(startupFailedOutputs, {
+          repoPath,
+          secretValues: effectiveSecrets,
+        });
+
+        const report = {
+          schemaVersion: 1,
+          attempt,
+          verdict: "FAIL",
+          preflightOk: false,
+          failureKind: "preflight",
+          commands: [],
+          excerpt,
+          failureSummary,
+          logPath: logFile ?? null,
+        };
+        writeJsonReport(reportOutPath, report);
+        return report;
+      }
+
+      safeNotify(
+        onProgress,
+        {
+          type: "step_completed",
+          persona: "gauntlet",
+          stage: "GAUNTLET",
+          step: "gauntlet:startup",
+          label: "startup",
+          passed: true,
+          required: true,
+          exitCode: startupRes.exitCode ?? 0,
+          durationMs: startupRes.durationMs ?? 0,
+        },
+        effectiveSecrets
+      );
+    }
+
     const preflightCmd = manifest.gauntlet?.preflightCmd;
     if (Array.isArray(preflightCmd) && preflightCmd.length > 0) {
       safeNotify(
@@ -425,6 +560,7 @@ export async function runGauntlet({
         onVerboseLine: forwardLine,
         env: childEnv,
         exec,
+        composeContext,
       });
 
       if (!preflightResult.ok) {
@@ -507,7 +643,10 @@ export async function runGauntlet({
       const cmdSpec = commandSpecs[i];
       const required = cmdSpec.required !== false;
       const continueOnFail = cmdSpec.continueOnFail === true;
-      const argv = injectDockerQuestLabel(cmdSpec.cmd, questId);
+      const argv = applyDockerComposeArgs(
+        injectDockerQuestLabel(cmdSpec.cmd, questId),
+        composeContext
+      );
       const [command, ...args] = argv;
       const cmdIndex = i + 1;
       const cmdTotal = commandSpecs.length;

@@ -6,6 +6,7 @@ import { safeNotify } from "../core/progress.mjs";
 import { collectSecretValues } from "../core/redactor.mjs";
 import {
   acquireProcessLock,
+  acquireQuestProcessLock,
   appendEventSerialized,
   findQuestDir,
   readState,
@@ -102,9 +103,17 @@ export async function runBardCommand({
     const canonicalRepoPath = canonicalizePath(
       localConfig?.repos?.[repoSlug]?.repoPath || questDir
     );
+    const preLockState = readState(questDir);
 
     try {
-      procLock = await acquireProcessLock(guildRoot, repoSlug, canonicalRepoPath, questId);
+      procLock =
+        preLockState.checkoutMode === "worktree"
+          ? await acquireQuestProcessLock(questDir, {
+              repoSlug,
+              canonicalRepoPath,
+              questId,
+            })
+          : await acquireProcessLock(guildRoot, repoSlug, canonicalRepoPath, questId);
     } catch (err) {
       if (err?.code === "LOCK_HELD") {
         const holderPid = err?.holder?.pid ?? "unknown";

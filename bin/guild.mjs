@@ -6,9 +6,10 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { removeWorktree as defaultRemoveWorktree } from "../src/core/git.mjs";
 import { cleanupDockerContainers, killProcessTree } from "../src/core/process.mjs";
-import { writeState } from "../src/core/store.mjs";
+import { withRepoGitLock, writeState } from "../src/core/store.mjs";
 import { runBardCommand } from "../src/commands/bard.mjs";
 import { runDoctorCommand } from "../src/commands/doctor.mjs";
+import { runGcCommand } from "../src/commands/gc.mjs";
 import { runQuestCommand } from "../src/commands/quest.mjs";
 
 const DEFAULT_GUILD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -24,6 +25,15 @@ export const CLI_PARSE_OPTIONS = {
     "max-workers": { type: "string" },
     "worker-model": { type: "string" },
     "worker-effort": { type: "string" },
+    worktree: { type: "boolean" },
+    "no-worktree": { type: "boolean" },
+    "dry-run": { type: "boolean" },
+    "keep-last": { type: "string" },
+    "max-age": { type: "string" },
+    "logs-max-age": { type: "string" },
+    "archive-max-age": { type: "string" },
+    "no-worktrees": { type: "boolean" },
+    json: { type: "boolean" },
     "no-comments": { type: "boolean" },
     "re-audit": { type: "boolean" },
     "allow-open-checkpoints": { type: "boolean" },
@@ -50,9 +60,48 @@ export const CLI_PARSE_OPTIONS = {
   },
 };
 
+const NEGATIVE_NUMERIC_VALUE_RE = /^-(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+function normalizeNegativeOptionValues(argv) {
+  if (!Array.isArray(argv)) {
+    return argv;
+  }
+  const normalized = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--") {
+      normalized.push(...argv.slice(i));
+      break;
+    }
+    if (
+      typeof token === "string" &&
+      token.startsWith("--") &&
+      token.length > 2 &&
+      !token.includes("=")
+    ) {
+      const optName = token.slice(2);
+      const optSpec = Object.hasOwn(CLI_PARSE_OPTIONS.options, optName)
+        ? CLI_PARSE_OPTIONS.options[optName]
+        : null;
+      const nextToken = argv[i + 1];
+      if (
+        optSpec?.type === "string" &&
+        typeof nextToken === "string" &&
+        NEGATIVE_NUMERIC_VALUE_RE.test(nextToken)
+      ) {
+        normalized.push(`${token}=${nextToken}`);
+        i += 1;
+        continue;
+      }
+    }
+    normalized.push(token);
+  }
+  return normalized;
+}
+
 export function parseGuildCliArgs(argv) {
   return parseArgs({
-    args: argv,
+    args: normalizeNegativeOptionValues(argv),
     ...CLI_PARSE_OPTIONS,
   });
 }
@@ -63,12 +112,13 @@ export function formatHelpText() {
     "",
     "Usage:",
     "  guild doctor [--repo <path-or-name> | --config <path>] [--no-anim] [--verbose]",
-    "  guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]",
+    "  guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--worktree | --no-worktree] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]",
     "  guild quest revise <quest-id> [--re-audit] [--no-comments] [--no-anim] [--verbose]",
-    "  guild quest approve <quest-id> [--with-paladin] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]",
+    "  guild quest approve <quest-id> [--with-paladin] [--worktree | --no-worktree] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]",
     "  guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]",
     "  guild quest status [<quest-id>]",
     "  guild quest abort <quest-id> [--to-base]",
+    "  guild gc [--repo <slug>] [--dry-run] [--keep-last <N>] [--max-age <days>] [--logs-max-age <days>] [--archive-max-age <days>] [--no-worktrees] [--json]",
     "  guild bard <quest-id> [--lang pt-BR|en] [--no-anim] [--verbose]",
     "  guild ui [--port <N>] [--host <addr>] [--quest <quest-id>] [--repo <name>] [--poll-ms <N>] [--open]",
     "",
@@ -129,9 +179,15 @@ export function createSignalHandler(signalContext, {
       const worktrees = signalContext?.activeWorktrees ? [...signalContext.activeWorktrees.entries()] : [];
       if (worktrees.length > 0) {
         await Promise.allSettled(
-          worktrees.map(([wtPath, meta]) =>
-            removeWorktree(meta.repoPath, wtPath, meta.gitOpts)
-          )
+          worktrees.map(([wtPath, meta]) => {
+            const doRemove = () => removeWorktree(meta.repoPath, wtPath, meta.gitOpts);
+            if (meta?.guildRoot && meta?.repoSlug) {
+              return withRepoGitLock(meta.guildRoot, meta.repoSlug, doRemove, { timeoutMs: 5000 }).catch(
+                () => doRemove()
+              );
+            }
+            return doRemove();
+          })
         );
         signalContext.activeWorktrees.clear();
       }
@@ -254,6 +310,15 @@ export async function runGuildCli(argv = process.argv.slice(2), {
         stdout,
         stderr,
         signalContext,
+      });
+      return res.exitCode;
+    }
+    if (command === "gc") {
+      const res = await runGcCommand({
+        guildRoot,
+        values,
+        stdout,
+        stderr,
       });
       return res.exitCode;
     }

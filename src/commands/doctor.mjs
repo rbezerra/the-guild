@@ -35,13 +35,43 @@ function isGitAtLeast224(parsed) {
   return parsed.minor >= 24;
 }
 
-function usesDockerInGauntlet(manifest) {
+function parseDockerComposeVersion(stdoutText) {
+  const match = String(stdoutText || "").match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+  if (!match) {
+    return null;
+  }
+  return {
+    major: Number.parseInt(match[1], 10),
+    minor: Number.parseInt(match[2], 10),
+    patch: match[3] ? Number.parseInt(match[3], 10) : 0,
+    raw: match[0],
+  };
+}
+
+function isVersionAtLeast(parsed, minMajor, minMinor, minPatch = 0) {
+  if (!parsed) return false;
+  if (parsed.major !== minMajor) return parsed.major > minMajor;
+  if (parsed.minor !== minMinor) return parsed.minor > minMinor;
+  return parsed.patch >= minPatch;
+}
+
+function usesDockerInGauntlet(manifest, effective = null) {
   const preflight = manifest?.gauntlet?.preflightCmd;
   if (Array.isArray(preflight) && preflight[0] === "docker") {
     return true;
   }
   const cmds = Array.isArray(manifest?.gauntlet?.commands) ? manifest.gauntlet.commands : [];
-  return cmds.some((c) => Array.isArray(c?.cmd) && c.cmd[0] === "docker");
+  if (cmds.some((c) => Array.isArray(c?.cmd) && c.cmd[0] === "docker")) {
+    return true;
+  }
+  const dc = effective?.worktree?.dockerCompose ?? manifest?.worktree?.dockerCompose;
+  if (dc?.enabled === true) {
+    return true;
+  }
+  if (Array.isArray(dc?.startupCmd) && dc.startupCmd[0] === "docker") {
+    return true;
+  }
+  return false;
 }
 
 function formatCheckTable(checks) {
@@ -202,10 +232,18 @@ export async function runDoctorCommand({
     const secretValues = collectSecretValues(process.env, effective?.secretEnvVars ?? localConfig.secretEnvVars);
     currentSecrets = secretValues;
 
+    const worktreeEnabled = Boolean(effective?.worktree?.enabled);
+    const worktreeComposeEnabled = Boolean(
+      worktreeEnabled && effective?.worktree?.dockerCompose?.enabled
+    );
+
     if (resolvedConfig && repoPath && fs.existsSync(repoPath)) {
       plannedTotal += 2; // repo working tree + base branch sync
-      if (usesDockerInGauntlet(manifest)) {
+      if (usesDockerInGauntlet(manifest, effective)) {
         plannedTotal += 1;
+      }
+      if (worktreeComposeEnabled) {
+        plannedTotal += 1; // docker compose version check
       }
       if (Array.isArray(manifest.gauntlet?.preflightCmd) && manifest.gauntlet.preflightCmd.length > 0) {
         plannedTotal += 1;
@@ -321,23 +359,43 @@ export async function runDoctorCommand({
             currentSecrets
           );
         } catch (err) {
-          checks.push({
-            name: "repo working tree",
-            ok: false,
-            details: err?.message || String(err),
-          });
-          safeNotify(
-            dispatchProgress,
-            {
-              type: "doctor_check_done",
-              persona: "guild",
-              step: "repo_working_tree",
-              label: "repo working tree",
+          if (worktreeEnabled && err?.code === "DIRTY_WORKING_TREE") {
+            checks.push({
+              name: "repo working tree",
+              ok: true,
+              details: "dirty (allowed in worktree mode)",
+            });
+            safeNotify(
+              dispatchProgress,
+              {
+                type: "doctor_check_done",
+                persona: "guild",
+                step: "repo_working_tree",
+                label: "repo working tree",
+                ok: true,
+                durationMs: Date.now() - treeStart,
+              },
+              currentSecrets
+            );
+          } else {
+            checks.push({
+              name: "repo working tree",
               ok: false,
-              durationMs: Date.now() - treeStart,
-            },
-            currentSecrets
-          );
+              details: err?.message || String(err),
+            });
+            safeNotify(
+              dispatchProgress,
+              {
+                type: "doctor_check_done",
+                persona: "guild",
+                step: "repo_working_tree",
+                label: "repo working tree",
+                ok: false,
+                durationMs: Date.now() - treeStart,
+              },
+              currentSecrets
+            );
+          }
         }
 
         const syncStart = Date.now();
@@ -393,7 +451,7 @@ export async function runDoctorCommand({
           );
         }
 
-        if (usesDockerInGauntlet(manifest)) {
+        if (usesDockerInGauntlet(manifest, effective)) {
           const dockerStart = Date.now();
           safeNotify(
             dispatchProgress,
@@ -459,43 +517,142 @@ export async function runDoctorCommand({
           }
         }
 
-        if (Array.isArray(manifest.gauntlet?.preflightCmd) && manifest.gauntlet.preflightCmd.length > 0) {
-          const preStart = Date.now();
+        if (worktreeComposeEnabled) {
+          const composeStart = Date.now();
+          const requiresOverrideTag =
+            Object.keys(effective.worktree.dockerCompose.servicePorts ?? {}).length > 0;
+          const minMajor = 2;
+          const minMinor = requiresOverrideTag ? 24 : 0;
+          const requiredLabel = `>= ${minMajor}.${minMinor}.0`;
+
           safeNotify(
             dispatchProgress,
             {
               type: "doctor_check_started",
               persona: "guild",
-              step: "gauntlet_preflight",
-              label: "Checking gauntlet preflight",
-              detail: resolvedConfig.repoSlug,
+              step: "docker_compose",
+              label: `Checking docker compose (${requiredLabel})`,
+              detail: "docker compose version --short",
               total: plannedTotal,
             },
             currentSecrets
           );
-          const preRes = await runPreflight({
-            preflightCmd: manifest.gauntlet.preflightCmd,
-            repoPath,
-            secretValues,
-            onVerboseLine,
-          });
-          checks.push({
-            name: "gauntlet preflight",
-            ok: preRes.ok,
-            details: preRes.summary,
-          });
-          safeNotify(
-            dispatchProgress,
-            {
-              type: "doctor_check_done",
-              persona: "guild",
-              step: "gauntlet_preflight",
-              label: "gauntlet preflight",
+          try {
+            const composeRes = await spawnFn({
+              command: "docker",
+              args: ["compose", "version", "--short"],
+              cwd: repoPath,
+              timeoutMs: 15000,
+            });
+            const parsedVer = parseDockerComposeVersion(composeRes.stdoutText);
+            const composeOk =
+              !composeRes.timedOut &&
+              composeRes.exitCode === 0 &&
+              isVersionAtLeast(parsedVer, minMajor, minMinor, 0);
+            checks.push({
+              name: "docker compose",
+              ok: composeOk,
+              details: parsedVer
+                ? `v${parsedVer.raw} (required ${requiredLabel})`
+                : redact(
+                    (composeRes.stderrText || composeRes.stdoutText || `exit ${composeRes.exitCode}`).trim(),
+                    secretValues
+                  ),
+            });
+            safeNotify(
+              dispatchProgress,
+              {
+                type: "doctor_check_done",
+                persona: "guild",
+                step: "docker_compose",
+                label: "docker compose",
+                ok: composeOk,
+                durationMs: Date.now() - composeStart,
+              },
+              currentSecrets
+            );
+          } catch (err) {
+            checks.push({
+              name: "docker compose",
+              ok: false,
+              details: err?.message || String(err),
+            });
+            safeNotify(
+              dispatchProgress,
+              {
+                type: "doctor_check_done",
+                persona: "guild",
+                step: "docker_compose",
+                label: "docker compose",
+                ok: false,
+                durationMs: Date.now() - composeStart,
+              },
+              currentSecrets
+            );
+          }
+        }
+
+        if (Array.isArray(manifest.gauntlet?.preflightCmd) && manifest.gauntlet.preflightCmd.length > 0) {
+          const preStart = Date.now();
+          const hasStartupCmd =
+            worktreeComposeEnabled &&
+            Array.isArray(effective.worktree.dockerCompose.startupCmd) &&
+            effective.worktree.dockerCompose.startupCmd.length > 0;
+          if (hasStartupCmd) {
+            checks.push({
+              name: "gauntlet preflight",
+              ok: true,
+              details: "Deferred to per-worktree startupCmd",
+            });
+            safeNotify(
+              dispatchProgress,
+              {
+                type: "doctor_check_done",
+                persona: "guild",
+                step: "gauntlet_preflight",
+                label: "gauntlet preflight",
+                ok: true,
+                durationMs: Date.now() - preStart,
+              },
+              currentSecrets
+            );
+          } else {
+            safeNotify(
+              dispatchProgress,
+              {
+                type: "doctor_check_started",
+                persona: "guild",
+                step: "gauntlet_preflight",
+                label: "Checking gauntlet preflight",
+                detail: resolvedConfig.repoSlug,
+                total: plannedTotal,
+              },
+              currentSecrets
+            );
+            const preRes = await runPreflight({
+              preflightCmd: manifest.gauntlet.preflightCmd,
+              repoPath,
+              secretValues,
+              onVerboseLine,
+            });
+            checks.push({
+              name: "gauntlet preflight",
               ok: preRes.ok,
-              durationMs: Date.now() - preStart,
-            },
-            currentSecrets
-          );
+              details: preRes.summary,
+            });
+            safeNotify(
+              dispatchProgress,
+              {
+                type: "doctor_check_done",
+                persona: "guild",
+                step: "gauntlet_preflight",
+                label: "gauntlet preflight",
+                ok: preRes.ok,
+                durationMs: Date.now() - preStart,
+              },
+              currentSecrets
+            );
+          }
         }
       }
     }

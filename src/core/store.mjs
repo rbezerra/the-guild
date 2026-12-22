@@ -79,6 +79,7 @@ export function withQuestStoreLock(questDir, fn) {
 }
 
 let cachedSelfStartedAtUtc = null;
+let cachedSelfStartedAtPromise = null;
 
 function sleepSync(ms) {
   if (ms <= 0) return;
@@ -242,6 +243,7 @@ export function createInitialState({
   cliModel = null,
   cliEffort = null,
   artificerParallel = null,
+  checkoutMode = "in_place",
   paladinEnabled = false,
   illusionistEnabled = false,
   lenses = [],
@@ -265,6 +267,8 @@ export function createInitialState({
     repoSlug,
     state: "INIT",
     interruptedState: null,
+    checkoutMode: checkoutMode === "worktree" ? "worktree" : "in_place",
+    worktree: null,
     adapter: adapter ?? null,
     model: model ?? null,
     effort: effort ?? null,
@@ -734,16 +738,40 @@ async function getCurrentProcessStartedAtUtc() {
   if (cachedSelfStartedAtUtc) {
     return cachedSelfStartedAtUtc;
   }
-  if (process.platform === "win32") {
-    const exact = await getWindowsProcessStartTimeUtc(process.pid);
-    if (exact) {
-      cachedSelfStartedAtUtc = exact;
-      return exact;
-    }
+  if (cachedSelfStartedAtPromise) {
+    return cachedSelfStartedAtPromise;
   }
-  const approx = new Date(Date.now() - process.uptime() * 1000).toISOString();
-  cachedSelfStartedAtUtc = approx;
-  return approx;
+  cachedSelfStartedAtPromise = (async () => {
+    if (process.platform === "win32") {
+      const exact = await getWindowsProcessStartTimeUtc(process.pid);
+      if (exact) {
+        cachedSelfStartedAtUtc = exact;
+        return exact;
+      }
+    }
+    const approx = new Date(Date.now() - process.uptime() * 1000).toISOString();
+    cachedSelfStartedAtUtc = approx;
+    return approx;
+  })().finally(() => {
+    cachedSelfStartedAtPromise = null;
+  });
+  return cachedSelfStartedAtPromise;
+}
+
+function unlinkLockIfUnchanged(lockPath, expectedRaw) {
+  try {
+    const currentRaw = fs.readFileSync(lockPath, "utf8");
+    if (currentRaw !== expectedRaw) {
+      return false;
+    }
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  }
 }
 
 async function isProcessLockAlive(lockData, options = {}) {
@@ -754,6 +782,15 @@ async function isProcessLockAlive(lockData, options = {}) {
 
   const platform = options.platform ?? process.platform;
   if (platform === "win32") {
+    if (pid === process.pid && typeof options.getWindowsProcessStartTimeUtc !== "function") {
+      const selfStartUtc = await getCurrentProcessStartedAtUtc();
+      const liveMs = Date.parse(selfStartUtc);
+      const lockMs = Date.parse(lockData?.startedAtUtc);
+      if (!Number.isFinite(liveMs) || !Number.isFinite(lockMs)) {
+        return false;
+      }
+      return Math.abs(liveMs - lockMs) <= LOCK_START_TIME_TOLERANCE_MS;
+    }
     const getStartTime = options.getWindowsProcessStartTimeUtc ?? getWindowsProcessStartTimeUtc;
     const liveStartUtc = await getStartTime(pid);
     if (!liveStartUtc) {
@@ -782,44 +819,48 @@ async function isProcessLockAlive(lockData, options = {}) {
 }
 
 /**
- * Acquire the short-lived per-repo process lock (.proc.lock), reclaiming stale dead-PID locks.
- * @param {string} guildRoot
- * @param {string} repoSlug
- * @param {string} canonicalRepoPath
- * @param {string} questId
- * @param {object} [options]
- * @returns {Promise<{ release: () => void, lockPath: string }>}
+ * Strictly read-only helper returning whether a lock file on disk belongs to a live process.
+ * Never mutates or unlinks the lock file.
  */
-export async function acquireProcessLock(
-  guildRoot,
-  repoSlug,
-  canonicalRepoPath,
-  questId,
-  options = {}
-) {
-  if (!guildRoot || !repoSlug || !questId) {
-    throw new Error("guildRoot, repoSlug, and questId are required for acquireProcessLock");
+export async function isProcessLockFileAlive(lockPath, options = {}) {
+  if (typeof lockPath !== "string" || lockPath.trim().length === 0) {
+    return false;
   }
+  let raw;
+  try {
+    raw = fs.readFileSync(lockPath, "utf8");
+  } catch {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return false;
+  }
+  return await isProcessLockAlive(parsed, options);
+}
 
-  const repoStoreDir = path.join(guildRoot, "quests", repoSlug);
-  const lockPath = path.join(repoStoreDir, ".proc.lock");
-  fs.mkdirSync(repoStoreDir, { recursive: true });
-
+async function acquireLockFile(lockPath, payload, options = {}) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const startedAtUtc = await getCurrentProcessStartedAtUtc();
-  const payload = {
+  const token = crypto.randomBytes(12).toString("hex");
+  const fullPayload = {
     pid: process.pid,
     startedAtUtc,
-    questId,
-    repoSlug,
-    canonicalRepoPath,
-    acquiredAt: new Date().toISOString(),
+    token,
+    ...payload,
+    acquiredAt: payload?.acquiredAt ?? new Date().toISOString(),
   };
 
   for (let attempt = 0; attempt < 4; attempt += 1) {
     try {
       const fd = fs.openSync(lockPath, "wx");
       try {
-        fs.writeFileSync(fd, JSON.stringify(payload, null, 2) + "\n", "utf8");
+        fs.writeFileSync(fd, JSON.stringify(fullPayload, null, 2) + "\n", "utf8");
       } finally {
         fs.closeSync(fd);
       }
@@ -830,7 +871,10 @@ export async function acquireProcessLock(
         released = true;
         try {
           const current = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-          if (current?.pid === process.pid && current?.questId === questId) {
+          const ownsLock =
+            current?.pid === process.pid &&
+            (current?.token ? current.token === token : current?.questId === fullPayload.questId);
+          if (ownsLock) {
             fs.unlinkSync(lockPath);
           }
         } catch (err) {
@@ -840,7 +884,7 @@ export async function acquireProcessLock(
         }
       };
 
-      return { release, lockPath };
+      return { release, lockPath, token };
     } catch (err) {
       if (err?.code !== "EEXIST") {
         throw err;
@@ -863,8 +907,12 @@ export async function acquireProcessLock(
         // Brief pause in case a concurrent creator just opened the lock file before writing.
         await sleepAsync(50);
         try {
-          existing = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-        } catch {
+          existingRaw = fs.readFileSync(lockPath, "utf8");
+          existing = JSON.parse(existingRaw);
+        } catch (retryErr) {
+          if (retryErr?.code === "ENOENT") {
+            continue;
+          }
           existing = null;
         }
       }
@@ -878,20 +926,244 @@ export async function acquireProcessLock(
         throw lockErr;
       }
 
-      // Stale or corrupt lock: reclaim and retry exclusive open.
-      try {
-        fs.unlinkSync(lockPath);
-      } catch (unlinkErr) {
-        if (unlinkErr?.code !== "ENOENT") {
-          throw unlinkErr;
-        }
-      }
+      // Stale or corrupt lock: reclaim only if unchanged on disk, then retry exclusive open.
+      unlinkLockIfUnchanged(lockPath, existingRaw);
     }
   }
 
   const exhaustedErr = new Error(`Failed to acquire process lock after contention at ${lockPath}`);
   exhaustedErr.code = "LOCK_CONTENTION";
   throw exhaustedErr;
+}
+
+/**
+ * Acquire the short-lived per-repo process lock (.proc.lock), reclaiming stale dead-PID locks.
+ * @param {string} guildRoot
+ * @param {string} repoSlug
+ * @param {string} canonicalRepoPath
+ * @param {string} questId
+ * @param {object} [options]
+ * @returns {Promise<{ release: () => void, lockPath: string }>}
+ */
+export async function acquireProcessLock(
+  guildRoot,
+  repoSlug,
+  canonicalRepoPath,
+  questId,
+  options = {}
+) {
+  if (!guildRoot || !repoSlug || !questId) {
+    throw new Error("guildRoot, repoSlug, and questId are required for acquireProcessLock");
+  }
+
+  const repoStoreDir = path.join(guildRoot, "quests", repoSlug);
+  const lockPath = path.join(repoStoreDir, ".proc.lock");
+
+  const acquired = await acquireLockFile(
+    lockPath,
+    {
+      questId,
+      repoSlug,
+      canonicalRepoPath,
+    },
+    options
+  );
+  return { release: acquired.release, lockPath: acquired.lockPath };
+}
+
+/**
+ * Acquire a per-quest process lock (`<questDir>/.proc.lock`) for worktree-isolated quests,
+ * allowing sibling quests on the same repository to execute concurrently while preventing
+ * duplicate runs of the same `questId`.
+ */
+export async function acquireQuestProcessLock(
+  questDir,
+  { repoSlug, canonicalRepoPath, questId, worktreePath = null },
+  options = {}
+) {
+  if (!questDir || !repoSlug || !questId) {
+    throw new Error("questDir, repoSlug, and questId are required for acquireQuestProcessLock");
+  }
+  const lockPath = path.join(questDir, ".proc.lock");
+  const acquired = await acquireLockFile(
+    lockPath,
+    {
+      questId,
+      repoSlug,
+      canonicalRepoPath,
+      worktreePath: worktreePath ?? null,
+    },
+    options
+  );
+  return { release: acquired.release, lockPath: acquired.lockPath };
+}
+
+const WITH_LOCK_BACKOFF_MS = [50, 100, 200, 250];
+
+/**
+ * Strictly asynchronous short-lived mutex backed by an exclusive lock file with unique tokens,
+ * jittered backoff, Windows spawn-storm throttling, and stale dead-PID reclamation.
+ */
+export async function withLockFile(
+  lockPath,
+  payloadFactory,
+  fn,
+  { timeoutMs = 15000, staleCheckIntervalMs = 1000, lockOptions = {} } = {}
+) {
+  if (typeof lockPath !== "string" || lockPath.trim().length === 0) {
+    throw new Error("withLockFile requires a non-empty lockPath");
+  }
+  if (typeof fn !== "function") {
+    throw new TypeError("withLockFile requires a callback function");
+  }
+
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const startedAtUtc = await getCurrentProcessStartedAtUtc();
+  const startMs = Date.now();
+  const effectivePlatform = lockOptions.platform ?? process.platform;
+  let retryIdx = 0;
+  let lastStaleCheck = { key: null, at: 0, alive: false };
+  let lastHolder = null;
+
+  while (true) {
+    const token = crypto.randomBytes(12).toString("hex");
+    const extra = typeof payloadFactory === "function" ? payloadFactory() : (payloadFactory ?? {});
+    const fullPayload = {
+      pid: process.pid,
+      startedAtUtc,
+      token,
+      ...extra,
+      acquiredAt: new Date().toISOString(),
+    };
+
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(fd, JSON.stringify(fullPayload, null, 2) + "\n", "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      const release = () => {
+        try {
+          const current = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+          const ownsLock =
+            current?.pid === process.pid &&
+            (current?.token ? current.token === token : current?.questId === fullPayload.questId);
+          if (ownsLock) {
+            fs.unlinkSync(lockPath);
+          }
+        } catch (err) {
+          if (err?.code !== "ENOENT") {
+            throw err;
+          }
+        }
+      };
+
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    } catch (err) {
+      if (err?.code !== "EEXIST") {
+        throw err;
+      }
+
+      let existingRaw;
+      try {
+        existingRaw = fs.readFileSync(lockPath, "utf8");
+      } catch (readErr) {
+        if (readErr?.code === "ENOENT") {
+          continue;
+        }
+        throw readErr;
+      }
+
+      let existing = null;
+      try {
+        existing = JSON.parse(existingRaw);
+      } catch {
+        await sleepAsync(50);
+        try {
+          existingRaw = fs.readFileSync(lockPath, "utf8");
+          existing = JSON.parse(existingRaw);
+        } catch (retryErr) {
+          if (retryErr?.code === "ENOENT") {
+            continue;
+          }
+          existing = null;
+        }
+      }
+
+      if (!existing || typeof existing !== "object") {
+        unlinkLockIfUnchanged(lockPath, existingRaw);
+        continue;
+      }
+
+      lastHolder = existing;
+      let alive = false;
+      if (
+        existing.pid === process.pid &&
+        typeof lockOptions.getWindowsProcessStartTimeUtc !== "function"
+      ) {
+        alive = await isProcessLockAlive(existing, lockOptions);
+      } else if (effectivePlatform === "win32") {
+        const tupleKey = `${existing.pid}:${existing.token ?? existing.startedAtUtc ?? ""}`;
+        const nowMs = Date.now();
+        if (
+          lastStaleCheck.key === tupleKey &&
+          lastStaleCheck.alive &&
+          nowMs - lastStaleCheck.at < staleCheckIntervalMs
+        ) {
+          alive = true;
+        } else {
+          alive = await isProcessLockAlive(existing, lockOptions);
+          lastStaleCheck = { key: tupleKey, at: Date.now(), alive };
+        }
+      } else {
+        alive = await isProcessLockAlive(existing, lockOptions);
+      }
+
+      if (!alive) {
+        unlinkLockIfUnchanged(lockPath, existingRaw);
+        continue;
+      }
+
+      const elapsed = Date.now() - startMs;
+      if (elapsed >= timeoutMs) {
+        const timeoutErr = new Error(
+          `Timed out waiting for lock at ${lockPath} after ${timeoutMs}ms (held by PID ${lastHolder?.pid ?? "unknown"})`
+        );
+        timeoutErr.code = "GIT_LOCK_TIMEOUT";
+        timeoutErr.holder = lastHolder;
+        throw timeoutErr;
+      }
+
+      const baseDelay = WITH_LOCK_BACKOFF_MS[Math.min(retryIdx, WITH_LOCK_BACKOFF_MS.length - 1)];
+      retryIdx += 1;
+      const jitter = Math.floor(Math.random() * 25);
+      const waitMs = Math.min(baseDelay + jitter, Math.max(1, timeoutMs - elapsed));
+      await sleepAsync(waitMs);
+    }
+  }
+}
+
+/**
+ * Serializes brief shared-`.git` metadata operations (`worktree add/remove/prune`, `checkBaseSync`,
+ * `assertBranchAvailable`, `resolveRefSha`, etc.) per repository via `quests/<repoSlug>/.git-ops.lock`.
+ */
+export async function withRepoGitLock(guildRoot, repoSlug, fn, options = {}) {
+  if (!guildRoot || !repoSlug) {
+    throw new Error("withRepoGitLock requires guildRoot and repoSlug");
+  }
+  const lockPath = path.join(guildRoot, "quests", repoSlug, ".git-ops.lock");
+  return await withLockFile(
+    lockPath,
+    () => ({ repoSlug, kind: "git-ops" }),
+    fn,
+    options
+  );
 }
 
 function getCheckoutLeasePath(guildRoot, repoSlug) {
@@ -991,4 +1263,275 @@ export function releaseCheckoutLease(guildRoot, repoSlug, questId) {
     }
   }
   return { released: true };
+}
+
+const WORKTREE_SLOT_FILE_RE = /^slot-(\d+)\.json$/;
+
+function getWorktreeLeasesDir(guildRoot, repoSlug) {
+  return path.join(guildRoot, "quests", repoSlug, "leases");
+}
+
+function getWorktreeLeaseLockPath(guildRoot, repoSlug) {
+  return path.join(getWorktreeLeasesDir(guildRoot, repoSlug), ".lease.lock");
+}
+
+function parseSlotLeaseFileSafe(filePath, expectedSlot = null) {
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    if (!raw || raw.trim().length === 0) {
+      return null;
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || typeof parsed.questId !== "string" || !parsed.questId) {
+      return null;
+    }
+    const slot = Number.isInteger(parsed.slot) ? parsed.slot : expectedSlot;
+    if (!Number.isInteger(slot) || slot < 1) {
+      return null;
+    }
+    return {
+      ...parsed,
+      slot,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Lists all valid worktree slot leases for a repository, sorted ascending by slot number.
+ * Read-only and resilient to corrupt or in-flight files.
+ */
+export function listWorktreeLeases(guildRoot, repoSlug) {
+  if (!guildRoot || !repoSlug) {
+    return [];
+  }
+  const leasesDir = getWorktreeLeasesDir(guildRoot, repoSlug);
+  if (!fs.existsSync(leasesDir)) {
+    return [];
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync(leasesDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const leases = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const match = WORKTREE_SLOT_FILE_RE.exec(entry.name);
+    if (!match) continue;
+    const expectedSlot = Number.parseInt(match[1], 10);
+    const parsed = parseSlotLeaseFileSafe(path.join(leasesDir, entry.name), expectedSlot);
+    if (parsed) {
+      leases.push(parsed);
+    }
+  }
+  leases.sort((a, b) => a.slot - b.slot);
+  return leases;
+}
+
+/**
+ * Reads the active worktree slot lease for a specific `questId`, or returns `null`.
+ */
+export function readWorktreeLease(guildRoot, repoSlug, questId) {
+  if (!guildRoot || !repoSlug || !questId) {
+    return null;
+  }
+  const leases = listWorktreeLeases(guildRoot, repoSlug);
+  return leases.find((lease) => lease.questId === questId) ?? null;
+}
+
+/**
+ * Atomically acquires (or idempotently re-acquires/updates) a per-slot worktree lease
+ * (`quests/<repoSlug>/leases/slot-<N>.json`), guarded by `.lease.lock` and atomic rename.
+ */
+export async function acquireWorktreeLease(
+  guildRoot,
+  repoSlug,
+  {
+    questId,
+    branchName,
+    worktreePath,
+    composeProject = null,
+    portEnv = {},
+    maxSlots = 16,
+    update = false,
+    lockOptions = {},
+  } = {}
+) {
+  if (!guildRoot || !repoSlug || !questId || !branchName) {
+    throw new Error(
+      "acquireWorktreeLease requires guildRoot, repoSlug, questId, and branchName"
+    );
+  }
+  if (!Number.isInteger(maxSlots) || maxSlots < 1) {
+    throw new Error(`acquireWorktreeLease requires maxSlots >= 1, got: ${String(maxSlots)}`);
+  }
+
+  const leasesDir = getWorktreeLeasesDir(guildRoot, repoSlug);
+  fs.mkdirSync(leasesDir, { recursive: true });
+  const lockPath = getWorktreeLeaseLockPath(guildRoot, repoSlug);
+
+  return await withLockFile(
+    lockPath,
+    () => ({ repoSlug, questId, kind: "worktree-lease" }),
+    () => {
+      const occupiedBySlot = new Map();
+      let existingForQuest = null;
+
+      let entries = [];
+      try {
+        entries = fs.readdirSync(leasesDir, { withFileTypes: true });
+      } catch {
+        entries = [];
+      }
+
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const match = WORKTREE_SLOT_FILE_RE.exec(entry.name);
+        if (!match) continue;
+        const slotNum = Number.parseInt(match[1], 10);
+        const filePath = path.join(leasesDir, entry.name);
+        const parsed = parseSlotLeaseFileSafe(filePath, slotNum);
+        if (!parsed) {
+          // Reclaim corrupt or 0-byte slot file left by a hard crash.
+          try {
+            fs.unlinkSync(filePath);
+          } catch {
+            // Best-effort cleanup
+          }
+          continue;
+        }
+        occupiedBySlot.set(slotNum, { lease: parsed, filePath });
+        if (parsed.questId === questId) {
+          existingForQuest = { lease: parsed, filePath, slotNum };
+        }
+      }
+
+      if (existingForQuest) {
+        const prev = existingForQuest.lease;
+        const hasMetadataUpdates =
+          Boolean(update) ||
+          (worktreePath !== undefined && worktreePath !== prev.worktreePath) ||
+          (composeProject !== null && composeProject !== prev.composeProject) ||
+          (portEnv && Object.keys(portEnv).length > 0 && JSON.stringify(portEnv) !== JSON.stringify(prev.portEnv ?? {}));
+        if (!hasMetadataUpdates) {
+          return prev;
+        }
+        const updatedRecord = {
+          schemaVersion: 1,
+          slot: prev.slot,
+          questId: prev.questId,
+          repoSlug,
+          branchName: branchName ?? prev.branchName,
+          worktreePath: worktreePath !== undefined ? worktreePath : prev.worktreePath,
+          composeProject: composeProject !== undefined ? composeProject : (prev.composeProject ?? null),
+          portEnv:
+            portEnv && typeof portEnv === "object"
+              ? { ...portEnv }
+              : { ...(prev.portEnv ?? {}) },
+          acquiredAt: prev.acquiredAt ?? new Date().toISOString(),
+        };
+        atomicWriteFileSync(
+          existingForQuest.filePath,
+          JSON.stringify(updatedRecord, null, 2) + "\n"
+        );
+        return updatedRecord;
+      }
+
+      for (const { lease } of occupiedBySlot.values()) {
+        if (lease.branchName === branchName && lease.questId !== questId) {
+          const conflictErr = new Error(
+            `Branch "${branchName}" in "${repoSlug}" already has an active worktree lease held by quest "${lease.questId}" (slot ${lease.slot}).`
+          );
+          conflictErr.code = "BRANCH_LEASE_CONFLICT";
+          conflictErr.holder = lease;
+          throw conflictErr;
+        }
+      }
+
+      let freeSlot = null;
+      for (let slot = 1; slot <= maxSlots; slot += 1) {
+        if (!occupiedBySlot.has(slot)) {
+          freeSlot = slot;
+          break;
+        }
+      }
+
+      if (freeSlot === null) {
+        const exhaustedErr = new Error(
+          `All ${maxSlots} worktree slot(s) for "${repoSlug}" are currently occupied.`
+        );
+        exhaustedErr.code = "WORKTREE_SLOTS_EXHAUSTED";
+        exhaustedErr.maxSlots = maxSlots;
+        throw exhaustedErr;
+      }
+
+      const record = {
+        schemaVersion: 1,
+        slot: freeSlot,
+        questId,
+        repoSlug,
+        branchName,
+        worktreePath: worktreePath ?? null,
+        composeProject: composeProject ?? null,
+        portEnv: portEnv && typeof portEnv === "object" ? { ...portEnv } : {},
+        acquiredAt: new Date().toISOString(),
+      };
+      const slotPath = path.join(leasesDir, `slot-${freeSlot}.json`);
+      atomicWriteFileSync(slotPath, JSON.stringify(record, null, 2) + "\n");
+      return record;
+    },
+    { lockOptions }
+  );
+}
+
+/**
+ * Ownership-guarded atomic release of a quest's worktree slot lease.
+ */
+export async function releaseWorktreeLease(guildRoot, repoSlug, questId, { lockOptions = {} } = {}) {
+  if (!guildRoot || !repoSlug || !questId) {
+    throw new Error("releaseWorktreeLease requires guildRoot, repoSlug, and questId");
+  }
+  const leasesDir = getWorktreeLeasesDir(guildRoot, repoSlug);
+  if (!fs.existsSync(leasesDir)) {
+    return { released: false, reason: "missing" };
+  }
+
+  const lockPath = getWorktreeLeaseLockPath(guildRoot, repoSlug);
+  return await withLockFile(
+    lockPath,
+    () => ({ repoSlug, questId, kind: "worktree-lease-release" }),
+    () => {
+      let entries = [];
+      try {
+        entries = fs.readdirSync(leasesDir, { withFileTypes: true });
+      } catch {
+        return { released: false, reason: "missing" };
+      }
+
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const match = WORKTREE_SLOT_FILE_RE.exec(entry.name);
+        if (!match) continue;
+        const slotNum = Number.parseInt(match[1], 10);
+        const filePath = path.join(leasesDir, entry.name);
+        const parsed = parseSlotLeaseFileSafe(filePath, slotNum);
+        if (parsed && parsed.questId === questId) {
+          try {
+            fs.unlinkSync(filePath);
+          } catch (err) {
+            if (err?.code !== "ENOENT") {
+              throw err;
+            }
+          }
+          return { released: true, slot: parsed.slot };
+        }
+      }
+      return { released: false, reason: "missing" };
+    },
+    { lockOptions }
+  );
 }

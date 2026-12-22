@@ -19,6 +19,11 @@ import {
   postPullRequestComment,
 } from "../core/comments.mjs";
 import { ensureFreshContextPack } from "../core/context-pack.mjs";
+import {
+  cleanupComposeRuntimeDir,
+  computeWorktreeComposeIdentity,
+  prepareWorktreeComposeContext,
+} from "../core/docker-compose.mjs";
 import { runGauntlet } from "../core/gauntlet.mjs";
 import {
   archiveAndRollback,
@@ -29,10 +34,12 @@ import {
   checkoutFeatureBranch,
   createHandoffHookCommit,
   createSquashedCommit,
+  createWorktree,
   detectUnpersistedHandoffCommit,
   detectUnpersistedSquash,
   detectUnpersistedWaveCheckpoint,
   diffFilesNoIndex,
+  findWorktreeForBranch,
   getBranchHeadSha,
   getCurrentBranch,
   getHeadSha,
@@ -42,6 +49,7 @@ import {
   pruneWorktrees,
   pushBranch,
   removeWorktree,
+  resolveRefSha,
   snapshotIgnoredFiles,
   switchBranch,
   writeRangePatch,
@@ -54,8 +62,10 @@ import {
 } from "../core/handoff-hooks.mjs";
 import {
   buildAgentEnv,
+  cleanupDockerContainers,
   createAdapterExec,
   ensureRuntimeDirs,
+  teardownDockerComposeProject,
 } from "../core/process.mjs";
 import {
   formatPrFeedbackMarkdown,
@@ -66,6 +76,8 @@ import { collectSecretValues, redact } from "../core/redactor.mjs";
 import {
   acquireCheckoutLease,
   acquireProcessLock,
+  acquireQuestProcessLock,
+  acquireWorktreeLease,
   appendEventSerialized,
   computeSha256,
   computeStringSha256,
@@ -75,7 +87,10 @@ import {
   initQuestStore,
   readCheckoutLease,
   readState,
+  readWorktreeLease,
   releaseCheckoutLease,
+  releaseWorktreeLease,
+  withRepoGitLock,
   writeArtifact,
   writeStateSerialized,
 } from "../core/store.mjs";
@@ -300,67 +315,262 @@ function makePersister(questDir, secretValues, signalContext) {
   return { persistState, recordEvent };
 }
 
+function resolveQuestWorktreePath(guildRoot, effective, repoSlug, issueNumber, questId) {
+  const questHash8 = computeStringSha256(questId).slice(0, 8);
+  const rootDir = effective?.worktree?.rootDir || path.join(guildRoot, ".runtime", "quest-wt");
+  return path.join(rootDir, `${repoSlug}-i${issueNumber}-${questHash8}`);
+}
+
+function resolveEffectiveCheckoutMode({ cliWorktree, state, effective }) {
+  if (state?.baseSha) {
+    const lockedMode = state.checkoutMode === "worktree" ? "worktree" : "in_place";
+    if (cliWorktree !== undefined) {
+      const requestedMode = cliWorktree ? "worktree" : "in_place";
+      if (requestedMode !== lockedMode) {
+        throw createCodeError(
+          `Cannot override checkoutMode to "${requestedMode}" after branch/worktree creation (quest is locked to "${lockedMode}").`,
+          "CHECKOUT_MODE_LOCKED",
+          { lockedMode, requestedMode }
+        );
+      }
+    }
+    return lockedMode;
+  }
+  if (cliWorktree !== undefined) {
+    return cliWorktree ? "worktree" : "in_place";
+  }
+  if (state?.checkoutMode === "worktree" || state?.checkoutMode === "in_place") {
+    return state.checkoutMode;
+  }
+  return effective?.worktree?.enabled ? "worktree" : "in_place";
+}
+
+async function acquireQuestLock(
+  guildRoot,
+  repoSlug,
+  canonicalRepoPath,
+  questId,
+  questDir,
+  checkoutMode,
+  options = {}
+) {
+  if (checkoutMode === "worktree") {
+    return await acquireQuestProcessLock(
+      questDir,
+      { repoSlug, canonicalRepoPath, questId },
+      options
+    );
+  }
+  return await acquireProcessLock(guildRoot, repoSlug, canonicalRepoPath, questId, options);
+}
+
+async function withAnalyzeWorktree(
+  {
+    guildRoot,
+    repoSlug,
+    mainRepoPath,
+    baseBranch,
+    questId,
+    checkoutMode,
+    requireCleanInPlace = true,
+    gitOpts,
+    signalContext = null,
+  },
+  fn
+) {
+  if (checkoutMode !== "worktree") {
+    if (requireCleanInPlace) {
+      await assertCleanWorkingTree(mainRepoPath, gitOpts);
+    }
+    return await fn(mainRepoPath);
+  }
+
+  const runtimeDirs = ensureRuntimeDirs(guildRoot);
+  const questHash8 = computeStringSha256(questId).slice(0, 8);
+  const analyzeWtPath = path.join(runtimeDirs.worktreesRoot, `${questHash8}-analyze`);
+
+  await withRepoGitLock(guildRoot, repoSlug, async () => {
+    if (fs.existsSync(analyzeWtPath)) {
+      await removeWorktree(mainRepoPath, analyzeWtPath, gitOpts);
+    }
+    const baseSha = await resolveRefSha(mainRepoPath, baseBranch, gitOpts);
+    await createWorktree(mainRepoPath, analyzeWtPath, baseSha, gitOpts);
+  });
+
+  signalContext?.activeWorktrees?.set(analyzeWtPath, {
+    repoPath: mainRepoPath,
+    gitOpts,
+    guildRoot,
+    repoSlug,
+  });
+
+  try {
+    return await fn(analyzeWtPath);
+  } finally {
+    try {
+      await withRepoGitLock(guildRoot, repoSlug, async () => {
+        await removeWorktree(mainRepoPath, analyzeWtPath, gitOpts);
+      });
+    } catch {
+      // Best-effort ephemeral analyze worktree cleanup
+    }
+    signalContext?.activeWorktrees?.delete(analyzeWtPath);
+  }
+}
+
 /**
  * Cleans up any orphaned ephemeral worktrees belonging to `questId` from both
  * `git worktree list` and `<guildRoot>/.runtime/wt/`, then runs `git worktree prune`.
  */
-export async function cleanupQuestWorktrees(guildRoot, repoPath, questId, gitOpts = {}) {
+export async function cleanupQuestWorktrees(
+  guildRoot,
+  repoPath,
+  questId,
+  gitOpts = {},
+  { excludePaths = [], repoSlug = null } = {}
+) {
   if (!guildRoot || !repoPath || !questId) {
     return { removed: [] };
   }
   const questHash8 = computeStringSha256(questId).slice(0, 8);
   const prefix = `${questHash8}-`;
   const canonRepo = canonicalizePath(repoPath);
-  const candidateMap = new Map();
+  const excludedSet = new Set(
+    (Array.isArray(excludePaths) ? excludePaths : [])
+      .filter((p) => typeof p === "string" && p.trim().length > 0)
+      .map((p) => canonicalizePath(p))
+  );
+
+  const runSerialized = (fn) =>
+    repoSlug ? withRepoGitLock(guildRoot, repoSlug, fn) : fn();
+
+  return await runSerialized(async () => {
+    const candidateMap = new Map();
+
+    try {
+      const worktrees = await listWorktrees(repoPath, gitOpts);
+      for (const wt of worktrees) {
+        if (!wt?.path) continue;
+        const canonWt = canonicalizePath(wt.path);
+        if (canonWt === canonRepo || excludedSet.has(canonWt)) continue;
+        if (path.basename(wt.path).startsWith(prefix)) {
+          candidateMap.set(canonWt, wt.path);
+        }
+      }
+    } catch {
+      // Best-effort scan if git worktree list fails
+    }
+
+    const wtRoot = path.join(guildRoot, ".runtime", "wt");
+    if (fs.existsSync(wtRoot)) {
+      try {
+        for (const entry of fs.readdirSync(wtRoot, { withFileTypes: true })) {
+          if (!entry.name.startsWith(prefix)) continue;
+          const fullPath = path.join(wtRoot, entry.name);
+          const canonWt = canonicalizePath(fullPath);
+          if (excludedSet.has(canonWt)) continue;
+          candidateMap.set(canonWt, fullPath);
+        }
+      } catch {
+        // Best-effort filesystem scan
+      }
+    }
+
+    const removed = [];
+    for (const wtPath of candidateMap.values()) {
+      try {
+        const res = await removeWorktree(repoPath, wtPath, gitOpts);
+        if (res.removed) {
+          removed.push(wtPath);
+        }
+      } catch {
+        // Best-effort removal
+      }
+    }
+
+    if (candidateMap.size > 0) {
+      try {
+        await pruneWorktrees(repoPath, gitOpts);
+      } catch {
+        // Best-effort prune
+      }
+    }
+
+    return { removed };
+  });
+}
+
+async function teardownQuestWorktree({
+  guildRoot,
+  mainRepoPath,
+  state,
+  effective,
+  gitOpts,
+  manualKeepWorktree = false,
+  onWarning = null,
+  dockerExec = null,
+}) {
+  await cleanupDockerContainers(
+    state.questId,
+    dockerExec ? { exec: dockerExec } : {}
+  ).catch(() => {});
+
+  const composeProject = state.worktree?.composeProject ?? null;
+  const teardownOnCleanup = effective?.worktree?.dockerCompose?.teardownOnCleanup !== false;
+  const shouldTeardownCompose = Boolean(composeProject) && teardownOnCleanup;
+
+  if (shouldTeardownCompose) {
+    await teardownDockerComposeProject({
+      projectName: composeProject,
+      cwd: state.worktree?.path || mainRepoPath || process.cwd(),
+      ...(dockerExec ? { exec: dockerExec } : {}),
+    }).catch(() => {});
+    try {
+      cleanupComposeRuntimeDir(guildRoot, state.questId);
+    } catch {
+      // Best-effort cleanup of compose runtime dir
+    }
+    if (state.worktree) {
+      state.worktree.composeTornDownAt = new Date().toISOString();
+    }
+  }
+
+  if (manualKeepWorktree) {
+    if (shouldTeardownCompose || !composeProject) {
+      await releaseWorktreeLease(guildRoot, state.repoSlug, state.questId);
+    } else if (typeof onWarning === "function") {
+      onWarning(
+        `[guild:warn] Keeping worktree "${state.worktree?.path}" (cleanupOn="manual") with active Compose project "${composeProject}" (teardownOnCleanup=false); slot ${state.worktree?.slot ?? "?"} remains reserved to prevent port collisions.`,
+        "stderr"
+      );
+    }
+    return;
+  }
 
   try {
-    const worktrees = await listWorktrees(repoPath, gitOpts);
-    for (const wt of worktrees) {
-      if (!wt?.path) continue;
-      const canonWt = canonicalizePath(wt.path);
-      if (canonWt === canonRepo) continue;
-      if (path.basename(wt.path).startsWith(prefix)) {
-        candidateMap.set(canonWt, wt.path);
-      }
-    }
+    cleanupComposeRuntimeDir(guildRoot, state.questId);
   } catch {
-    // Best-effort scan if git worktree list fails
+    // Best-effort cleanup of compose runtime dir
   }
 
-  const wtRoot = path.join(guildRoot, ".runtime", "wt");
-  if (fs.existsSync(wtRoot)) {
-    try {
-      for (const entry of fs.readdirSync(wtRoot, { withFileTypes: true })) {
-        if (!entry.name.startsWith(prefix)) continue;
-        const fullPath = path.join(wtRoot, entry.name);
-        candidateMap.set(canonicalizePath(fullPath), fullPath);
+  if (state.worktree?.path) {
+    if (mainRepoPath && fs.existsSync(mainRepoPath)) {
+      await withRepoGitLock(guildRoot, state.repoSlug, async () => {
+        await removeWorktree(mainRepoPath, state.worktree.path, gitOpts);
+      });
+    } else if (fs.existsSync(state.worktree.path)) {
+      try {
+        fs.rmSync(state.worktree.path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // Best-effort removal
       }
-    } catch {
-      // Best-effort filesystem scan
     }
   }
 
-  const removed = [];
-  for (const wtPath of candidateMap.values()) {
-    try {
-      const res = await removeWorktree(repoPath, wtPath, gitOpts);
-      if (res.removed) {
-        removed.push(wtPath);
-      }
-    } catch {
-      // Best-effort removal
-    }
+  await releaseWorktreeLease(guildRoot, state.repoSlug, state.questId);
+  if (state.worktree) {
+    state.worktree.removedAt = new Date().toISOString();
   }
-
-  if (candidateMap.size > 0) {
-    try {
-      await pruneWorktrees(repoPath, gitOpts);
-    } catch {
-      // Best-effort prune
-    }
-  }
-
-  return { removed };
 }
 
 function formatCommitMessage(issueNumber, issueTitle) {
@@ -1032,6 +1242,8 @@ async function runExecutionLoop({
   localConfig,
   effective,
   repoPath,
+  mainRepoPath = null,
+  composeContext = null,
   secretValues,
   persistState,
   recordEvent,
@@ -1048,6 +1260,7 @@ async function runExecutionLoop({
   onWarning = null,
   signalContext = null,
 }) {
+  const ghRepoPath = mainRepoPath || repoPath;
   let feedback = initialFeedback;
   let hasCodeFeedback = Boolean(initialHasCodeFeedback);
   let lastGauntletReport = readLatestJsonArtifact(questDir, "gauntlet-report-");
@@ -1104,6 +1317,7 @@ async function runExecutionLoop({
         effective,
         localConfig,
         repoPath,
+        mainRepoPath: ghRepoPath,
         gitGlobalArgs: effective.gitGlobalArgs,
         feedback,
         hasCodeFeedback,
@@ -1141,7 +1355,7 @@ async function runExecutionLoop({
         await postPersonaComment({
           questDir,
           state,
-          repoPath,
+          repoPath: ghRepoPath,
           gh,
           ghOpts,
           commentKey,
@@ -1283,6 +1497,7 @@ async function runExecutionLoop({
         secretValues,
         onVerboseLine: verboseCb,
         onProgress,
+        composeContext,
       });
       const durationMs = Date.now() - startMs;
       lastGauntletReport = report;
@@ -1339,7 +1554,7 @@ async function runExecutionLoop({
         await postPersonaComment({
           questDir,
           state,
-          repoPath,
+          repoPath: ghRepoPath,
           gh,
           ghOpts,
           commentKey: preflightKey,
@@ -1393,7 +1608,7 @@ async function runExecutionLoop({
         await postPersonaComment({
           questDir,
           state,
-          repoPath,
+          repoPath: ghRepoPath,
           gh,
           ghOpts,
           commentKey: passKey,
@@ -1463,7 +1678,7 @@ async function runExecutionLoop({
         await postPersonaComment({
           questDir,
           state,
-          repoPath,
+          repoPath: ghRepoPath,
           gh,
           ghOpts,
           commentKey: timeoutKey,
@@ -1522,7 +1737,7 @@ async function runExecutionLoop({
         await postPersonaComment({
           questDir,
           state,
-          repoPath,
+          repoPath: ghRepoPath,
           gh,
           ghOpts,
           commentKey: retryKey,
@@ -1589,7 +1804,7 @@ async function runExecutionLoop({
       await postPersonaComment({
         questDir,
         state,
-        repoPath,
+        repoPath: ghRepoPath,
         gh,
         ghOpts,
         commentKey: limitKey,
@@ -1692,7 +1907,7 @@ async function runExecutionLoop({
         await postPersonaComment({
           questDir,
           state,
-          repoPath,
+          repoPath: ghRepoPath,
           gh,
           ghOpts,
           commentKey: palApproveKey,
@@ -1726,7 +1941,7 @@ async function runExecutionLoop({
         await postPersonaComment({
           questDir,
           state,
-          repoPath,
+          repoPath: ghRepoPath,
           gh,
           ghOpts,
           commentKey: palRetryKey,
@@ -1778,7 +1993,7 @@ async function runExecutionLoop({
       await postPersonaComment({
         questDir,
         state,
-        repoPath,
+        repoPath: ghRepoPath,
         gh,
         ghOpts,
         commentKey: palBlockedKey,
@@ -2344,7 +2559,7 @@ async function runExecutionLoop({
           secretValues
         );
         try {
-          let pr = await gh.findOpenPullRequest(repoPath, state.branchName, ghOpts);
+          let pr = await gh.findOpenPullRequest(ghRepoPath, state.branchName, ghOpts);
           if (!pr) {
             const gauntletReport =
               lastGauntletReport ?? readLatestJsonArtifact(questDir, "gauntlet-report-");
@@ -2366,7 +2581,7 @@ async function runExecutionLoop({
             const prTitle = `[Issue #${state.issueSnapshot.number}] ${state.issueSnapshot.title}`;
             pr = await gh.createPullRequest(
               {
-                repoPath,
+                repoPath: ghRepoPath,
                 base: state.baseBranch,
                 head: state.branchName,
                 title: prTitle,
@@ -2464,7 +2679,7 @@ async function runExecutionLoop({
         await postPullRequestComment({
           questDir,
           state,
-          repoPath,
+          repoPath: ghRepoPath,
           gh,
           ghOpts,
           commentKey: reworkCommentKey,
@@ -2508,7 +2723,21 @@ async function runExecutionLoop({
       };
       state.publishing.squashBaseSha = null;
       state.publishing.expectedRemoteSha = null;
-      releaseCheckoutLease(guildRoot, state.repoSlug, state.questId);
+      if (state.checkoutMode === "worktree") {
+        if (effective?.worktree?.cleanupOn === "pr_opened") {
+          await teardownQuestWorktree({
+            guildRoot,
+            mainRepoPath: ghRepoPath,
+            state,
+            effective,
+            gitOpts,
+            manualKeepWorktree: false,
+            onWarning: warningCb,
+          });
+        }
+      } else {
+        releaseCheckoutLease(guildRoot, state.repoSlug, state.questId);
+      }
       state.state = "AWAITING_PR_APPROVAL";
       state.interruptedState = null;
       await persistState(state);
@@ -2556,6 +2785,7 @@ async function runDesigningAndHandleOutcome({
   localConfig,
   effective,
   repoPath,
+  mainRepoPath = null,
   designFeedback = "",
   secretValues,
   persistState,
@@ -2571,6 +2801,7 @@ async function runDesigningAndHandleOutcome({
   onWarning = null,
   signalContext = null,
 }) {
+  const ghRepoPath = mainRepoPath || repoPath;
   const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
   const warningCb = onWarning ?? verboseCb;
   const invokeAdapter = createRateLimitedRunner({
@@ -2626,7 +2857,7 @@ async function runDesigningAndHandleOutcome({
     await postPersonaComment({
       questDir,
       state,
-      repoPath,
+      repoPath: ghRepoPath,
       gh,
       ghOpts,
       commentKey: illusionistCommentKey,
@@ -2722,6 +2953,7 @@ async function runAnalyzingAndHandleOutcome({
   localConfig,
   effective,
   repoPath,
+  mainRepoPath = null,
   mode,
   runIllusionist,
   designFeedback = "",
@@ -2739,6 +2971,7 @@ async function runAnalyzingAndHandleOutcome({
   onWarning = null,
   signalContext = null,
 }) {
+  const ghRepoPath = mainRepoPath || repoPath;
   const verboseCb = createVerbosePrinter(verbose, onVerboseLine);
   const warningCb = onWarning ?? verboseCb;
   const invokeAdapter = createRateLimitedRunner({
@@ -2782,7 +3015,7 @@ async function runAnalyzingAndHandleOutcome({
     await postPersonaComment({
       questDir,
       state,
-      repoPath,
+      repoPath: ghRepoPath,
       gh,
       ghOpts,
       commentKey,
@@ -2830,7 +3063,7 @@ async function runAnalyzingAndHandleOutcome({
       await postPersonaComment({
         questDir,
         state,
-        repoPath,
+        repoPath: ghRepoPath,
         gh,
         ghOpts,
         commentKey: sageCommentKey,
@@ -2862,6 +3095,7 @@ async function runAnalyzingAndHandleOutcome({
         localConfig,
         effective,
         repoPath,
+        mainRepoPath: ghRepoPath,
         designFeedback,
         secretValues,
         persistState,
@@ -2887,7 +3121,7 @@ async function runAnalyzingAndHandleOutcome({
     await postPersonaComment({
       questDir,
       state,
-      repoPath,
+      repoPath: ghRepoPath,
       gh,
       ghOpts,
       commentKey: sageCommentKey,
@@ -2991,6 +3225,7 @@ export async function startQuest({
   maxWorkers,
   workerModel,
   workerEffort,
+  worktree,
   comments,
   adapter,
   model,
@@ -3021,6 +3256,7 @@ export async function startQuest({
     ...(maxWorkers !== undefined ? { maxWorkers } : {}),
     ...(workerModel !== undefined ? { workerModel } : {}),
     ...(workerEffort !== undefined ? { workerEffort } : {}),
+    ...(worktree !== undefined ? { worktree } : {}),
     ...(comments !== undefined ? { issueComments: comments } : {}),
     ...(lenses !== undefined ? { lenses } : {}),
   };
@@ -3039,10 +3275,20 @@ export async function startQuest({
     );
   }
 
+  const mainRepoPath = repoPath;
+  const checkoutMode = resolveEffectiveCheckoutMode({
+    cliWorktree: worktree,
+    state: null,
+    effective,
+  });
+
   const questId = generateQuestId(repoSlug, num);
-  const procLock = await acquireProcessLock(guildRoot, repoSlug, canonicalizePath(repoPath), questId);
-  if (signalContext) {
-    signalContext.releaseLock = procLock.release;
+  let procLock = null;
+  if (checkoutMode !== "worktree") {
+    procLock = await acquireProcessLock(guildRoot, repoSlug, canonicalizePath(mainRepoPath), questId);
+    if (signalContext) {
+      signalContext.releaseLock = procLock.release;
+    }
   }
 
   try {
@@ -3056,18 +3302,30 @@ export async function startQuest({
     };
     const gh = getGithubApi({ github });
     const ghOpts = {
-      cwd: repoPath,
+      cwd: mainRepoPath,
       secretValues,
       ...(ghExec ? { exec: ghExec } : {}),
     };
 
-    await assertCleanWorkingTree(repoPath, gitOpts);
-    const sync = await checkBaseSync(repoPath, effective.baseBranch, { ...gitOpts, offline });
-    if (sync.behind > 0) {
-      throw createCodeError(
-        `Base branch "${effective.baseBranch}" is behind origin by ${sync.behind} commit(s). Sync before starting a quest.`,
-        "BASE_BEHIND"
+    if (checkoutMode === "worktree") {
+      const sync = await withRepoGitLock(guildRoot, repoSlug, () =>
+        checkBaseSync(mainRepoPath, effective.baseBranch, { ...gitOpts, offline })
       );
+      if (sync.behind > 0) {
+        throw createCodeError(
+          `Base branch "${effective.baseBranch}" is behind origin by ${sync.behind} commit(s). Sync before starting a quest.`,
+          "BASE_BEHIND"
+        );
+      }
+    } else {
+      await assertCleanWorkingTree(mainRepoPath, gitOpts);
+      const sync = await checkBaseSync(mainRepoPath, effective.baseBranch, { ...gitOpts, offline });
+      if (sync.behind > 0) {
+        throw createCodeError(
+          `Base branch "${effective.baseBranch}" is behind origin by ${sync.behind} commit(s). Sync before starting a quest.`,
+          "BASE_BEHIND"
+        );
+      }
     }
 
     const auth = await gh.checkAuth(ghOpts);
@@ -3075,7 +3333,7 @@ export async function startQuest({
       throw createCodeError(`GitHub CLI authentication failed: ${auth.details}`, "GH_AUTH_ERROR");
     }
 
-    const issueSnapshot = await gh.viewIssue(repoPath, num, ghOpts);
+    const issueSnapshot = await gh.viewIssue(mainRepoPath, num, ghOpts);
     const isBoss = Array.isArray(issueSnapshot.labels)
       ? issueSnapshot.labels.some((l) => String(l).toLowerCase() === "boss")
       : false;
@@ -3102,6 +3360,7 @@ export async function startQuest({
       cliModel: effective.cliModel,
       cliEffort: effective.cliEffort,
       artificerParallel: effective.artificerParallel,
+      checkoutMode,
       paladinEnabled: effective.paladinEnabled,
       illusionistEnabled: effective.illusionistEnabled,
       lenses: selectedLenses,
@@ -3112,6 +3371,20 @@ export async function startQuest({
     });
 
     const { questDir } = initQuestStore(guildRoot, state);
+    if (checkoutMode === "worktree") {
+      procLock = await acquireQuestLock(
+        guildRoot,
+        repoSlug,
+        canonicalizePath(mainRepoPath),
+        questId,
+        questDir,
+        "worktree"
+      );
+      if (signalContext) {
+        signalContext.releaseLock = procLock.release;
+      }
+    }
+
     const { persistState, recordEvent } = makePersister(questDir, secretValues, signalContext);
     if (signalContext) {
       signalContext.activeQuestDir = questDir;
@@ -3131,79 +3404,101 @@ export async function startQuest({
     );
 
     try {
-      const packStart = Date.now();
-      safeNotify(
-        onProgress,
+      return await withAnalyzeWorktree(
         {
-          type: "step_started",
-          persona: "guild",
-          stage: "INIT",
-          step: "context_pack",
-          label: "Packing repository context",
-          detail: repoSlug,
+          guildRoot,
+          repoSlug,
+          mainRepoPath,
+          baseBranch: effective.baseBranch,
+          questId,
+          checkoutMode,
+          requireCleanInPlace: false,
+          gitOpts,
+          signalContext,
         },
-        secretValues
-      );
-      await ensureFreshContextPack(questDir, repoPath, manifest, issueSnapshot, secretValues);
-      safeNotify(
-        onProgress,
-        {
-          type: "step_completed",
-          persona: "guild",
-          stage: "INIT",
-          step: "context_pack",
-          label: "Packed repository context",
-          durationMs: Date.now() - packStart,
-        },
-        secretValues
-      );
-      const headSha = await getHeadSha(repoPath, gitOpts);
+        async (analyzeRepoPath) => {
+          const packStart = Date.now();
+          safeNotify(
+            onProgress,
+            {
+              type: "step_started",
+              persona: "guild",
+              stage: "INIT",
+              step: "context_pack",
+              label: "Packing repository context",
+              detail: repoSlug,
+            },
+            secretValues
+          );
+          await ensureFreshContextPack(
+            questDir,
+            analyzeRepoPath,
+            manifest,
+            issueSnapshot,
+            secretValues
+          );
+          safeNotify(
+            onProgress,
+            {
+              type: "step_completed",
+              persona: "guild",
+              stage: "INIT",
+              step: "context_pack",
+              label: "Packed repository context",
+              durationMs: Date.now() - packStart,
+            },
+            secretValues
+          );
+          const headSha = await getHeadSha(analyzeRepoPath, gitOpts);
 
-      state.substeps["1"] = {
-        mode: "initial",
-        runIllusionist: Boolean(state.illusionistEnabled),
-        lenses: {},
-      };
-      state.state = "ANALYZING";
-      await persistState(state);
-      await recordEvent({
-        questId,
-        eventType: "quest_started",
-        fromState: "INIT",
-        toState: "ANALYZING",
-        actor: "guild",
-        adapter: state.adapter,
-        status: "ok",
-        gitShaBefore: headSha,
-        gitShaAfter: headSha,
-        summary: `Started quest ${questId} for issue #${num}`,
-      });
+          state.substeps["1"] = {
+            mode: "initial",
+            runIllusionist: Boolean(state.illusionistEnabled),
+            lenses: {},
+          };
+          state.state = "ANALYZING";
+          await persistState(state);
+          await recordEvent({
+            questId,
+            eventType: "quest_started",
+            fromState: "INIT",
+            toState: "ANALYZING",
+            actor: "guild",
+            adapter: state.adapter,
+            status: "ok",
+            gitShaBefore: headSha,
+            gitShaAfter: headSha,
+            summary: `Started quest ${questId} for issue #${num}`,
+          });
 
-      const commentsEnabled = !offline && effective.issueComments !== false;
-      return await runAnalyzingAndHandleOutcome({
-        guildRoot,
-        questDir,
-        state,
-        manifest,
-        localConfig,
-        effective,
-        repoPath,
-        mode: "initial",
-        runIllusionist: Boolean(state.illusionistEnabled),
-        secretValues,
-        persistState,
-        recordEvent,
-        gitOpts,
-        gh,
-        ghOpts,
-        commentsEnabled,
-        sleepFn,
-        verbose,
-        onVerboseLine,
-        onProgress,
-        onWarning,
-        signalContext,
-      });
+          const commentsEnabled = !offline && effective.issueComments !== false;
+          return await runAnalyzingAndHandleOutcome({
+            guildRoot,
+            questDir,
+            state,
+            manifest,
+            localConfig,
+            effective,
+            repoPath: analyzeRepoPath,
+            mainRepoPath,
+            mode: "initial",
+            runIllusionist: Boolean(state.illusionistEnabled),
+            secretValues,
+            persistState,
+            recordEvent,
+            gitOpts,
+            gh,
+            ghOpts,
+            commentsEnabled,
+            sleepFn,
+            verbose,
+            onVerboseLine,
+            onProgress,
+            onWarning,
+            signalContext,
+          });
+        }
+      );
     } catch (err) {
       if (state.state === "INIT") {
         state.state = "FAILED";
@@ -3229,7 +3524,9 @@ export async function startQuest({
       throw err;
     }
   } finally {
-    procLock.release();
+    if (procLock) {
+      procLock.release();
+    }
   }
 }
 
@@ -3270,10 +3567,18 @@ export async function reviseSpec({
       lenses: state.lenses,
     },
   });
-  const repoPath = repoPathOverride ?? resolved.repoPath;
+  const mainRepoPath = repoPathOverride ?? resolved.repoPath;
   const { manifest, localConfig, effective } = resolved;
+  const checkoutMode = state.checkoutMode === "worktree" ? "worktree" : "in_place";
 
-  const procLock = await acquireProcessLock(guildRoot, repoSlug, canonicalizePath(repoPath), questId);
+  const procLock = await acquireQuestLock(
+    guildRoot,
+    repoSlug,
+    canonicalizePath(mainRepoPath),
+    questId,
+    questDir,
+    checkoutMode
+  );
   if (signalContext) {
     signalContext.releaseLock = procLock.release;
   }
@@ -3302,7 +3607,7 @@ export async function reviseSpec({
     };
     const gh = getGithubApi({ github });
     const ghOpts = {
-      cwd: repoPath,
+      cwd: mainRepoPath,
       secretValues,
       ...(ghExec ? { exec: ghExec } : {}),
     };
@@ -3374,163 +3679,200 @@ export async function reviseSpec({
       secretValues
     );
 
-    const packStart = Date.now();
-    safeNotify(
-      onProgress,
+    return await withAnalyzeWorktree(
       {
-        type: "step_started",
-        persona: "guild",
-        stage: !hasSpecDiff && hasDesignDiff ? "DESIGNING" : "ANALYZING",
-        step: "context_pack",
-        label: "Refreshing repository context",
-        detail: `rev ${state.specRevision}`,
-      },
-      secretValues
-    );
-    await ensureFreshContextPack(questDir, repoPath, manifest, state.issueSnapshot, secretValues);
-    safeNotify(
-      onProgress,
-      {
-        type: "step_completed",
-        persona: "guild",
-        stage: !hasSpecDiff && hasDesignDiff ? "DESIGNING" : "ANALYZING",
-        step: "context_pack",
-        label: "Refreshed repository context",
-        durationMs: Date.now() - packStart,
-      },
-      secretValues
-    );
-    const headSha = await getHeadSha(repoPath, gitOpts);
-
-    if (!hasSpecDiff && hasDesignDiff) {
-      const mode = "design_only";
-      state.substeps[revKey] = {
-        mode,
-        runIllusionist: true,
-        lenses: {},
-      };
-      state.state = "DESIGNING";
-      await persistState(state);
-      await recordEvent({
-        questId,
-        eventType: "spec_revised",
-        fromState: "AWAITING_SPEC_APPROVAL",
-        toState: "DESIGNING",
-        actor: "dm",
-        adapter: state.adapter,
-        status: "ok",
-        gitShaBefore: headSha,
-        gitShaAfter: headSha,
-        summary: `DM requested visual design revision ${state.specRevision} (mode=${mode})`,
-        artifactRefs: [
-          { name: "archived_design", path: archivedDesignInfo.path, sha256: archivedDesignInfo.sha256 },
-        ],
-      });
-
-      const outcome = await runDesigningAndHandleOutcome({
         guildRoot,
-        questDir,
-        state,
-        manifest,
-        localConfig,
-        effective,
-        repoPath,
-        secretValues,
-        persistState,
-        recordEvent,
+        repoSlug,
+        mainRepoPath,
+        baseBranch: state.baseBranch,
+        questId,
+        checkoutMode,
+        requireCleanInPlace: false,
         gitOpts,
-        gh,
-        ghOpts,
-        commentsEnabled,
-        sleepFn,
-        verbose,
-        onVerboseLine,
-        onProgress,
-        onWarning,
         signalContext,
-      });
+      },
+      async (analyzeRepoPath) => {
+        const packStart = Date.now();
+        safeNotify(
+          onProgress,
+          {
+            type: "step_started",
+            persona: "guild",
+            stage: !hasSpecDiff && hasDesignDiff ? "DESIGNING" : "ANALYZING",
+            step: "context_pack",
+            label: "Refreshing repository context",
+            detail: `rev ${state.specRevision}`,
+          },
+          secretValues
+        );
+        await ensureFreshContextPack(
+          questDir,
+          analyzeRepoPath,
+          manifest,
+          state.issueSnapshot,
+          secretValues
+        );
+        safeNotify(
+          onProgress,
+          {
+            type: "step_completed",
+            persona: "guild",
+            stage: !hasSpecDiff && hasDesignDiff ? "DESIGNING" : "ANALYZING",
+            step: "context_pack",
+            label: "Refreshed repository context",
+            durationMs: Date.now() - packStart,
+          },
+          secretValues
+        );
+        const headSha = await getHeadSha(analyzeRepoPath, gitOpts);
 
-      if (!outcome.ok) {
-        return outcome;
+        if (!hasSpecDiff && hasDesignDiff) {
+          const mode = "design_only";
+          state.substeps[revKey] = {
+            mode,
+            runIllusionist: true,
+            lenses: {},
+          };
+          state.state = "DESIGNING";
+          await persistState(state);
+          await recordEvent({
+            questId,
+            eventType: "spec_revised",
+            fromState: "AWAITING_SPEC_APPROVAL",
+            toState: "DESIGNING",
+            actor: "dm",
+            adapter: state.adapter,
+            status: "ok",
+            gitShaBefore: headSha,
+            gitShaAfter: headSha,
+            summary: `DM requested visual design revision ${state.specRevision} (mode=${mode})`,
+            artifactRefs: [
+              {
+                name: "archived_design",
+                path: archivedDesignInfo.path,
+                sha256: archivedDesignInfo.sha256,
+              },
+            ],
+          });
+
+          const outcome = await runDesigningAndHandleOutcome({
+            guildRoot,
+            questDir,
+            state,
+            manifest,
+            localConfig,
+            effective,
+            repoPath: analyzeRepoPath,
+            mainRepoPath,
+            secretValues,
+            persistState,
+            recordEvent,
+            gitOpts,
+            gh,
+            ghOpts,
+            commentsEnabled,
+            sleepFn,
+            verbose,
+            onVerboseLine,
+            onProgress,
+            onWarning,
+            signalContext,
+          });
+
+          if (!outcome.ok) {
+            return outcome;
+          }
+
+          const designDiffSummary = await diffFilesNoIndex(
+            archivedDesignInfo.absPath,
+            designPath,
+            gitOpts
+          );
+          return {
+            ...outcome,
+            archivedDesignPath: archivedDesignInfo.absPath,
+            designDiffSummary,
+          };
+        }
+
+        const mode = reAudit ? "re_audit" : "revise";
+        const runIllusionist = Boolean(state.illusionistEnabled);
+        state.substeps[revKey] = {
+          mode,
+          runIllusionist,
+          lenses: {},
+        };
+        state.state = "ANALYZING";
+        await persistState(state);
+        await recordEvent({
+          questId,
+          eventType: "spec_revised",
+          fromState: "AWAITING_SPEC_APPROVAL",
+          toState: "ANALYZING",
+          actor: "dm",
+          adapter: state.adapter,
+          status: "ok",
+          gitShaBefore: headSha,
+          gitShaAfter: headSha,
+          summary: `DM requested spec revision ${state.specRevision} (mode=${mode})`,
+          artifactRefs: [
+            { name: "archived_spec", path: archivedSpecInfo.path, sha256: archivedSpecInfo.sha256 },
+            ...(archivedDesignInfo
+              ? [
+                  {
+                    name: "archived_design",
+                    path: archivedDesignInfo.path,
+                    sha256: archivedDesignInfo.sha256,
+                  },
+                ]
+              : []),
+          ],
+        });
+
+        const outcome = await runAnalyzingAndHandleOutcome({
+          guildRoot,
+          questDir,
+          state,
+          manifest,
+          localConfig,
+          effective,
+          repoPath: analyzeRepoPath,
+          mainRepoPath,
+          mode,
+          runIllusionist,
+          secretValues,
+          persistState,
+          recordEvent,
+          gitOpts,
+          gh,
+          ghOpts,
+          commentsEnabled,
+          sleepFn,
+          verbose,
+          onVerboseLine,
+          onProgress,
+          onWarning,
+          signalContext,
+        });
+
+        if (!outcome.ok) {
+          return outcome;
+        }
+
+        const diffSummary = await diffFilesNoIndex(archivedSpecInfo.absPath, specPath, gitOpts);
+        let designDiffSummary;
+        if (archivedDesignInfo && fs.existsSync(designPath)) {
+          designDiffSummary = await diffFilesNoIndex(archivedDesignInfo.absPath, designPath, gitOpts);
+        }
+        return {
+          ...outcome,
+          archivedSpecPath: archivedSpecInfo.absPath,
+          diffSummary,
+          ...(archivedDesignInfo ? { archivedDesignPath: archivedDesignInfo.absPath } : {}),
+          ...(designDiffSummary !== undefined ? { designDiffSummary } : {}),
+        };
       }
-
-      const designDiffSummary = await diffFilesNoIndex(archivedDesignInfo.absPath, designPath, gitOpts);
-      return {
-        ...outcome,
-        archivedDesignPath: archivedDesignInfo.absPath,
-        designDiffSummary,
-      };
-    }
-
-    const mode = reAudit ? "re_audit" : "revise";
-    const runIllusionist = Boolean(state.illusionistEnabled);
-    state.substeps[revKey] = {
-      mode,
-      runIllusionist,
-      lenses: {},
-    };
-    state.state = "ANALYZING";
-    await persistState(state);
-    await recordEvent({
-      questId,
-      eventType: "spec_revised",
-      fromState: "AWAITING_SPEC_APPROVAL",
-      toState: "ANALYZING",
-      actor: "dm",
-      adapter: state.adapter,
-      status: "ok",
-      gitShaBefore: headSha,
-      gitShaAfter: headSha,
-      summary: `DM requested spec revision ${state.specRevision} (mode=${mode})`,
-      artifactRefs: [
-        { name: "archived_spec", path: archivedSpecInfo.path, sha256: archivedSpecInfo.sha256 },
-        ...(archivedDesignInfo
-          ? [{ name: "archived_design", path: archivedDesignInfo.path, sha256: archivedDesignInfo.sha256 }]
-          : []),
-      ],
-    });
-
-    const outcome = await runAnalyzingAndHandleOutcome({
-      guildRoot,
-      questDir,
-      state,
-      manifest,
-      localConfig,
-      effective,
-      repoPath,
-      mode,
-      runIllusionist,
-      secretValues,
-      persistState,
-      recordEvent,
-      gitOpts,
-      gh,
-      ghOpts,
-      commentsEnabled,
-      sleepFn,
-      verbose,
-      onVerboseLine,
-      onProgress,
-      onWarning,
-      signalContext,
-    });
-
-    if (!outcome.ok) {
-      return outcome;
-    }
-
-    const diffSummary = await diffFilesNoIndex(archivedSpecInfo.absPath, specPath, gitOpts);
-    let designDiffSummary;
-    if (archivedDesignInfo && fs.existsSync(designPath)) {
-      designDiffSummary = await diffFilesNoIndex(archivedDesignInfo.absPath, designPath, gitOpts);
-    }
-    return {
-      ...outcome,
-      archivedSpecPath: archivedSpecInfo.absPath,
-      diffSummary,
-      ...(archivedDesignInfo ? { archivedDesignPath: archivedDesignInfo.absPath } : {}),
-      ...(designDiffSummary !== undefined ? { designDiffSummary } : {}),
-    };
+    );
   } finally {
     procLock.release();
   }
@@ -3548,6 +3890,7 @@ export async function approveSpec({
   maxWorkers,
   workerModel,
   workerEffort,
+  worktree,
   comments,
   allowOpenCheckpoints = false,
   force = false,
@@ -3601,14 +3944,28 @@ export async function approveSpec({
         : persistedParallel?.workerEffort
           ? { workerEffort: persistedParallel.workerEffort }
           : {}),
+      ...(worktree !== undefined ? { worktree } : {}),
       ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
     },
   });
-  const repoPath = repoPathOverride ?? resolved.repoPath;
+  const mainRepoPath = repoPathOverride ?? resolved.repoPath;
   const { manifest, localConfig, effective } = resolved;
 
-  const procLock = await acquireProcessLock(guildRoot, repoSlug, canonicalizePath(repoPath), questId);
+  const checkoutMode = resolveEffectiveCheckoutMode({
+    cliWorktree: worktree,
+    state,
+    effective,
+  });
+
+  const procLock = await acquireQuestLock(
+    guildRoot,
+    repoSlug,
+    canonicalizePath(mainRepoPath),
+    questId,
+    questDir,
+    checkoutMode
+  );
   if (signalContext) {
     signalContext.releaseLock = procLock.release;
   }
@@ -3648,7 +4005,7 @@ export async function approveSpec({
     };
     const gh = getGithubApi({ github });
     const ghOpts = {
-      cwd: repoPath,
+      cwd: mainRepoPath,
       secretValues,
       ...(ghExec ? { exec: ghExec } : {}),
     };
@@ -3674,9 +4031,11 @@ export async function approveSpec({
       );
     }
 
-    await assertCleanWorkingTree(repoPath, gitOpts);
+    if (checkoutMode !== "worktree") {
+      await assertCleanWorkingTree(mainRepoPath, gitOpts);
+    }
 
-    const liveIssue = await gh.viewIssue(repoPath, state.issueSnapshot.number, ghOpts);
+    const liveIssue = await gh.viewIssue(mainRepoPath, state.issueSnapshot.number, ghOpts);
     const liveIssueSha = computeStringSha256(liveIssue.body ?? "");
     if (liveIssueSha !== state.issueBodySha256 && !force) {
       throw createCodeError(
@@ -3685,15 +4044,17 @@ export async function approveSpec({
       );
     }
 
-    const sync = await checkBaseSync(repoPath, state.baseBranch, { ...gitOpts, offline });
-    if ((sync.ahead > 0 || sync.behind > 0) && !force) {
-      throw createCodeError(
-        `Base branch "${state.baseBranch}" is not in sync with origin (ahead=${sync.ahead}, behind=${sync.behind}). Re-run with --force to approve anyway.`,
-        "BASE_BRANCH_DRIFT"
-      );
-    }
+    if (checkoutMode !== "worktree") {
+      const sync = await checkBaseSync(mainRepoPath, state.baseBranch, { ...gitOpts, offline });
+      if ((sync.ahead > 0 || sync.behind > 0) && !force) {
+        throw createCodeError(
+          `Base branch "${state.baseBranch}" is not in sync with origin (ahead=${sync.ahead}, behind=${sync.behind}). Re-run with --force to approve anyway.`,
+          "BASE_BRANCH_DRIFT"
+        );
+      }
 
-    await assertBranchAvailable(repoPath, state.branchName, { ...gitOpts, offline });
+      await assertBranchAvailable(mainRepoPath, state.branchName, { ...gitOpts, offline });
+    }
 
     const specWritten = writeArtifact(questDir, "spec.md", specNormalized);
     let manualDiffPath = null;
@@ -3736,60 +4097,207 @@ export async function approveSpec({
       secretValues
     );
 
-    acquireCheckoutLease(guildRoot, repoSlug, {
-      questId,
-      repoSlug,
-      branchName: state.branchName,
-    });
+    state.checkoutMode = checkoutMode;
 
     let baseSha;
-    const checkoutStart = Date.now();
-    safeNotify(
-      onProgress,
-      {
-        type: "step_started",
-        persona: "guild",
-        stage: "IMPLEMENTING",
-        step: "git_checkout",
-        label: `Checking out ${state.branchName}`,
-        detail: state.baseBranch,
-      },
-      secretValues
-    );
-    try {
-      const checkout = await checkoutFeatureBranch(repoPath, state.baseBranch, state.branchName, {
-        ...gitOpts,
-        offline,
+    let executionRepoPath = mainRepoPath;
+    let composeContext = null;
+
+    if (checkoutMode === "worktree") {
+      const worktreePath = resolveQuestWorktreePath(
+        guildRoot,
+        effective,
+        repoSlug,
+        state.issueSnapshot.number,
+        questId
+      );
+      const checkoutStart = Date.now();
+      safeNotify(
+        onProgress,
+        {
+          type: "step_started",
+          persona: "guild",
+          stage: "IMPLEMENTING",
+          step: "git_checkout",
+          label: `Creating worktree for ${state.branchName}`,
+          detail: state.baseBranch,
+        },
+        secretValues
+      );
+
+      let lease = null;
+      let composeIdentity = null;
+      let leaseAcquired = false;
+      let worktreeCreated = false;
+      let composePrepared = false;
+
+      try {
+        await withRepoGitLock(guildRoot, repoSlug, async () => {
+          const sync = await checkBaseSync(mainRepoPath, state.baseBranch, { ...gitOpts, offline });
+          if ((sync.ahead > 0 || sync.behind > 0) && !force) {
+            throw createCodeError(
+              `Base branch "${state.baseBranch}" is not in sync with origin (ahead=${sync.ahead}, behind=${sync.behind}). Re-run with --force to approve anyway.`,
+              "BASE_BRANCH_DRIFT"
+            );
+          }
+
+          await assertBranchAvailable(mainRepoPath, state.branchName, { ...gitOpts, offline });
+          baseSha = await resolveRefSha(mainRepoPath, state.baseBranch, gitOpts);
+
+          lease = await acquireWorktreeLease(guildRoot, repoSlug, {
+            questId,
+            branchName: state.branchName,
+            worktreePath,
+            maxSlots: effective.worktree.maxSlots,
+          });
+          leaseAcquired = true;
+
+          composeIdentity = computeWorktreeComposeIdentity({
+            repoSlug,
+            issueNumber: state.issueSnapshot.number,
+            questId,
+            slot: lease.slot,
+            dockerComposeConfig: effective.worktree.dockerCompose,
+          });
+          if (composeIdentity) {
+            lease = await acquireWorktreeLease(guildRoot, repoSlug, {
+              questId,
+              branchName: state.branchName,
+              worktreePath,
+              composeProject: composeIdentity.projectName,
+              portEnv: composeIdentity.portEnv,
+              maxSlots: effective.worktree.maxSlots,
+              update: true,
+            });
+          }
+
+          await createWorktree(mainRepoPath, worktreePath, baseSha, {
+            ...gitOpts,
+            branchName: state.branchName,
+          });
+          worktreeCreated = true;
+        });
+
+        composeContext = prepareWorktreeComposeContext({
+          guildRoot,
+          worktreePath,
+          questId,
+          repoSlug,
+          issueNumber: state.issueSnapshot.number,
+          slot: lease.slot,
+          dockerComposeConfig: effective.worktree.dockerCompose,
+        });
+        composePrepared = true;
+
+        executionRepoPath = worktreePath;
+        state.worktree = {
+          path: worktreePath,
+          slot: lease.slot,
+          composeProject: composeIdentity?.projectName ?? null,
+          portEnv: composeIdentity?.portEnv ?? {},
+          createdAt: new Date().toISOString(),
+          removedAt: null,
+          composeTornDownAt: null,
+        };
+
+        safeNotify(
+          onProgress,
+          {
+            type: "step_completed",
+            persona: "guild",
+            stage: "IMPLEMENTING",
+            step: "git_checkout",
+            label: `Created worktree ${state.branchName} (slot ${lease.slot})`,
+            durationMs: Date.now() - checkoutStart,
+          },
+          secretValues
+        );
+      } catch (err) {
+        safeNotify(
+          onProgress,
+          {
+            type: "step_failed",
+            persona: "guild",
+            stage: "IMPLEMENTING",
+            step: "git_checkout",
+            label: `Create worktree ${state.branchName}`,
+            summary: err?.message || String(err),
+            durationMs: Date.now() - checkoutStart,
+          },
+          secretValues
+        );
+        if (composePrepared) {
+          try {
+            cleanupComposeRuntimeDir(guildRoot, questId);
+          } catch {
+            // Best-effort rollback
+          }
+        }
+        if (worktreeCreated) {
+          await withRepoGitLock(guildRoot, repoSlug, () =>
+            removeWorktree(mainRepoPath, worktreePath, gitOpts)
+          ).catch(() => {});
+        }
+        if (leaseAcquired) {
+          await releaseWorktreeLease(guildRoot, repoSlug, questId).catch(() => {});
+        }
+        throw err;
+      }
+    } else {
+      acquireCheckoutLease(guildRoot, repoSlug, {
+        questId,
+        repoSlug,
+        branchName: state.branchName,
       });
-      baseSha = checkout.baseSha;
+
+      const checkoutStart = Date.now();
       safeNotify(
         onProgress,
         {
-          type: "step_completed",
+          type: "step_started",
           persona: "guild",
           stage: "IMPLEMENTING",
           step: "git_checkout",
-          label: `Checked out ${state.branchName}`,
-          durationMs: Date.now() - checkoutStart,
+          label: `Checking out ${state.branchName}`,
+          detail: state.baseBranch,
         },
         secretValues
       );
-    } catch (err) {
-      safeNotify(
-        onProgress,
-        {
-          type: "step_failed",
-          persona: "guild",
-          stage: "IMPLEMENTING",
-          step: "git_checkout",
-          label: `Checkout ${state.branchName}`,
-          summary: err?.message || String(err),
-          durationMs: Date.now() - checkoutStart,
-        },
-        secretValues
-      );
-      releaseCheckoutLease(guildRoot, repoSlug, questId);
-      throw err;
+      try {
+        const checkout = await checkoutFeatureBranch(mainRepoPath, state.baseBranch, state.branchName, {
+          ...gitOpts,
+          offline,
+        });
+        baseSha = checkout.baseSha;
+        safeNotify(
+          onProgress,
+          {
+            type: "step_completed",
+            persona: "guild",
+            stage: "IMPLEMENTING",
+            step: "git_checkout",
+            label: `Checked out ${state.branchName}`,
+            durationMs: Date.now() - checkoutStart,
+          },
+          secretValues
+        );
+      } catch (err) {
+        safeNotify(
+          onProgress,
+          {
+            type: "step_failed",
+            persona: "guild",
+            stage: "IMPLEMENTING",
+            step: "git_checkout",
+            label: `Checkout ${state.branchName}`,
+            summary: err?.message || String(err),
+            durationMs: Date.now() - checkoutStart,
+          },
+          secretValues
+        );
+        releaseCheckoutLease(guildRoot, repoSlug, questId);
+        throw err;
+      }
     }
 
     const { persistState, recordEvent } = makePersister(questDir, secretValues, signalContext);
@@ -3851,7 +4359,9 @@ export async function approveSpec({
       manifest,
       localConfig,
       effective,
-      repoPath,
+      repoPath: executionRepoPath,
+      mainRepoPath,
+      composeContext,
       secretValues,
       persistState,
       recordEvent,
@@ -3960,10 +4470,33 @@ async function handleAwaitingPrApproval({
   );
 
   // Terminal PR states take strict precedence over review status and head drift checks.
+  const mainRepoPath = repoPath;
+  const warningCb = onWarning ?? createVerbosePrinter(verbose, onVerboseLine);
+
   if (normalizedPrState === "MERGED") {
     state.state = "COMPLETED";
     state.interruptedState = null;
-    releaseCheckoutLease(guildRoot, repoSlug, questId);
+    if (state.checkoutMode === "worktree") {
+      if (state.worktree?.path && state.worktree.removedAt === null) {
+        await teardownQuestWorktree({
+          guildRoot,
+          mainRepoPath,
+          state,
+          effective,
+          gitOpts,
+          manualKeepWorktree: effective?.worktree?.cleanupOn === "manual",
+          onWarning: warningCb,
+        });
+      } else if (
+        effective?.worktree?.cleanupOn !== "manual" ||
+        effective?.worktree?.dockerCompose?.teardownOnCleanup !== false ||
+        !state.worktree?.composeProject
+      ) {
+        await releaseWorktreeLease(guildRoot, repoSlug, questId);
+      }
+    } else {
+      releaseCheckoutLease(guildRoot, repoSlug, questId);
+    }
     await persistState(state);
     await recordEvent({
       questId,
@@ -3990,7 +4523,27 @@ async function handleAwaitingPrApproval({
   if (normalizedPrState === "CLOSED") {
     state.state = "ABORTED";
     state.interruptedState = null;
-    releaseCheckoutLease(guildRoot, repoSlug, questId);
+    if (state.checkoutMode === "worktree") {
+      if (state.worktree?.path && state.worktree.removedAt === null) {
+        await teardownQuestWorktree({
+          guildRoot,
+          mainRepoPath,
+          state,
+          effective,
+          gitOpts,
+          manualKeepWorktree: effective?.worktree?.cleanupOn === "manual",
+          onWarning: warningCb,
+        });
+      } else if (
+        effective?.worktree?.cleanupOn !== "manual" ||
+        effective?.worktree?.dockerCompose?.teardownOnCleanup !== false ||
+        !state.worktree?.composeProject
+      ) {
+        await releaseWorktreeLease(guildRoot, repoSlug, questId);
+      }
+    } else {
+      releaseCheckoutLease(guildRoot, repoSlug, questId);
+    }
     await persistState(state);
     await recordEvent({
       questId,
@@ -4128,112 +4681,360 @@ async function handleAwaitingPrApproval({
     });
   }
 
-  // Gate 4: Checkout lease + clean tree + local branch integrity + atomic transition
-  acquireCheckoutLease(guildRoot, repoSlug, {
-    questId,
-    repoSlug,
-    branchName: state.branchName,
-  });
-
+  // Gate 4: Checkout lease / worktree re-attach + clean tree + local branch integrity + atomic transition
+  let executionRepoPath = mainRepoPath;
+  let composeContext = null;
   let feedbackMarkdown = "";
-  try {
-    await assertCleanWorkingTree(repoPath, gitOpts);
-    const localBranchSha = await getBranchHeadSha(repoPath, state.branchName, gitOpts);
-    if (!localBranchSha || localBranchSha !== expectedHeadSha) {
-      throw createCodeError(
-        `Local branch "${state.branchName}" is at ${localBranchSha ?? "missing"}, expected ${expectedHeadSha}. Refusing to mutate local checkout.`,
-        "LOCAL_HEAD_DRIFT",
-        { expectedHeadSha, localBranchSha }
+
+  if (state.checkoutMode === "worktree") {
+    const worktreePath =
+      state.worktree?.path ||
+      resolveQuestWorktreePath(
+        guildRoot,
+        effective,
+        repoSlug,
+        state.issueSnapshot.number,
+        questId
       );
-    }
+    const hadExistingWorktree = Boolean(state.worktree?.path && fs.existsSync(state.worktree.path));
+    const hadExistingLease = Boolean(readWorktreeLease(guildRoot, repoSlug, questId));
+    let createdFreshWorktree = false;
+    let acquiredFreshLease = false;
 
-    const currentBranch = await getCurrentBranch(repoPath, gitOpts);
-    if (currentBranch !== state.branchName) {
-      await switchBranch(repoPath, state.branchName, gitOpts);
-    }
+    try {
+      if (hadExistingWorktree) {
+        let lease = await acquireWorktreeLease(guildRoot, repoSlug, {
+          questId,
+          branchName: state.branchName,
+          worktreePath,
+          maxSlots: effective.worktree.maxSlots,
+        });
+        acquiredFreshLease = !hadExistingLease;
+        const composeIdentity = computeWorktreeComposeIdentity({
+          repoSlug,
+          issueNumber: state.issueSnapshot.number,
+          questId,
+          slot: lease.slot,
+          dockerComposeConfig: effective.worktree.dockerCompose,
+        });
+        if (composeIdentity) {
+          lease = await acquireWorktreeLease(guildRoot, repoSlug, {
+            questId,
+            branchName: state.branchName,
+            worktreePath,
+            composeProject: composeIdentity.projectName,
+            portEnv: composeIdentity.portEnv,
+            maxSlots: effective.worktree.maxSlots,
+            update: true,
+          });
+        }
 
-    const verifiedHeadSha = await getHeadSha(repoPath, gitOpts);
-    if (verifiedHeadSha !== expectedHeadSha) {
-      throw createCodeError(
-        `Checked-out HEAD on "${state.branchName}" is ${verifiedHeadSha}, expected ${expectedHeadSha}.`,
-        "LOCAL_HEAD_DRIFT",
-        { expectedHeadSha, localBranchSha: verifiedHeadSha }
-      );
-    }
+        await assertCleanWorkingTree(worktreePath, gitOpts);
+        const currentBranch = await getCurrentBranch(worktreePath, gitOpts);
+        if (currentBranch !== state.branchName) {
+          throw createCodeError(
+            `Worktree "${worktreePath}" is on branch "${currentBranch}", expected "${state.branchName}".`,
+            "LOCAL_HEAD_DRIFT",
+            { expectedHeadSha }
+          );
+        }
+        const verifiedHeadSha = await getHeadSha(worktreePath, gitOpts);
+        if (verifiedHeadSha !== expectedHeadSha) {
+          throw createCodeError(
+            `Worktree HEAD on "${state.branchName}" is ${verifiedHeadSha}, expected ${expectedHeadSha}.`,
+            "LOCAL_HEAD_DRIFT",
+            { expectedHeadSha, localBranchSha: verifiedHeadSha }
+          );
+        }
 
-    const nextReworkRound = (state.pr.reworkRound ?? 0) + 1;
-    const capturedAt = new Date().toISOString();
-    feedbackMarkdown = formatPrFeedbackMarkdown({
-      prNumber: state.pr.number,
-      prUrl: state.pr.url,
-      remoteHeadSha,
-      reworkRound: nextReworkRound,
-      reviews: selection.reviews,
-      inlineComments: selection.inlineComments,
-      capturedAt,
-      secretValues,
-    });
-    const feedbackArtifact = writeArtifact(questDir, "artifacts/pr-feedback.md", feedbackMarkdown);
+        state.worktree = {
+          path: worktreePath,
+          slot: lease.slot,
+          composeProject: composeIdentity?.projectName ?? null,
+          portEnv: composeIdentity?.portEnv ?? {},
+          createdAt: state.worktree?.createdAt ?? new Date().toISOString(),
+          removedAt: null,
+          composeTornDownAt: null,
+        };
+      } else {
+        let lease = null;
+        let composeIdentity = null;
+        await withRepoGitLock(guildRoot, repoSlug, async () => {
+          await pruneWorktrees(mainRepoPath, gitOpts);
+          const localBranchSha = await getBranchHeadSha(mainRepoPath, state.branchName, gitOpts);
+          if (!localBranchSha || localBranchSha !== expectedHeadSha) {
+            throw createCodeError(
+              `Local branch "${state.branchName}" is at ${localBranchSha ?? "missing"}, expected ${expectedHeadSha}. Refusing to re-attach worktree.`,
+              "LOCAL_HEAD_DRIFT",
+              { expectedHeadSha, localBranchSha }
+            );
+          }
+          const existingWt = await findWorktreeForBranch(mainRepoPath, state.branchName, gitOpts);
+          if (existingWt) {
+            throw createCodeError(
+              `Local branch "${state.branchName}" is already checked out at "${existingWt.path}". Refusing to mutate external checkout.`,
+              "LOCAL_HEAD_DRIFT",
+              { expectedHeadSha, localBranchSha }
+            );
+          }
 
-    if (!state.retryCounts || typeof state.retryCounts !== "object") {
-      state.retryCounts = {
-        spec: 0,
-        illusionist: 0,
-        gauntlet: 0,
-        paladin: 0,
-        prRework: 0,
-        artificerAttempts: 0,
-      };
-    }
-    state.publishing.prNumber = state.publishing.prNumber ?? state.pr.number;
-    state.publishing.prUrl = state.publishing.prUrl ?? state.pr.url;
-    state.lastCheckpointSha = expectedHeadSha;
-    state.publishing.squashBaseSha = expectedHeadSha;
-    state.publishing.expectedRemoteSha = expectedHeadSha;
-    state.publishing.squashedSha = null;
-    state.publishing.pushedSha = null;
-    state.retryCounts.prRework = (state.retryCounts.prRework ?? 0) + 1;
-    state.pr.reworkRound = nextReworkRound;
-    state.pr.reworkStartAttempt = state.retryCounts.artificerAttempts ?? 0;
-    state.pr.pendingReviewIds = [...selection.reviewIds];
-    state.pr.lastFeedbackSha256 = feedbackArtifact.sha256;
-    state.state = "IMPLEMENTING";
-    state.interruptedState = null;
+          lease = await acquireWorktreeLease(guildRoot, repoSlug, {
+            questId,
+            branchName: state.branchName,
+            worktreePath,
+            maxSlots: effective.worktree.maxSlots,
+          });
+          acquiredFreshLease = !hadExistingLease;
+          composeIdentity = computeWorktreeComposeIdentity({
+            repoSlug,
+            issueNumber: state.issueSnapshot.number,
+            questId,
+            slot: lease.slot,
+            dockerComposeConfig: effective.worktree.dockerCompose,
+          });
+          if (composeIdentity) {
+            lease = await acquireWorktreeLease(guildRoot, repoSlug, {
+              questId,
+              branchName: state.branchName,
+              worktreePath,
+              composeProject: composeIdentity.projectName,
+              portEnv: composeIdentity.portEnv,
+              maxSlots: effective.worktree.maxSlots,
+              update: true,
+            });
+          }
 
-    await persistState(state);
-    await recordEvent({
-      questId,
-      eventType: "pr_feedback_received",
-      fromState: "AWAITING_PR_APPROVAL",
-      toState: "IMPLEMENTING",
-      actor: "dm",
-      adapter: state.adapter ?? null,
-      status: "ok",
-      prNumber: state.pr.number,
-      prUrl: state.pr.url,
-      reworkRound: nextReworkRound,
-      gitShaBefore: expectedHeadSha,
-      gitShaAfter: expectedHeadSha,
-      summary: `PR #${state.pr.number} CHANGES_REQUESTED received (rework round #${nextReworkRound}, ${selection.reviews.length} review(s), ${selection.inlineComments.length} inline comment(s))`,
-      artifactRefs: [
-        {
-          name: "pr_feedback",
-          path: feedbackArtifact.path,
-          sha256: feedbackArtifact.sha256,
-        },
-      ],
-    });
-  } catch (err) {
-    releaseCheckoutLease(guildRoot, repoSlug, questId);
-    if (err?.code === "DIRTY_WORKING_TREE" || err?.code === "LOCAL_HEAD_DRIFT") {
-      return await escalateFromPrApproval({
-        code: "LOCAL_HEAD_DRIFT",
-        reason: err.message,
-        gitShaBefore: expectedHeadSha,
-        gitShaAfter: err.localBranchSha ?? null,
+          await createWorktree(mainRepoPath, worktreePath, state.branchName, {
+            ...gitOpts,
+            existingBranch: true,
+            branchName: state.branchName,
+          });
+          createdFreshWorktree = true;
+        });
+
+        const verifiedHeadSha = await getHeadSha(worktreePath, gitOpts);
+        if (verifiedHeadSha !== expectedHeadSha) {
+          throw createCodeError(
+            `Re-attached worktree HEAD on "${state.branchName}" is ${verifiedHeadSha}, expected ${expectedHeadSha}.`,
+            "LOCAL_HEAD_DRIFT",
+            { expectedHeadSha, localBranchSha: verifiedHeadSha }
+          );
+        }
+
+        state.worktree = {
+          path: worktreePath,
+          slot: lease.slot,
+          composeProject: composeIdentity?.projectName ?? null,
+          portEnv: composeIdentity?.portEnv ?? {},
+          createdAt: state.worktree?.createdAt ?? new Date().toISOString(),
+          removedAt: null,
+          composeTornDownAt: null,
+        };
+      }
+
+      composeContext = prepareWorktreeComposeContext({
+        guildRoot,
+        worktreePath,
+        questId,
+        repoSlug,
+        issueNumber: state.issueSnapshot.number,
+        slot: state.worktree.slot,
+        dockerComposeConfig: effective.worktree.dockerCompose,
       });
+      executionRepoPath = worktreePath;
+
+      const nextReworkRound = (state.pr.reworkRound ?? 0) + 1;
+      const capturedAt = new Date().toISOString();
+      feedbackMarkdown = formatPrFeedbackMarkdown({
+        prNumber: state.pr.number,
+        prUrl: state.pr.url,
+        remoteHeadSha,
+        reworkRound: nextReworkRound,
+        reviews: selection.reviews,
+        inlineComments: selection.inlineComments,
+        capturedAt,
+        secretValues,
+      });
+      const feedbackArtifact = writeArtifact(questDir, "artifacts/pr-feedback.md", feedbackMarkdown);
+
+      if (!state.retryCounts || typeof state.retryCounts !== "object") {
+        state.retryCounts = {
+          spec: 0,
+          illusionist: 0,
+          gauntlet: 0,
+          paladin: 0,
+          prRework: 0,
+          artificerAttempts: 0,
+        };
+      }
+      state.publishing.prNumber = state.publishing.prNumber ?? state.pr.number;
+      state.publishing.prUrl = state.publishing.prUrl ?? state.pr.url;
+      state.lastCheckpointSha = expectedHeadSha;
+      state.publishing.squashBaseSha = expectedHeadSha;
+      state.publishing.expectedRemoteSha = expectedHeadSha;
+      state.publishing.squashedSha = null;
+      state.publishing.pushedSha = null;
+      state.retryCounts.prRework = (state.retryCounts.prRework ?? 0) + 1;
+      state.pr.reworkRound = nextReworkRound;
+      state.pr.reworkStartAttempt = state.retryCounts.artificerAttempts ?? 0;
+      state.pr.pendingReviewIds = [...selection.reviewIds];
+      state.pr.lastFeedbackSha256 = feedbackArtifact.sha256;
+      state.state = "IMPLEMENTING";
+      state.interruptedState = null;
+
+      await persistState(state);
+      await recordEvent({
+        questId,
+        eventType: "pr_feedback_received",
+        fromState: "AWAITING_PR_APPROVAL",
+        toState: "IMPLEMENTING",
+        actor: "dm",
+        adapter: state.adapter ?? null,
+        status: "ok",
+        prNumber: state.pr.number,
+        prUrl: state.pr.url,
+        reworkRound: nextReworkRound,
+        gitShaBefore: expectedHeadSha,
+        gitShaAfter: expectedHeadSha,
+        summary: `PR #${state.pr.number} CHANGES_REQUESTED received (rework round #${nextReworkRound}, ${selection.reviews.length} review(s), ${selection.inlineComments.length} inline comment(s))`,
+        artifactRefs: [
+          {
+            name: "pr_feedback",
+            path: feedbackArtifact.path,
+            sha256: feedbackArtifact.sha256,
+          },
+        ],
+      });
+    } catch (err) {
+      if (createdFreshWorktree) {
+        try {
+          cleanupComposeRuntimeDir(guildRoot, questId);
+        } catch {
+          // Best-effort cleanup
+        }
+        await withRepoGitLock(guildRoot, repoSlug, () =>
+          removeWorktree(mainRepoPath, worktreePath, gitOpts)
+        ).catch(() => {});
+      }
+      if (acquiredFreshLease) {
+        await releaseWorktreeLease(guildRoot, repoSlug, questId).catch(() => {});
+      }
+      if (err?.code === "DIRTY_WORKING_TREE" || err?.code === "LOCAL_HEAD_DRIFT") {
+        return await escalateFromPrApproval({
+          code: "LOCAL_HEAD_DRIFT",
+          reason: err.message,
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: err.localBranchSha ?? null,
+        });
+      }
+      throw err;
     }
-    throw err;
+  } else {
+    acquireCheckoutLease(guildRoot, repoSlug, {
+      questId,
+      repoSlug,
+      branchName: state.branchName,
+    });
+
+    try {
+      await assertCleanWorkingTree(mainRepoPath, gitOpts);
+      const localBranchSha = await getBranchHeadSha(mainRepoPath, state.branchName, gitOpts);
+      if (!localBranchSha || localBranchSha !== expectedHeadSha) {
+        throw createCodeError(
+          `Local branch "${state.branchName}" is at ${localBranchSha ?? "missing"}, expected ${expectedHeadSha}. Refusing to mutate local checkout.`,
+          "LOCAL_HEAD_DRIFT",
+          { expectedHeadSha, localBranchSha }
+        );
+      }
+
+      const currentBranch = await getCurrentBranch(mainRepoPath, gitOpts);
+      if (currentBranch !== state.branchName) {
+        await switchBranch(mainRepoPath, state.branchName, gitOpts);
+      }
+
+      const verifiedHeadSha = await getHeadSha(mainRepoPath, gitOpts);
+      if (verifiedHeadSha !== expectedHeadSha) {
+        throw createCodeError(
+          `Checked-out HEAD on "${state.branchName}" is ${verifiedHeadSha}, expected ${expectedHeadSha}.`,
+          "LOCAL_HEAD_DRIFT",
+          { expectedHeadSha, localBranchSha: verifiedHeadSha }
+        );
+      }
+
+      const nextReworkRound = (state.pr.reworkRound ?? 0) + 1;
+      const capturedAt = new Date().toISOString();
+      feedbackMarkdown = formatPrFeedbackMarkdown({
+        prNumber: state.pr.number,
+        prUrl: state.pr.url,
+        remoteHeadSha,
+        reworkRound: nextReworkRound,
+        reviews: selection.reviews,
+        inlineComments: selection.inlineComments,
+        capturedAt,
+        secretValues,
+      });
+      const feedbackArtifact = writeArtifact(questDir, "artifacts/pr-feedback.md", feedbackMarkdown);
+
+      if (!state.retryCounts || typeof state.retryCounts !== "object") {
+        state.retryCounts = {
+          spec: 0,
+          illusionist: 0,
+          gauntlet: 0,
+          paladin: 0,
+          prRework: 0,
+          artificerAttempts: 0,
+        };
+      }
+      state.publishing.prNumber = state.publishing.prNumber ?? state.pr.number;
+      state.publishing.prUrl = state.publishing.prUrl ?? state.pr.url;
+      state.lastCheckpointSha = expectedHeadSha;
+      state.publishing.squashBaseSha = expectedHeadSha;
+      state.publishing.expectedRemoteSha = expectedHeadSha;
+      state.publishing.squashedSha = null;
+      state.publishing.pushedSha = null;
+      state.retryCounts.prRework = (state.retryCounts.prRework ?? 0) + 1;
+      state.pr.reworkRound = nextReworkRound;
+      state.pr.reworkStartAttempt = state.retryCounts.artificerAttempts ?? 0;
+      state.pr.pendingReviewIds = [...selection.reviewIds];
+      state.pr.lastFeedbackSha256 = feedbackArtifact.sha256;
+      state.state = "IMPLEMENTING";
+      state.interruptedState = null;
+
+      await persistState(state);
+      await recordEvent({
+        questId,
+        eventType: "pr_feedback_received",
+        fromState: "AWAITING_PR_APPROVAL",
+        toState: "IMPLEMENTING",
+        actor: "dm",
+        adapter: state.adapter ?? null,
+        status: "ok",
+        prNumber: state.pr.number,
+        prUrl: state.pr.url,
+        reworkRound: nextReworkRound,
+        gitShaBefore: expectedHeadSha,
+        gitShaAfter: expectedHeadSha,
+        summary: `PR #${state.pr.number} CHANGES_REQUESTED received (rework round #${nextReworkRound}, ${selection.reviews.length} review(s), ${selection.inlineComments.length} inline comment(s))`,
+        artifactRefs: [
+          {
+            name: "pr_feedback",
+            path: feedbackArtifact.path,
+            sha256: feedbackArtifact.sha256,
+          },
+        ],
+      });
+    } catch (err) {
+      releaseCheckoutLease(guildRoot, repoSlug, questId);
+      if (err?.code === "DIRTY_WORKING_TREE" || err?.code === "LOCAL_HEAD_DRIFT") {
+        return await escalateFromPrApproval({
+          code: "LOCAL_HEAD_DRIFT",
+          reason: err.message,
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: err.localBranchSha ?? null,
+        });
+      }
+      throw err;
+    }
   }
 
   const invokeAdapter = createRateLimitedRunner({
@@ -4264,7 +5065,9 @@ async function handleAwaitingPrApproval({
     manifest,
     localConfig,
     effective,
-    repoPath,
+    repoPath: executionRepoPath,
+    mainRepoPath,
+    composeContext,
     secretValues,
     persistState,
     recordEvent,
@@ -4349,10 +5152,18 @@ export async function resumeQuest({
       lenses: state.lenses,
     },
   });
-  const repoPath = repoPathOverride ?? resolved.repoPath;
+  const mainRepoPath = repoPathOverride ?? resolved.repoPath;
   const { manifest, localConfig, effective } = resolved;
+  const checkoutMode = state.checkoutMode === "worktree" ? "worktree" : "in_place";
 
-  const procLock = await acquireProcessLock(guildRoot, repoSlug, canonicalizePath(repoPath), questId);
+  const procLock = await acquireQuestLock(
+    guildRoot,
+    repoSlug,
+    canonicalizePath(mainRepoPath),
+    questId,
+    questDir,
+    checkoutMode
+  );
   if (signalContext) {
     signalContext.releaseLock = procLock.release;
   }
@@ -4368,7 +5179,7 @@ export async function resumeQuest({
     };
     const gh = getGithubApi({ github });
     const ghOpts = {
-      cwd: repoPath,
+      cwd: mainRepoPath,
       secretValues,
       ...(ghExec ? { exec: ghExec } : {}),
     };
@@ -4409,7 +5220,7 @@ export async function resumeQuest({
         questDir,
         questId,
         repoSlug,
-        repoPath,
+        repoPath: mainRepoPath,
         state,
         manifest,
         localConfig,
@@ -4556,7 +5367,7 @@ export async function resumeQuest({
         questDir,
         questId,
         repoSlug,
-        repoPath,
+        repoPath: mainRepoPath,
         state,
         manifest,
         localConfig,
@@ -4589,126 +5400,313 @@ export async function resumeQuest({
     );
 
     if (resumeTarget === "ANALYZING") {
-      await assertCleanWorkingTree(repoPath, gitOpts);
-      const packStart = Date.now();
-      safeNotify(
-        onProgress,
+      return await withAnalyzeWorktree(
         {
-          type: "step_started",
-          persona: "guild",
-          stage: "ANALYZING",
-          step: "context_pack",
-          label: "Refreshing repository context",
-          detail: repoSlug,
+          guildRoot,
+          repoSlug,
+          mainRepoPath,
+          baseBranch: state.baseBranch,
+          questId,
+          checkoutMode,
+          requireCleanInPlace: true,
+          gitOpts,
+          signalContext,
         },
-        secretValues
-      );
-      await ensureFreshContextPack(questDir, repoPath, manifest, state.issueSnapshot, secretValues);
-      safeNotify(
-        onProgress,
-        {
-          type: "step_completed",
-          persona: "guild",
-          stage: "ANALYZING",
-          step: "context_pack",
-          label: "Refreshed repository context",
-          durationMs: Date.now() - packStart,
-        },
-        secretValues
-      );
-      const revKey = String(state.specRevision);
-      const mode =
-        state.substeps?.[revKey]?.mode || (state.specRevision > 1 ? "revise" : "initial");
-      const runIllusionist =
-        state.substeps?.[revKey]?.runIllusionist ?? Boolean(state.illusionistEnabled);
+        async (analyzeRepoPath) => {
+          const packStart = Date.now();
+          safeNotify(
+            onProgress,
+            {
+              type: "step_started",
+              persona: "guild",
+              stage: "ANALYZING",
+              step: "context_pack",
+              label: "Refreshing repository context",
+              detail: repoSlug,
+            },
+            secretValues
+          );
+          await ensureFreshContextPack(
+            questDir,
+            analyzeRepoPath,
+            manifest,
+            state.issueSnapshot,
+            secretValues
+          );
+          safeNotify(
+            onProgress,
+            {
+              type: "step_completed",
+              persona: "guild",
+              stage: "ANALYZING",
+              step: "context_pack",
+              label: "Refreshed repository context",
+              durationMs: Date.now() - packStart,
+            },
+            secretValues
+          );
+          const revKey = String(state.specRevision);
+          const mode =
+            state.substeps?.[revKey]?.mode || (state.specRevision > 1 ? "revise" : "initial");
+          const runIllusionist =
+            state.substeps?.[revKey]?.runIllusionist ?? Boolean(state.illusionistEnabled);
 
-      return await runAnalyzingAndHandleOutcome({
-        guildRoot,
-        questDir,
-        state,
-        manifest,
-        localConfig,
-        effective,
-        repoPath,
-        mode,
-        runIllusionist,
-        secretValues,
-        persistState,
-        recordEvent,
-        gitOpts,
-        gh,
-        ghOpts,
-        commentsEnabled,
-        sleepFn,
-        verbose,
-        onVerboseLine,
-        onProgress,
-        onWarning,
-        signalContext,
-      });
+          return await runAnalyzingAndHandleOutcome({
+            guildRoot,
+            questDir,
+            state,
+            manifest,
+            localConfig,
+            effective,
+            repoPath: analyzeRepoPath,
+            mainRepoPath,
+            mode,
+            runIllusionist,
+            secretValues,
+            persistState,
+            recordEvent,
+            gitOpts,
+            gh,
+            ghOpts,
+            commentsEnabled,
+            sleepFn,
+            verbose,
+            onVerboseLine,
+            onProgress,
+            onWarning,
+            signalContext,
+          });
+        }
+      );
     }
 
     if (resumeTarget === "DESIGNING") {
-      await assertCleanWorkingTree(repoPath, gitOpts);
-      const packStart = Date.now();
-      safeNotify(
-        onProgress,
+      return await withAnalyzeWorktree(
         {
-          type: "step_started",
-          persona: "guild",
-          stage: "DESIGNING",
-          step: "context_pack",
-          label: "Refreshing repository context",
-          detail: repoSlug,
+          guildRoot,
+          repoSlug,
+          mainRepoPath,
+          baseBranch: state.baseBranch,
+          questId,
+          checkoutMode,
+          requireCleanInPlace: true,
+          gitOpts,
+          signalContext,
         },
-        secretValues
+        async (analyzeRepoPath) => {
+          const packStart = Date.now();
+          safeNotify(
+            onProgress,
+            {
+              type: "step_started",
+              persona: "guild",
+              stage: "DESIGNING",
+              step: "context_pack",
+              label: "Refreshing repository context",
+              detail: repoSlug,
+            },
+            secretValues
+          );
+          await ensureFreshContextPack(
+            questDir,
+            analyzeRepoPath,
+            manifest,
+            state.issueSnapshot,
+            secretValues
+          );
+          safeNotify(
+            onProgress,
+            {
+              type: "step_completed",
+              persona: "guild",
+              stage: "DESIGNING",
+              step: "context_pack",
+              label: "Refreshed repository context",
+              durationMs: Date.now() - packStart,
+            },
+            secretValues
+          );
+          return await runDesigningAndHandleOutcome({
+            guildRoot,
+            questDir,
+            state,
+            manifest,
+            localConfig,
+            effective,
+            repoPath: analyzeRepoPath,
+            mainRepoPath,
+            secretValues,
+            persistState,
+            recordEvent,
+            gitOpts,
+            gh,
+            ghOpts,
+            commentsEnabled,
+            sleepFn,
+            verbose,
+            onVerboseLine,
+            onProgress,
+            onWarning,
+            signalContext,
+          });
+        }
       );
-      await ensureFreshContextPack(questDir, repoPath, manifest, state.issueSnapshot, secretValues);
-      safeNotify(
-        onProgress,
-        {
-          type: "step_completed",
-          persona: "guild",
-          stage: "DESIGNING",
-          step: "context_pack",
-          label: "Refreshed repository context",
-          durationMs: Date.now() - packStart,
-        },
-        secretValues
-      );
-      return await runDesigningAndHandleOutcome({
-        guildRoot,
-        questDir,
-        state,
-        manifest,
-        localConfig,
-        effective,
-        repoPath,
-        secretValues,
-        persistState,
-        recordEvent,
-        gitOpts,
-        gh,
-        ghOpts,
-        commentsEnabled,
-        sleepFn,
-        verbose,
-        onVerboseLine,
-        onProgress,
-        onWarning,
-        signalContext,
-      });
     }
 
-    acquireCheckoutLease(guildRoot, repoSlug, {
-      questId,
-      repoSlug,
-      branchName: state.branchName,
-    });
+    let executionRepoPath = mainRepoPath;
+    let composeContext = null;
 
-    await cleanupQuestWorktrees(guildRoot, repoPath, questId, gitOpts);
+    if (checkoutMode === "worktree") {
+      await cleanupQuestWorktrees(guildRoot, mainRepoPath, questId, gitOpts, {
+        excludePaths: [state.worktree?.path].filter(Boolean),
+        repoSlug,
+      });
 
-    const currentBranch = await getCurrentBranch(repoPath, gitOpts);
+      const worktreePath =
+        state.worktree?.path ||
+        resolveQuestWorktreePath(
+          guildRoot,
+          effective,
+          repoSlug,
+          state.issueSnapshot.number,
+          questId
+        );
+
+      if (!fs.existsSync(worktreePath)) {
+        let lease = null;
+        let composeIdentity = null;
+        await withRepoGitLock(guildRoot, repoSlug, async () => {
+          await pruneWorktrees(mainRepoPath, gitOpts);
+          const otherWt = await findWorktreeForBranch(mainRepoPath, state.branchName, gitOpts);
+          if (otherWt) {
+            throw createCodeError(
+              `Cannot resume ${resumeTarget}: branch "${state.branchName}" is already checked out at "${otherWt.path}".`,
+              "BRANCH_CHECKED_OUT_ELSEWHERE",
+              { branchName: state.branchName, existingWorktreePath: otherWt.path }
+            );
+          }
+
+          const branchSha = await getBranchHeadSha(mainRepoPath, state.branchName, gitOpts);
+          const expectedSha = state.publishing?.squashedSha || state.lastCheckpointSha;
+          if (!branchSha || (expectedSha && branchSha !== expectedSha)) {
+            throw createCodeError(
+              `Cannot resume ${resumeTarget}: worktree "${worktreePath}" is missing and branch "${state.branchName}" is at ${branchSha ?? "missing"} (expected ${expectedSha ?? "unknown"}).`,
+              "WORKTREE_MISSING",
+              { worktreePath, branchName: state.branchName, expectedSha, actualSha: branchSha }
+            );
+          }
+
+          lease = await acquireWorktreeLease(guildRoot, repoSlug, {
+            questId,
+            branchName: state.branchName,
+            worktreePath,
+            maxSlots: effective.worktree.maxSlots,
+          });
+          composeIdentity = computeWorktreeComposeIdentity({
+            repoSlug,
+            issueNumber: state.issueSnapshot.number,
+            questId,
+            slot: lease.slot,
+            dockerComposeConfig: effective.worktree.dockerCompose,
+          });
+          if (composeIdentity) {
+            lease = await acquireWorktreeLease(guildRoot, repoSlug, {
+              questId,
+              branchName: state.branchName,
+              worktreePath,
+              composeProject: composeIdentity.projectName,
+              portEnv: composeIdentity.portEnv,
+              maxSlots: effective.worktree.maxSlots,
+              update: true,
+            });
+          }
+
+          await createWorktree(mainRepoPath, worktreePath, state.branchName, {
+            ...gitOpts,
+            existingBranch: true,
+            branchName: state.branchName,
+          });
+        });
+
+        state.worktree = {
+          path: worktreePath,
+          slot: lease.slot,
+          composeProject: composeIdentity?.projectName ?? null,
+          portEnv: composeIdentity?.portEnv ?? {},
+          createdAt: state.worktree?.createdAt ?? new Date().toISOString(),
+          removedAt: null,
+          composeTornDownAt: null,
+        };
+        await persistState(state);
+      } else {
+        let lease = await acquireWorktreeLease(guildRoot, repoSlug, {
+          questId,
+          branchName: state.branchName,
+          worktreePath,
+          maxSlots: effective.worktree.maxSlots,
+        });
+        const composeIdentity = computeWorktreeComposeIdentity({
+          repoSlug,
+          issueNumber: state.issueSnapshot.number,
+          questId,
+          slot: lease.slot,
+          dockerComposeConfig: effective.worktree.dockerCompose,
+        });
+        if (composeIdentity) {
+          lease = await acquireWorktreeLease(guildRoot, repoSlug, {
+            questId,
+            branchName: state.branchName,
+            worktreePath,
+            composeProject: composeIdentity.projectName,
+            portEnv: composeIdentity.portEnv,
+            maxSlots: effective.worktree.maxSlots,
+            update: true,
+          });
+        }
+        const nextComposeProject = composeIdentity?.projectName ?? null;
+        const nextPortEnv = composeIdentity?.portEnv ?? {};
+        const worktreeMetaChanged =
+          !state.worktree ||
+          state.worktree.path !== worktreePath ||
+          state.worktree.slot !== lease.slot ||
+          state.worktree.composeProject !== nextComposeProject ||
+          JSON.stringify(state.worktree.portEnv ?? {}) !== JSON.stringify(nextPortEnv) ||
+          state.worktree.removedAt !== null;
+        if (worktreeMetaChanged) {
+          state.worktree = {
+            path: worktreePath,
+            slot: lease.slot,
+            composeProject: nextComposeProject,
+            portEnv: nextPortEnv,
+            createdAt: state.worktree?.createdAt ?? new Date().toISOString(),
+            removedAt: null,
+            composeTornDownAt: null,
+          };
+          await persistState(state);
+        }
+      }
+
+      composeContext = prepareWorktreeComposeContext({
+        guildRoot,
+        worktreePath,
+        questId,
+        repoSlug,
+        issueNumber: state.issueSnapshot.number,
+        slot: state.worktree.slot,
+        dockerComposeConfig: effective.worktree.dockerCompose,
+      });
+      executionRepoPath = worktreePath;
+    } else {
+      acquireCheckoutLease(guildRoot, repoSlug, {
+        questId,
+        repoSlug,
+        branchName: state.branchName,
+      });
+
+      await cleanupQuestWorktrees(guildRoot, mainRepoPath, questId, gitOpts);
+    }
+
+    const currentBranch = await getCurrentBranch(executionRepoPath, gitOpts);
     if (currentBranch !== state.branchName) {
       throw createCodeError(
         `Cannot resume ${resumeTarget}: expected branch "${state.branchName}", found "${currentBranch}".`,
@@ -4723,7 +5721,7 @@ export async function resumeQuest({
         (state.publishing.prNumber || state.pr?.number) && state.publishing.squashBaseSha
       );
       const squashParentSha = state.publishing.squashBaseSha || state.baseSha;
-      let headSha = await getHeadSha(repoPath, gitOpts);
+      let headSha = await getHeadSha(executionRepoPath, gitOpts);
       let rollbackTarget = state.publishing.squashedSha || state.lastCheckpointSha;
 
       if (state.publishing.squashedSha) {
@@ -4736,7 +5734,7 @@ export async function resumeQuest({
       } else if (headSha !== state.lastCheckpointSha) {
         if (!isPrRework) {
           const adoptedHookSha = await adoptUnpersistedHandoffCommitIfPresent({
-            repoPath,
+            repoPath: executionRepoPath,
             questDir,
             state,
             gitOpts,
@@ -4751,7 +5749,7 @@ export async function resumeQuest({
 
         if (headSha !== state.lastCheckpointSha) {
           const adopted = await detectUnpersistedSquash(
-            repoPath,
+            executionRepoPath,
             squashParentSha,
             state.lastCheckpointSha,
             gitOpts
@@ -4782,18 +5780,18 @@ export async function resumeQuest({
       }
 
       try {
-        await assertCleanWorkingTree(repoPath, gitOpts);
+        await assertCleanWorkingTree(executionRepoPath, gitOpts);
       } catch (err) {
         if (err?.code === "DIRTY_WORKING_TREE") {
           const archiveDir = path.join(questDir, "artifacts", `aborted-PR_PUBLISHING-crash-${Date.now()}`);
-          const preIgnored = await snapshotIgnoredFiles(repoPath, gitOpts);
-          await archiveAndRollback(repoPath, rollbackTarget, archiveDir, preIgnored, gitOpts);
+          const preIgnored = await snapshotIgnoredFiles(executionRepoPath, gitOpts);
+          await archiveAndRollback(executionRepoPath, rollbackTarget, archiveDir, preIgnored, gitOpts);
         } else {
           throw err;
         }
       }
     } else {
-      const headSha = await getHeadSha(repoPath, gitOpts);
+      const headSha = await getHeadSha(executionRepoPath, gitOpts);
       if (headSha !== state.lastCheckpointSha) {
         let adoptedWaveSha = null;
         if (resumeTarget === "IMPLEMENTING" && Number.isInteger(state.artificer?.activeAttempt)) {
@@ -4812,7 +5810,7 @@ export async function resumeQuest({
           }
 
           adoptedWaveSha = await detectUnpersistedWaveCheckpoint(
-            repoPath,
+            executionRepoPath,
             state.lastCheckpointSha,
             activeAttempt,
             nextWaveIndex,
@@ -4842,9 +5840,14 @@ export async function resumeQuest({
 
             const wavePatchRel = `artifacts/attempt-${activeAttempt}-wave-${nextWaveIndex}.patch`;
             const wavePatchAbs = path.join(questDir, wavePatchRel);
-            await writeRangePatch(repoPath, prevSha, adoptedWaveSha, wavePatchAbs, gitOpts);
+            await writeRangePatch(executionRepoPath, prevSha, adoptedWaveSha, wavePatchAbs, gitOpts);
             const wavePatchSha256 = computeSha256(wavePatchAbs);
-            const filesChanged = await listChangedFiles(repoPath, prevSha, adoptedWaveSha, gitOpts);
+            const filesChanged = await listChangedFiles(
+              executionRepoPath,
+              prevSha,
+              adoptedWaveSha,
+              gitOpts
+            );
 
             state.lastCheckpointSha = adoptedWaveSha;
             if (!state.artificer.waves || typeof state.artificer.waves !== "object") {
@@ -4901,12 +5904,12 @@ export async function resumeQuest({
         }
       }
       try {
-        await assertCleanWorkingTree(repoPath, gitOpts);
+        await assertCleanWorkingTree(executionRepoPath, gitOpts);
       } catch (err) {
         if (err?.code === "DIRTY_WORKING_TREE") {
           const archiveDir = path.join(questDir, "artifacts", `aborted-${resumeTarget}-crash-${Date.now()}`);
-          const preIgnored = await snapshotIgnoredFiles(repoPath, gitOpts);
-          await archiveAndRollback(repoPath, state.lastCheckpointSha, archiveDir, preIgnored, gitOpts);
+          const preIgnored = await snapshotIgnoredFiles(executionRepoPath, gitOpts);
+          await archiveAndRollback(executionRepoPath, state.lastCheckpointSha, archiveDir, preIgnored, gitOpts);
         } else {
           throw err;
         }
@@ -4941,7 +5944,9 @@ export async function resumeQuest({
       manifest,
       localConfig,
       effective,
-      repoPath,
+      repoPath: executionRepoPath,
+      mainRepoPath,
+      composeContext,
       secretValues,
       persistState,
       recordEvent,
@@ -4994,10 +5999,18 @@ export async function abortQuest({
       lenses: state.lenses,
     },
   });
-  const repoPath = repoPathOverride ?? resolved.repoPath;
+  const mainRepoPath = repoPathOverride ?? resolved.repoPath;
   const { effective } = resolved;
+  const checkoutMode = state.checkoutMode === "worktree" ? "worktree" : "in_place";
 
-  const procLock = await acquireProcessLock(guildRoot, repoSlug, canonicalizePath(repoPath), questId);
+  const procLock = await acquireQuestLock(
+    guildRoot,
+    repoSlug,
+    canonicalizePath(mainRepoPath),
+    questId,
+    questDir,
+    checkoutMode
+  );
   if (signalContext) {
     signalContext.releaseLock = procLock.release;
   }
@@ -5024,7 +6037,6 @@ export async function abortQuest({
     };
     const { persistState, recordEvent } = makePersister(questDir, secretValues, signalContext);
 
-    const activeCheckout = readCheckoutLease(guildRoot, repoSlug);
     const skipGitStates = new Set([
       "INIT",
       "ANALYZING",
@@ -5035,40 +6047,94 @@ export async function abortQuest({
 
     let gitShaAfter = state.lastCheckpointSha || state.baseSha || null;
 
-    if (repoPath && fs.existsSync(repoPath)) {
-      await cleanupQuestWorktrees(guildRoot, repoPath, questId, gitOpts);
-    }
+    if (checkoutMode === "worktree") {
+      if (mainRepoPath && fs.existsSync(mainRepoPath)) {
+        await cleanupQuestWorktrees(guildRoot, mainRepoPath, questId, gitOpts, {
+          excludePaths: [state.worktree?.path].filter(Boolean),
+          repoSlug,
+        });
+      }
 
-    if (!skipGitStates.has(prevState) && activeCheckout?.questId === questId) {
-      const hasPushedPrCommit = Boolean(
-        state.publishing?.squashBaseSha ||
-          state.pr?.headSha ||
-          (state.pr?.number && state.publishing?.pushedSha)
-      );
-      const safeToBaseSha = hasPushedPrCommit
-        ? (state.publishing?.squashBaseSha ||
+      const wtPath = state.worktree?.path;
+      if (!skipGitStates.has(prevState) && wtPath && fs.existsSync(wtPath)) {
+        const hasPushedPrCommit = Boolean(
+          state.publishing?.squashBaseSha ||
             state.pr?.headSha ||
-            state.publishing?.pushedSha ||
-            state.lastCheckpointSha ||
-            state.baseSha)
-        : (state.baseSha || state.lastCheckpointSha);
-      const targetSha = toBase
-        ? safeToBaseSha
-        : (state.lastCheckpointSha || state.baseSha);
-      if (targetSha) {
-        const archiveDir = path.join(questDir, "artifacts", `aborted-${prevState}-${Date.now()}`);
-        const preIgnored = await snapshotIgnoredFiles(repoPath, gitOpts);
-        await archiveAndRollback(repoPath, targetSha, archiveDir, preIgnored, gitOpts);
-        gitShaAfter = targetSha;
+            (state.pr?.number && state.publishing?.pushedSha)
+        );
+        const safeToBaseSha = hasPushedPrCommit
+          ? (state.publishing?.squashBaseSha ||
+              state.pr?.headSha ||
+              state.publishing?.pushedSha ||
+              state.lastCheckpointSha ||
+              state.baseSha)
+          : (state.baseSha || state.lastCheckpointSha);
+        const targetSha = toBase
+          ? safeToBaseSha
+          : (state.lastCheckpointSha || state.baseSha);
+        if (targetSha) {
+          const archiveDir = path.join(questDir, "artifacts", `aborted-${prevState}-${Date.now()}`);
+          const preIgnored = await snapshotIgnoredFiles(wtPath, gitOpts);
+          await archiveAndRollback(wtPath, targetSha, archiveDir, preIgnored, gitOpts);
+          gitShaAfter = targetSha;
+        }
       }
-      if (toBase && state.baseBranch) {
-        const switched = await switchBranch(repoPath, state.baseBranch, gitOpts);
-        gitShaAfter = switched.headSha;
-      }
-    }
 
-    if (activeCheckout?.questId === questId) {
-      releaseCheckoutLease(guildRoot, repoSlug, questId);
+      if (state.worktree?.path && state.worktree.removedAt === null) {
+        await teardownQuestWorktree({
+          guildRoot,
+          mainRepoPath,
+          state,
+          effective,
+          gitOpts,
+          manualKeepWorktree: effective?.worktree?.cleanupOn === "manual",
+          onWarning: verboseCb,
+        });
+      } else if (
+        effective?.worktree?.cleanupOn !== "manual" ||
+        effective?.worktree?.dockerCompose?.teardownOnCleanup !== false ||
+        !state.worktree?.composeProject
+      ) {
+        await releaseWorktreeLease(guildRoot, repoSlug, questId);
+      }
+    } else {
+      const activeCheckout = readCheckoutLease(guildRoot, repoSlug);
+
+      if (mainRepoPath && fs.existsSync(mainRepoPath)) {
+        await cleanupQuestWorktrees(guildRoot, mainRepoPath, questId, gitOpts);
+      }
+
+      if (!skipGitStates.has(prevState) && activeCheckout?.questId === questId) {
+        const hasPushedPrCommit = Boolean(
+          state.publishing?.squashBaseSha ||
+            state.pr?.headSha ||
+            (state.pr?.number && state.publishing?.pushedSha)
+        );
+        const safeToBaseSha = hasPushedPrCommit
+          ? (state.publishing?.squashBaseSha ||
+              state.pr?.headSha ||
+              state.publishing?.pushedSha ||
+              state.lastCheckpointSha ||
+              state.baseSha)
+          : (state.baseSha || state.lastCheckpointSha);
+        const targetSha = toBase
+          ? safeToBaseSha
+          : (state.lastCheckpointSha || state.baseSha);
+        if (targetSha) {
+          const archiveDir = path.join(questDir, "artifacts", `aborted-${prevState}-${Date.now()}`);
+          const preIgnored = await snapshotIgnoredFiles(mainRepoPath, gitOpts);
+          await archiveAndRollback(mainRepoPath, targetSha, archiveDir, preIgnored, gitOpts);
+          gitShaAfter = targetSha;
+        }
+        if (toBase && state.baseBranch) {
+          const switched = await switchBranch(mainRepoPath, state.baseBranch, gitOpts);
+          gitShaAfter = switched.headSha;
+        }
+      }
+
+      if (activeCheckout?.questId === questId) {
+        releaseCheckoutLease(guildRoot, repoSlug, questId);
+      }
     }
 
     state.state = "ABORTED";

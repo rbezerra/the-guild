@@ -957,3 +957,153 @@ test("runPreflight and runGauntlet classify timedOut and failureKind accurately 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("runGauntlet and runPreflight apply composeContext startupCmd, -p/-f args, and secret redaction", async () => {
+  const tmpDir = makeTempDir("guild-gauntlet-compose-");
+  try {
+    const executed = [];
+    const progressEvents = [];
+    const logFile = path.join(tmpDir, "logs", "gauntlet-compose.log");
+    const reportOutPath = path.join(tmpDir, "artifacts", "gauntlet-report-1.json");
+    const composeSecret = "super-secret-compose-db-pass-9999";
+
+    const composeContext = {
+      projectName: "demo-q2",
+      composeFiles: ["/wt/docker-compose.yml", "/runtime/compose/abcd1234/docker-compose.guild.override.yml"],
+      env: {
+        COMPOSE_PROJECT_NAME: "demo-q2",
+        DATABASE_PASSWORD: composeSecret,
+        POSTGRES_PORT: "5632",
+      },
+      startupCmd: ["docker", "compose", "up", "-d", "db"],
+    };
+
+    const report = await runGauntlet({
+      manifest: {
+        timeoutsSec: { gauntlet: 30 },
+        gauntlet: {
+          preflightCmd: ["docker", "compose", "exec", "-T", "db", "pg_isready"],
+          commands: [
+            {
+              name: "test",
+              cmd: ["docker", "compose", "run", "--rm", "api", "npm", "test"],
+              required: true,
+            },
+          ],
+        },
+      },
+      repoPath: tmpDir,
+      questId: "demo-issue-6-20261222-120000-abcd",
+      attempt: 1,
+      logFile,
+      reportOutPath,
+      composeContext,
+      onProgress: (ev) => progressEvents.push(ev),
+      exec: async ({ command, args, env }) => {
+        executed.push({ command, args, env });
+        return {
+          exitCode: 0,
+          durationMs: 12,
+          timedOut: false,
+          stdoutText: `ok secret=${composeSecret}`,
+          stderrText: "",
+        };
+      },
+    });
+
+    assert.equal(report.verdict, "PASS");
+    assert.equal(executed.length, 3);
+
+    // 1) startupCmd runs first with -p and -f injected
+    assert.equal(executed[0].command, "docker");
+    assert.deepEqual(executed[0].args, [
+      "compose",
+      "-p",
+      "demo-q2",
+      "-f",
+      "/wt/docker-compose.yml",
+      "-f",
+      "/runtime/compose/abcd1234/docker-compose.guild.override.yml",
+      "up",
+      "-d",
+      "db",
+    ]);
+    assert.equal(executed[0].env.POSTGRES_PORT, "5632");
+
+    // 2) preflightCmd gets -p and -f
+    assert.deepEqual(executed[1].args, [
+      "compose",
+      "-p",
+      "demo-q2",
+      "-f",
+      "/wt/docker-compose.yml",
+      "-f",
+      "/runtime/compose/abcd1234/docker-compose.guild.override.yml",
+      "exec",
+      "-T",
+      "db",
+      "pg_isready",
+    ]);
+
+    // 3) docker compose run preserves --label after run AND has -p/-f before run
+    assert.deepEqual(executed[2].args, [
+      "compose",
+      "-p",
+      "demo-q2",
+      "-f",
+      "/wt/docker-compose.yml",
+      "-f",
+      "/runtime/compose/abcd1234/docker-compose.guild.override.yml",
+      "run",
+      "--label",
+      "guild.quest=demo-issue-6-20261222-120000-abcd",
+      "--rm",
+      "api",
+      "npm",
+      "test",
+    ]);
+
+    // Progress step emitted for startup
+    assert.ok(progressEvents.some((e) => e.type === "step_started" && e.step === "gauntlet:startup"));
+    assert.ok(progressEvents.some((e) => e.type === "step_completed" && e.step === "gauntlet:startup"));
+
+    // Secret from composeContext.env is redacted in logs
+    const logText = fs.readFileSync(logFile, "utf8");
+    assert.ok(!logText.includes(composeSecret));
+
+    // Startup command failure aborts before preflight and returns failureKind: "preflight"
+    let failCalls = 0;
+    const failReport = await runGauntlet({
+      manifest: {
+        timeoutsSec: { gauntlet: 30 },
+        gauntlet: {
+          preflightCmd: ["docker", "compose", "exec", "-T", "db", "pg_isready"],
+          commands: [{ name: "test", cmd: ["node", "-v"], required: true }],
+        },
+      },
+      repoPath: tmpDir,
+      questId: "demo-issue-6-20261222-120000-abcd",
+      attempt: 1,
+      composeContext,
+      exec: async () => {
+        failCalls += 1;
+        return {
+          exitCode: 1,
+          durationMs: 15,
+          timedOut: false,
+          stdoutText: "",
+          stderrText: `startup exploded with ${composeSecret}`,
+        };
+      },
+    });
+
+    assert.equal(failCalls, 1);
+    assert.equal(failReport.verdict, "FAIL");
+    assert.equal(failReport.preflightOk, false);
+    assert.equal(failReport.failureKind, "preflight");
+    assert.ok(!failReport.excerpt.includes(composeSecret));
+    assert.ok(failReport.excerpt.includes("[REDACTED]"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

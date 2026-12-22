@@ -1816,7 +1816,17 @@ export function buildQuestViewModel({
     processLockStale,
     hasCheckoutLease: Boolean(lockInfo?.hasCheckoutLease),
     lockPid: Number.isInteger(lockInfo?.lockPid) ? lockInfo.lockPid : null,
+    worktreeSlot: Number.isInteger(lockInfo?.worktreeSlot) ? lockInfo.worktreeSlot : null,
   };
+  const checkoutMode = safeState.checkoutMode === "worktree" ? "worktree" : "in_place";
+  const worktree =
+    safeState.worktree && typeof safeState.worktree === "object"
+      ? {
+          slot: Number.isInteger(safeState.worktree.slot) ? safeState.worktree.slot : null,
+          composeProject: safeState.worktree.composeProject ?? null,
+          active: !safeState.worktree.removedAt,
+        }
+      : null;
 
   return {
     questId: String(safeState.questId ?? ""),
@@ -1824,6 +1834,8 @@ export function buildQuestViewModel({
     state: stagePipeline.currentState,
     interruptedState: stagePipeline.interruptedState,
     effectiveStage: stagePipeline.effectiveStage,
+    checkoutMode,
+    worktree,
     branchName: String(safeState.branchName ?? ""),
     baseBranch: String(safeState.baseBranch ?? ""),
     adapter: safeState.adapter ?? null,

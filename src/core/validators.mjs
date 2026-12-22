@@ -76,6 +76,63 @@ export const ALLOWED_HANDOFF_HOOK_MODES = Object.freeze([
   "append",
 ]);
 
+export const ALLOWED_WORKTREE_CLEANUP_MODES = Object.freeze([
+  "pr_opened",
+  "terminal",
+  "manual",
+]);
+
+export const ALLOWED_GIT_WORKTREE_MOUNT_MODES = Object.freeze([
+  "auto",
+  "mount",
+  "off",
+]);
+
+export const ALLOWED_COMPOSE_PROJECT_PLACEHOLDERS = Object.freeze([
+  "repo_slug",
+  "slot",
+  "issue_number",
+  "quest_hash",
+]);
+
+export const ALLOWED_COMPOSE_ENV_PLACEHOLDERS = Object.freeze([
+  "slot",
+  "compose_project",
+  "quest_id",
+  "repo_slug",
+]);
+
+export const RESERVED_COMPOSE_ENV_KEYS = Object.freeze([
+  "COMPOSE_PROJECT_NAME",
+  "GUILD_WORKTREE_SLOT",
+  "GUILD_QUEST_ID",
+  "GUILD_WORKTREE_PATH",
+]);
+
+export const DEFAULT_WORKTREE_CONFIG = Object.freeze({
+  enabled: false,
+  cleanupOn: "pr_opened",
+  maxSlots: 16,
+  dockerCompose: Object.freeze({
+    enabled: false,
+    files: Object.freeze(["docker-compose.yml"]),
+    projectNameTemplate: "{repo_slug}-q{slot}",
+    portOffsetStep: 100,
+    portEnvVars: Object.freeze({}),
+    servicePorts: Object.freeze({}),
+    env: Object.freeze({}),
+    overrideFile: null,
+    gitWorktreeMount: Object.freeze({
+      mode: "auto",
+      services: Object.freeze([]),
+      containerRepoPath: "/app",
+      containerGitDir: "/guild-git",
+    }),
+    startupCmd: null,
+    teardownOnCleanup: true,
+  }),
+});
+
 export const HANDOFF_PLACEHOLDER_RE = /\{\{([^}]+)\}\}/g;
 
 export const ALLOWED_HANDOFF_TEMPLATE_VARS = Object.freeze([
@@ -98,6 +155,30 @@ const ALLOWED_LENS_SET = new Set(ALLOWED_LENSES);
 const ALLOWED_ROLE_OVERRIDE_SET = new Set(ALLOWED_ROLE_OVERRIDE_KEYS);
 const ALLOWED_HANDOFF_HOOK_MODE_SET = new Set(ALLOWED_HANDOFF_HOOK_MODES);
 const ALLOWED_HANDOFF_TEMPLATE_VAR_SET = new Set(ALLOWED_HANDOFF_TEMPLATE_VARS);
+const ALLOWED_WORKTREE_CLEANUP_MODE_SET = new Set(ALLOWED_WORKTREE_CLEANUP_MODES);
+const ALLOWED_GIT_WORKTREE_MOUNT_MODE_SET = new Set(ALLOWED_GIT_WORKTREE_MOUNT_MODES);
+const ALLOWED_COMPOSE_PROJECT_PLACEHOLDER_SET = new Set(ALLOWED_COMPOSE_PROJECT_PLACEHOLDERS);
+const ALLOWED_COMPOSE_ENV_PLACEHOLDER_SET = new Set(ALLOWED_COMPOSE_ENV_PLACEHOLDERS);
+const RESERVED_COMPOSE_ENV_KEY_SET = new Set(RESERVED_COMPOSE_ENV_KEYS);
+const WORKTREE_MANIFEST_KEYS = new Set(["enabled", "cleanupOn", "maxSlots", "dockerCompose"]);
+const WORKTREE_LOCAL_KEYS = new Set(["enabled", "rootDir", "cleanupOn", "maxSlots"]);
+const DOCKER_COMPOSE_KEYS = new Set([
+  "enabled",
+  "files",
+  "projectNameTemplate",
+  "portOffsetStep",
+  "portEnvVars",
+  "servicePorts",
+  "env",
+  "overrideFile",
+  "gitWorktreeMount",
+  "startupCmd",
+  "teardownOnCleanup",
+]);
+const SERVICE_PORT_ENTRY_KEYS = new Set(["baseHostPort", "containerPort", "protocol", "hostIp"]);
+const GIT_WORKTREE_MOUNT_KEYS = new Set(["mode", "services", "containerRepoPath", "containerGitDir"]);
+const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const COMPOSE_SERVICE_NAME_RE = /^[a-zA-Z0-9._-]+$/;
 const HANDOFF_HOOK_KEYS = new Set(["name", "path", "mode", "marker", "template", "createIfMissing"]);
 const MANIFEST_ARTIFICER_PARALLEL_KEYS = new Set(Object.keys(DEFAULT_ARTIFICER_PARALLEL));
 const LOCAL_ARTIFICER_PARALLEL_KEYS = new Set(["enabled", "maxWorkers", "minFilesForWaves"]);
@@ -124,6 +205,620 @@ function isNonEmptyString(value) {
 
 function isNonEmptyArgvString(value) {
   return typeof value === "string" && value.length > 0;
+}
+
+function normalizeComposeRelativePath(rawPath, label = "compose path") {
+  if (typeof rawPath !== "string") {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  if (rawPath.includes("\0")) {
+    throw new Error(`${label} must not contain NUL bytes`);
+  }
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+    throw new Error(`${label} "${rawPath}" must be repo-relative (no leading slash)`);
+  }
+  if (/^[a-zA-Z]:/.test(trimmed)) {
+    throw new Error(`${label} "${rawPath}" must not include a Windows drive prefix`);
+  }
+
+  let posix = trimmed.replace(/\\/g, "/");
+  while (posix.startsWith("./")) {
+    posix = posix.slice(2);
+  }
+  if (posix.length === 0 || posix.endsWith("/")) {
+    throw new Error(`${label} "${rawPath}" must target a file, not a directory`);
+  }
+
+  const segments = posix.split("/");
+  for (const seg of segments) {
+    if (seg.length === 0) {
+      throw new Error(`${label} "${rawPath}" must not contain empty path segments`);
+    }
+    if (seg === "." || seg === "..") {
+      throw new Error(`${label} "${rawPath}" must not contain '.' or '..' traversal segments`);
+    }
+  }
+  if (segments[0].toLowerCase() === ".git") {
+    throw new Error(`${label} "${rawPath}" must not target .git metadata`);
+  }
+  return segments.join("/");
+}
+
+function isValidIpv4(ip) {
+  if (typeof ip !== "string" || !/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(ip)) {
+    return false;
+  }
+  const parts = ip.split(".");
+  return parts.every((p) => {
+    const n = Number(p);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
+}
+
+function isValidIpv6(ip) {
+  if (typeof ip !== "string" || ip.length === 0) {
+    return false;
+  }
+  if (/[\s\[\]%]/.test(ip) || !ip.includes(":")) {
+    return false;
+  }
+  const doubleColonParts = ip.split("::");
+  if (doubleColonParts.length > 2) {
+    return false;
+  }
+  const hasDoubleColon = doubleColonParts.length === 2;
+  const parseGroupList = (part, allowTrailingIpv4) => {
+    if (part === "") {
+      return [];
+    }
+    const groups = part.split(":");
+    let count = 0;
+    for (let i = 0; i < groups.length; i += 1) {
+      const g = groups[i];
+      if (g.length === 0) {
+        return null;
+      }
+      if (allowTrailingIpv4 && i === groups.length - 1 && g.includes(".")) {
+        if (!isValidIpv4(g)) {
+          return null;
+        }
+        count += 2;
+      } else if (/^[0-9a-fA-F]{1,4}$/.test(g)) {
+        count += 1;
+      } else {
+        return null;
+      }
+    }
+    return count;
+  };
+
+  if (hasDoubleColon) {
+    const leftCount = parseGroupList(doubleColonParts[0], false);
+    const rightCount = parseGroupList(doubleColonParts[1], true);
+    if (leftCount === null || rightCount === null) {
+      return false;
+    }
+    const leftNum = Array.isArray(leftCount) ? 0 : leftCount;
+    const rightNum = Array.isArray(rightCount) ? 0 : rightCount;
+    return leftNum + rightNum < 8;
+  }
+
+  const totalCount = parseGroupList(ip, true);
+  return typeof totalCount === "number" && totalCount === 8;
+}
+
+function isValidHostIp(ip) {
+  return isValidIpv4(ip) || isValidIpv6(ip);
+}
+
+function isValidContainerPosixPath(value) {
+  if (typeof value !== "string" || value.length === 0) {
+    return false;
+  }
+  if (value.includes("\0") || value.includes("\\") || /\s/.test(value)) {
+    return false;
+  }
+  if (!value.startsWith("/")) {
+    return false;
+  }
+  if (value === "/") {
+    return true;
+  }
+  const trimmed = value.endsWith("/") ? value.slice(0, -1) : value;
+  const segments = trimmed.slice(1).split("/");
+  if (segments.length === 0) {
+    return false;
+  }
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === "." || seg === "..") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeContainerPosixPath(value) {
+  if (value === "/") {
+    return "/";
+  }
+  return value.replace(/\/+$/, "");
+}
+
+function validateStrictTemplatePlaceholders(template, allowedSet, allowedList) {
+  const unknown = [];
+  const seenUnknown = new Set();
+  let i = 0;
+  while (i < template.length) {
+    const ch = template[i];
+    if (ch === "}") {
+      return "contains unmatched '}' brace";
+    }
+    if (ch === "{") {
+      const closeIdx = template.indexOf("}", i + 1);
+      if (closeIdx === -1) {
+        return "contains unclosed '{' brace";
+      }
+      const token = template.slice(i + 1, closeIdx);
+      if (token.length === 0 || token.includes("{")) {
+        return "contains malformed placeholder braces";
+      }
+      if (!allowedSet.has(token) && !seenUnknown.has(token)) {
+        seenUnknown.add(token);
+        unknown.push(`{${token}}`);
+      }
+      i = closeIdx + 1;
+      continue;
+    }
+    i += 1;
+  }
+  if (unknown.length > 0) {
+    return `contains invalid placeholder(s): ${unknown.join(", ")}; allowed: ${allowedList.join(", ")}`;
+  }
+  return null;
+}
+
+function cloneDefaultWorktreeConfig() {
+  return {
+    enabled: DEFAULT_WORKTREE_CONFIG.enabled,
+    cleanupOn: DEFAULT_WORKTREE_CONFIG.cleanupOn,
+    maxSlots: DEFAULT_WORKTREE_CONFIG.maxSlots,
+    dockerCompose: {
+      enabled: DEFAULT_WORKTREE_CONFIG.dockerCompose.enabled,
+      files: [...DEFAULT_WORKTREE_CONFIG.dockerCompose.files],
+      projectNameTemplate: DEFAULT_WORKTREE_CONFIG.dockerCompose.projectNameTemplate,
+      portOffsetStep: DEFAULT_WORKTREE_CONFIG.dockerCompose.portOffsetStep,
+      portEnvVars: {},
+      servicePorts: {},
+      env: {},
+      overrideFile: DEFAULT_WORKTREE_CONFIG.dockerCompose.overrideFile,
+      gitWorktreeMount: {
+        mode: DEFAULT_WORKTREE_CONFIG.dockerCompose.gitWorktreeMount.mode,
+        services: [...DEFAULT_WORKTREE_CONFIG.dockerCompose.gitWorktreeMount.services],
+        containerRepoPath: DEFAULT_WORKTREE_CONFIG.dockerCompose.gitWorktreeMount.containerRepoPath,
+        containerGitDir: DEFAULT_WORKTREE_CONFIG.dockerCompose.gitWorktreeMount.containerGitDir,
+      },
+      startupCmd: DEFAULT_WORKTREE_CONFIG.dockerCompose.startupCmd,
+      teardownOnCleanup: DEFAULT_WORKTREE_CONFIG.dockerCompose.teardownOnCleanup,
+    },
+  };
+}
+
+function validateManifestWorktree(rawWorktree, errors) {
+  const normalized = cloneDefaultWorktreeConfig();
+  if (rawWorktree === undefined) {
+    return normalized;
+  }
+  if (!isPlainObject(rawWorktree)) {
+    errors.push({ path: "$.worktree", message: "must be an object" });
+    return normalized;
+  }
+
+  for (const key of Object.keys(rawWorktree)) {
+    if (!WORKTREE_MANIFEST_KEYS.has(key)) {
+      errors.push({ path: `$.worktree.${key}`, message: `unknown property '${key}'` });
+    }
+  }
+
+  if (rawWorktree.enabled !== undefined) {
+    if (typeof rawWorktree.enabled !== "boolean") {
+      errors.push({ path: "$.worktree.enabled", message: "must be a boolean" });
+    } else {
+      normalized.enabled = rawWorktree.enabled;
+    }
+  }
+
+  if (rawWorktree.cleanupOn !== undefined) {
+    if (
+      typeof rawWorktree.cleanupOn !== "string" ||
+      !ALLOWED_WORKTREE_CLEANUP_MODE_SET.has(rawWorktree.cleanupOn)
+    ) {
+      errors.push({
+        path: "$.worktree.cleanupOn",
+        message: `must be one of: ${ALLOWED_WORKTREE_CLEANUP_MODES.join(", ")}`,
+      });
+    } else {
+      normalized.cleanupOn = rawWorktree.cleanupOn;
+    }
+  }
+
+  if (rawWorktree.maxSlots !== undefined) {
+    if (!Number.isInteger(rawWorktree.maxSlots) || rawWorktree.maxSlots < 1 || rawWorktree.maxSlots > 64) {
+      errors.push({ path: "$.worktree.maxSlots", message: "must be an integer between 1 and 64" });
+    } else {
+      normalized.maxSlots = rawWorktree.maxSlots;
+    }
+  }
+
+  if (rawWorktree.dockerCompose !== undefined) {
+    const dcRaw = rawWorktree.dockerCompose;
+    const dcBase = "$.worktree.dockerCompose";
+    if (!isPlainObject(dcRaw)) {
+      errors.push({ path: dcBase, message: "must be an object" });
+    } else {
+      const dc = normalized.dockerCompose;
+      for (const key of Object.keys(dcRaw)) {
+        if (!DOCKER_COMPOSE_KEYS.has(key)) {
+          errors.push({ path: `${dcBase}.${key}`, message: `unknown property '${key}'` });
+        }
+      }
+
+      if (dcRaw.enabled !== undefined) {
+        if (typeof dcRaw.enabled !== "boolean") {
+          errors.push({ path: `${dcBase}.enabled`, message: "must be a boolean" });
+        } else {
+          dc.enabled = dcRaw.enabled;
+        }
+      }
+
+      if (dcRaw.files !== undefined) {
+        if (!Array.isArray(dcRaw.files) || dcRaw.files.length === 0) {
+          errors.push({ path: `${dcBase}.files`, message: "must be a non-empty array of relative file paths" });
+        } else {
+          const normFiles = [];
+          for (let i = 0; i < dcRaw.files.length; i += 1) {
+            try {
+              normFiles.push(normalizeComposeRelativePath(dcRaw.files[i], "compose file path"));
+            } catch (err) {
+              errors.push({ path: `${dcBase}.files[${i}]`, message: err.message });
+            }
+          }
+          dc.files = normFiles;
+        }
+      }
+
+      if (dcRaw.projectNameTemplate !== undefined) {
+        if (!isNonEmptyString(dcRaw.projectNameTemplate)) {
+          errors.push({ path: `${dcBase}.projectNameTemplate`, message: "must be a non-empty string" });
+        } else {
+          const tplErr = validateStrictTemplatePlaceholders(
+            dcRaw.projectNameTemplate,
+            ALLOWED_COMPOSE_PROJECT_PLACEHOLDER_SET,
+            ALLOWED_COMPOSE_PROJECT_PLACEHOLDERS
+          );
+          if (tplErr) {
+            errors.push({ path: `${dcBase}.projectNameTemplate`, message: tplErr });
+          } else {
+            dc.projectNameTemplate = dcRaw.projectNameTemplate.trim();
+          }
+        }
+      }
+
+      if (dcRaw.portOffsetStep !== undefined) {
+        if (!Number.isInteger(dcRaw.portOffsetStep) || dcRaw.portOffsetStep < 1 || dcRaw.portOffsetStep > 1000) {
+          errors.push({ path: `${dcBase}.portOffsetStep`, message: "must be an integer between 1 and 1000" });
+        } else {
+          dc.portOffsetStep = dcRaw.portOffsetStep;
+        }
+      }
+
+      if (dcRaw.portEnvVars !== undefined) {
+        if (!isPlainObject(dcRaw.portEnvVars)) {
+          errors.push({ path: `${dcBase}.portEnvVars`, message: "must be an object" });
+        } else {
+          const portEnvVars = {};
+          for (const [envKey, basePort] of Object.entries(dcRaw.portEnvVars)) {
+            const pPath = `${dcBase}.portEnvVars.${envKey}`;
+            if (!ENV_VAR_NAME_RE.test(envKey)) {
+              errors.push({ path: pPath, message: "env var name must match /^[A-Za-z_][A-Za-z0-9_]*$/" });
+              continue;
+            }
+            if (RESERVED_COMPOSE_ENV_KEY_SET.has(envKey)) {
+              errors.push({ path: pPath, message: `reserved Guild Compose env key '${envKey}' cannot be overridden` });
+              continue;
+            }
+            if (!Number.isInteger(basePort) || basePort < 1 || basePort > 65535) {
+              errors.push({ path: pPath, message: "must be an integer port between 1 and 65535" });
+              continue;
+            }
+            portEnvVars[envKey] = basePort;
+          }
+          dc.portEnvVars = portEnvVars;
+        }
+      }
+
+      if (dcRaw.servicePorts !== undefined) {
+        if (!isPlainObject(dcRaw.servicePorts)) {
+          errors.push({ path: `${dcBase}.servicePorts`, message: "must be an object" });
+        } else {
+          const servicePorts = {};
+          for (const [svcName, portList] of Object.entries(dcRaw.servicePorts)) {
+            const svcPath = `${dcBase}.servicePorts.${svcName}`;
+            if (!COMPOSE_SERVICE_NAME_RE.test(svcName)) {
+              errors.push({ path: svcPath, message: "service name must match /^[a-zA-Z0-9._-]+$/" });
+              continue;
+            }
+            if (!Array.isArray(portList) || portList.length === 0) {
+              errors.push({ path: svcPath, message: "must be a non-empty array of port mappings" });
+              continue;
+            }
+            const normalizedList = [];
+            for (let i = 0; i < portList.length; i += 1) {
+              const entry = portList[i];
+              const entryPath = `${svcPath}[${i}]`;
+              if (!isPlainObject(entry)) {
+                errors.push({ path: entryPath, message: "must be an object" });
+                continue;
+              }
+              for (const key of Object.keys(entry)) {
+                if (!SERVICE_PORT_ENTRY_KEYS.has(key)) {
+                  errors.push({ path: `${entryPath}.${key}`, message: `unknown property '${key}'` });
+                }
+              }
+              if (!Number.isInteger(entry.baseHostPort) || entry.baseHostPort < 1 || entry.baseHostPort > 65535) {
+                errors.push({
+                  path: `${entryPath}.baseHostPort`,
+                  message: "must be an integer port between 1 and 65535",
+                });
+              }
+              if (!Number.isInteger(entry.containerPort) || entry.containerPort < 1 || entry.containerPort > 65535) {
+                errors.push({
+                  path: `${entryPath}.containerPort`,
+                  message: "must be an integer port between 1 and 65535",
+                });
+              }
+              let protocol = "tcp";
+              if (entry.protocol !== undefined) {
+                if (entry.protocol !== "tcp" && entry.protocol !== "udp") {
+                  errors.push({ path: `${entryPath}.protocol`, message: "must be 'tcp' or 'udp'" });
+                } else {
+                  protocol = entry.protocol;
+                }
+              }
+              let hostIp = "127.0.0.1";
+              if (entry.hostIp !== undefined) {
+                if (!isValidHostIp(entry.hostIp)) {
+                  errors.push({
+                    path: `${entryPath}.hostIp`,
+                    message: "must be a valid IPv4 or IPv6 address without brackets or port suffix",
+                  });
+                } else {
+                  hostIp = entry.hostIp;
+                }
+              }
+              normalizedList.push({
+                baseHostPort: entry.baseHostPort,
+                containerPort: entry.containerPort,
+                protocol,
+                hostIp,
+              });
+            }
+            servicePorts[svcName] = normalizedList;
+          }
+          dc.servicePorts = servicePorts;
+        }
+      }
+
+      if (dcRaw.env !== undefined) {
+        if (!isPlainObject(dcRaw.env)) {
+          errors.push({ path: `${dcBase}.env`, message: "must be an object" });
+        } else {
+          const envMap = {};
+          for (const [envKey, envVal] of Object.entries(dcRaw.env)) {
+            const ePath = `${dcBase}.env.${envKey}`;
+            if (!ENV_VAR_NAME_RE.test(envKey)) {
+              errors.push({ path: ePath, message: "env var name must match /^[A-Za-z_][A-Za-z0-9_]*$/" });
+              continue;
+            }
+            if (RESERVED_COMPOSE_ENV_KEY_SET.has(envKey)) {
+              errors.push({ path: ePath, message: `reserved Guild Compose env key '${envKey}' cannot be overridden` });
+              continue;
+            }
+            if (Object.hasOwn(dc.portEnvVars, envKey) || (isPlainObject(dcRaw.portEnvVars) && Object.hasOwn(dcRaw.portEnvVars, envKey))) {
+              errors.push({ path: ePath, message: `env key '${envKey}' collides with portEnvVars.${envKey}` });
+              continue;
+            }
+            if (typeof envVal !== "string") {
+              errors.push({ path: ePath, message: "must be a string" });
+              continue;
+            }
+            const unknownTokens = [];
+            const seenUnknown = new Set();
+            for (const m of envVal.matchAll(/\{([^}]*)\}/g)) {
+              const token = m[1];
+              if (!ALLOWED_COMPOSE_ENV_PLACEHOLDER_SET.has(token) && !seenUnknown.has(token)) {
+                seenUnknown.add(token);
+                unknownTokens.push(`{${token}}`);
+              }
+            }
+            if (unknownTokens.length > 0) {
+              errors.push({
+                path: ePath,
+                message: `contains invalid placeholder(s): ${unknownTokens.join(", ")}; allowed: ${ALLOWED_COMPOSE_ENV_PLACEHOLDERS.join(", ")}`,
+              });
+              continue;
+            }
+            envMap[envKey] = envVal;
+          }
+          dc.env = envMap;
+        }
+      }
+
+      if (dcRaw.overrideFile !== undefined) {
+        if (dcRaw.overrideFile === null) {
+          dc.overrideFile = null;
+        } else {
+          try {
+            dc.overrideFile = normalizeComposeRelativePath(dcRaw.overrideFile, "overrideFile");
+          } catch (err) {
+            errors.push({ path: `${dcBase}.overrideFile`, message: err.message });
+          }
+        }
+      }
+
+      if (dcRaw.gitWorktreeMount !== undefined) {
+        const gwmRaw = dcRaw.gitWorktreeMount;
+        const gwmBase = `${dcBase}.gitWorktreeMount`;
+        if (!isPlainObject(gwmRaw)) {
+          errors.push({ path: gwmBase, message: "must be an object" });
+        } else {
+          const gwm = dc.gitWorktreeMount;
+          for (const key of Object.keys(gwmRaw)) {
+            if (!GIT_WORKTREE_MOUNT_KEYS.has(key)) {
+              errors.push({ path: `${gwmBase}.${key}`, message: `unknown property '${key}'` });
+            }
+          }
+          if (gwmRaw.mode !== undefined) {
+            if (
+              typeof gwmRaw.mode !== "string" ||
+              !ALLOWED_GIT_WORKTREE_MOUNT_MODE_SET.has(gwmRaw.mode)
+            ) {
+              errors.push({
+                path: `${gwmBase}.mode`,
+                message: `must be one of: ${ALLOWED_GIT_WORKTREE_MOUNT_MODES.join(", ")}`,
+              });
+            } else {
+              gwm.mode = gwmRaw.mode;
+            }
+          }
+          if (gwmRaw.services !== undefined) {
+            if (!Array.isArray(gwmRaw.services)) {
+              errors.push({ path: `${gwmBase}.services`, message: "must be an array of service names" });
+            } else {
+              const svcs = [];
+              for (let i = 0; i < gwmRaw.services.length; i += 1) {
+                const s = gwmRaw.services[i];
+                if (typeof s !== "string" || !COMPOSE_SERVICE_NAME_RE.test(s)) {
+                  errors.push({
+                    path: `${gwmBase}.services[${i}]`,
+                    message: "service name must match /^[a-zA-Z0-9._-]+$/",
+                  });
+                } else {
+                  svcs.push(s);
+                }
+              }
+              gwm.services = svcs;
+            }
+          }
+          if (gwmRaw.containerRepoPath !== undefined) {
+            if (!isValidContainerPosixPath(gwmRaw.containerRepoPath)) {
+              errors.push({
+                path: `${gwmBase}.containerRepoPath`,
+                message: "must be a valid absolute POSIX path without '..' segments, backslashes, or whitespace",
+              });
+            } else {
+              gwm.containerRepoPath = normalizeContainerPosixPath(gwmRaw.containerRepoPath);
+            }
+          }
+          if (gwmRaw.containerGitDir !== undefined) {
+            if (!isValidContainerPosixPath(gwmRaw.containerGitDir)) {
+              errors.push({
+                path: `${gwmBase}.containerGitDir`,
+                message: "must be a valid absolute POSIX path without '..' segments, backslashes, or whitespace",
+              });
+            } else {
+              gwm.containerGitDir = normalizeContainerPosixPath(gwmRaw.containerGitDir);
+            }
+          }
+          if (gwm.containerGitDir === gwm.containerRepoPath) {
+            errors.push({
+              path: `${gwmBase}.containerGitDir`,
+              message: "must not equal containerRepoPath",
+            });
+          }
+          if (dc.enabled === true && gwm.mode === "mount" && gwm.services.length === 0) {
+            errors.push({
+              path: `${gwmBase}.services`,
+              message: "must be a non-empty array when dockerCompose.enabled is true and gitWorktreeMount.mode is 'mount'",
+            });
+          }
+        }
+      }
+
+      if (dcRaw.startupCmd !== undefined) {
+        if (dcRaw.startupCmd === null) {
+          dc.startupCmd = null;
+        } else {
+          const startup = validateStringArray(dcRaw.startupCmd, `${dcBase}.startupCmd`, errors, {
+            allowEmpty: false,
+            itemCheck: isNonEmptyArgvString,
+          });
+          if (startup) {
+            dc.startupCmd = startup;
+          }
+        }
+      }
+
+      if (dcRaw.teardownOnCleanup !== undefined) {
+        if (typeof dcRaw.teardownOnCleanup !== "boolean") {
+          errors.push({ path: `${dcBase}.teardownOnCleanup`, message: "must be a boolean" });
+        } else {
+          dc.teardownOnCleanup = dcRaw.teardownOnCleanup;
+        }
+      }
+    }
+  }
+
+  return normalized;
+}
+
+function validateLocalWorktreeObject(raw, basePath, errors) {
+  if (!isPlainObject(raw)) {
+    errors.push({ path: basePath, message: "must be an object" });
+    return {};
+  }
+  const normalized = {};
+  for (const [key, val] of Object.entries(raw)) {
+    const keyPath = `${basePath}.${key}`;
+    if (!WORKTREE_LOCAL_KEYS.has(key)) {
+      errors.push({ path: keyPath, message: `unknown property '${key}'` });
+      continue;
+    }
+    if (key === "enabled") {
+      if (typeof val !== "boolean") {
+        errors.push({ path: keyPath, message: "must be a boolean" });
+      } else {
+        normalized.enabled = val;
+      }
+    } else if (key === "rootDir") {
+      if (val === null) {
+        normalized.rootDir = null;
+      } else if (!isNonEmptyString(val) || val.includes("\0")) {
+        errors.push({ path: keyPath, message: "must be a non-empty path string or null" });
+      } else {
+        normalized.rootDir = val.trim();
+      }
+    } else if (key === "cleanupOn") {
+      if (typeof val !== "string" || !ALLOWED_WORKTREE_CLEANUP_MODE_SET.has(val)) {
+        errors.push({
+          path: keyPath,
+          message: `must be one of: ${ALLOWED_WORKTREE_CLEANUP_MODES.join(", ")}`,
+        });
+      } else {
+        normalized.cleanupOn = val;
+      }
+    } else if (key === "maxSlots") {
+      if (!Number.isInteger(val) || val < 1 || val > 64) {
+        errors.push({ path: keyPath, message: "must be an integer between 1 and 64" });
+      } else {
+        normalized.maxSlots = val;
+      }
+    }
+  }
+  return normalized;
 }
 
 /**
@@ -541,6 +1236,8 @@ export function validateManifest(obj) {
     }
   }
 
+  const worktree = validateManifestWorktree(obj.worktree, errors);
+
   const normalizedGauntlet = { commands: [] };
   if (!isPlainObject(obj.gauntlet)) {
     errors.push({ path: "$.gauntlet", message: "must be an object" });
@@ -622,6 +1319,7 @@ export function validateManifest(obj) {
       timeoutsSec,
       artificerParallel,
       handoffHooks,
+      worktree,
       gauntlet: normalizedGauntlet,
     },
   };
@@ -727,9 +1425,21 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
             normalizedRepo.gitGlobalArgs = args;
           }
         }
+        if (repoCfg.worktree !== undefined) {
+          normalizedRepo.worktree = validateLocalWorktreeObject(
+            repoCfg.worktree,
+            `${repoPathKey}.worktree`,
+            errors
+          );
+        }
         repos[repoKey] = normalizedRepo;
       }
     }
+  }
+
+  let localWorktree;
+  if (obj.worktree !== undefined) {
+    localWorktree = validateLocalWorktreeObject(obj.worktree, "$.worktree", errors);
   }
 
   let localArtificerParallel;
@@ -818,6 +1528,7 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
       secretEnvVars,
       adapters,
       repos,
+      ...(obj.worktree !== undefined ? { worktree: localWorktree } : {}),
       ...(obj.artificerParallel !== undefined ? { artificerParallel: localArtificerParallel } : {}),
       ...(obj.roleOverrides !== undefined ? { roleOverrides } : {}),
     },
@@ -2100,6 +2811,35 @@ export function getEffectiveProtectedPaths(manifest) {
       effective.push(hookPath);
     }
   }
+
+  const dockerCompose = manifest?.worktree?.dockerCompose;
+  const composeCandidates = [];
+  if (typeof dockerCompose?.overrideFile === "string" && dockerCompose.overrideFile.trim().length > 0) {
+    composeCandidates.push(dockerCompose.overrideFile);
+  }
+  if (dockerCompose?.enabled === true && Array.isArray(dockerCompose.files)) {
+    for (const f of dockerCompose.files) {
+      if (typeof f === "string" && f.trim().length > 0) {
+        composeCandidates.push(f);
+      }
+    }
+  }
+  for (const rawCandidate of composeCandidates) {
+    let composePath;
+    try {
+      composePath = normalizeComposeRelativePath(rawCandidate, "compose file");
+    } catch {
+      let fallback = rawCandidate.trim().replace(/\\/g, "/");
+      while (fallback.startsWith("./")) {
+        fallback = fallback.slice(2);
+      }
+      composePath = fallback;
+    }
+    if (composePath.length > 0 && !matchesAnyOwnedPattern(composePath, effective)) {
+      effective.push(composePath);
+    }
+  }
+
   return effective;
 }
 

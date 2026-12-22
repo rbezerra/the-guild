@@ -4,6 +4,7 @@ import {
   ALLOWED_LENSES,
   DEFAULT_ARTIFICER_PARALLEL,
   DEFAULT_LENSES,
+  DEFAULT_WORKTREE_CONFIG,
   validateLocalConfig,
   validateManifest,
 } from "../core/validators.mjs";
@@ -16,6 +17,30 @@ const ALLOWED_LENS_SET = new Set(ALLOWED_LENSES);
 export function canonicalizePath(p) {
   const resolved = path.resolve(p).replace(/\\/g, "/");
   const trimmed = resolved.length > 3 ? resolved.replace(/\/+$/, "") : resolved;
+  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
+function canonicalizeForContainment(targetPath) {
+  const resolved = path.resolve(targetPath);
+  let current = resolved;
+  const suffix = [];
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    suffix.unshift(path.basename(current));
+    current = parent;
+  }
+  let realBase = current;
+  try {
+    realBase = fs.realpathSync(current);
+  } catch {
+    realBase = current;
+  }
+  const joined = suffix.length > 0 ? path.join(realBase, ...suffix) : realBase;
+  const posix = joined.replace(/\\/g, "/");
+  const trimmed = posix.length > 3 ? posix.replace(/\/+$/, "") : posix;
   return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
 }
 
@@ -327,6 +352,67 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
   };
   const roleOverrides = structuredClone(localConfig.roleOverrides ?? {});
 
+  const manifestWorktree = manifest.worktree ?? DEFAULT_WORKTREE_CONFIG;
+  const localGlobalWorktree = localConfig.worktree ?? {};
+  const localRepoWorktree = localConfig.repos[repoSlug]?.worktree ?? {};
+  const cliWorktreeEnabled =
+    cliOverrides.worktree !== undefined ? Boolean(cliOverrides.worktree) : undefined;
+
+  const pickFirstDefined = (...vals) => {
+    for (const v of vals) {
+      if (v !== undefined && v !== null) {
+        return v;
+      }
+    }
+    return undefined;
+  };
+
+  const rawWorktreeRootDir = pickFirstDefined(
+    localRepoWorktree.rootDir,
+    localGlobalWorktree.rootDir,
+    path.join(guildRoot, ".runtime", "quest-wt")
+  );
+  const resolvedWorktreeRootDir = path.resolve(guildRoot, rawWorktreeRootDir);
+  if (repoPath) {
+    const canonRepo = canonicalizeForContainment(repoPath);
+    const canonRoot = canonicalizeForContainment(resolvedWorktreeRootDir);
+    if (canonRoot === canonRepo || canonRoot.startsWith(`${canonRepo}/`)) {
+      const err = new Error(
+        `Invalid worktree.rootDir "${resolvedWorktreeRootDir}": must not equal or reside inside target repository "${repoPath}".`
+      );
+      err.code = "INVALID_WORKTREE_ROOT";
+      throw err;
+    }
+  }
+
+  const worktree = {
+    enabled: Boolean(
+      pickFirstDefined(
+        cliWorktreeEnabled,
+        localRepoWorktree.enabled,
+        localGlobalWorktree.enabled,
+        manifestWorktree.enabled,
+        DEFAULT_WORKTREE_CONFIG.enabled
+      )
+    ),
+    rootDir: resolvedWorktreeRootDir,
+    cleanupOn: pickFirstDefined(
+      localRepoWorktree.cleanupOn,
+      localGlobalWorktree.cleanupOn,
+      manifestWorktree.cleanupOn,
+      DEFAULT_WORKTREE_CONFIG.cleanupOn
+    ),
+    maxSlots: pickFirstDefined(
+      localRepoWorktree.maxSlots,
+      localGlobalWorktree.maxSlots,
+      manifestWorktree.maxSlots,
+      DEFAULT_WORKTREE_CONFIG.maxSlots
+    ),
+    dockerCompose: structuredClone(
+      manifestWorktree.dockerCompose ?? DEFAULT_WORKTREE_CONFIG.dockerCompose
+    ),
+  };
+
   const effective = {
     ...manifest,
     repoSlug,
@@ -346,6 +432,7 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     adapters: structuredClone(localConfig.adapters),
     gitGlobalArgs: [...gitGlobalArgs],
     artificerParallel,
+    worktree,
     roleOverrides,
   };
 

@@ -2083,4 +2083,76 @@ describe("observer/chronicle: artifactRefs deserialization, allowlist parity, sa
     assert.equal(atDriftBlocked.interruptedState, "AWAITING_PR_APPROVAL");
     assert.equal(atDriftBlocked.statusBanner.cliHint, "guild quest resume q-pr-replay");
   });
+
+  it("surfaces per-quest process locks, worktree slot leases, and checkoutMode across reader and viewmodel", async () => {
+    const guildRoot = makeTempDir();
+    const q1 = createSampleQuest(guildRoot, {
+      repoSlug: "demo-repo",
+      issueNumber: 6,
+      questId: "demo-repo-issue-6-20261222-100000-1111",
+      statePatch: {
+        state: "IMPLEMENTING",
+        checkoutMode: "worktree",
+        worktree: {
+          path: path.join(guildRoot, ".runtime", "quest-wt", "demo-repo-i6-abcd1234"),
+          slot: 2,
+          composeProject: "demo-repo-q2",
+          portEnv: { API_PORT: "4200" },
+          createdAt: "2026-12-22T10:00:00.000Z",
+          removedAt: null,
+          composeTornDownAt: null,
+        },
+      },
+    });
+
+    // Write per-quest .proc.lock and worktree slot lease (plus a corrupt sibling slot file)
+    fs.writeFileSync(
+      path.join(q1.questDir, ".proc.lock"),
+      JSON.stringify({ pid: process.pid, questId: q1.state.questId, repoSlug: "demo-repo" }) + "\n",
+      "utf8"
+    );
+    const leasesDir = path.join(guildRoot, "quests", "demo-repo", "leases");
+    fs.mkdirSync(leasesDir, { recursive: true });
+    fs.writeFileSync(path.join(leasesDir, "slot-1.json"), "{corrupt", "utf8");
+    fs.writeFileSync(
+      path.join(leasesDir, "slot-2.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        slot: 2,
+        questId: q1.state.questId,
+        repoSlug: "demo-repo",
+        branchName: q1.state.branchName,
+        worktreePath: q1.state.worktree.path,
+      }) + "\n",
+      "utf8"
+    );
+
+    const lockInfo = readRepoLockInfo(guildRoot, "demo-repo", q1.state.questId, {
+      questDir: q1.questDir,
+    });
+    assert.equal(lockInfo.hasProcessLock, true);
+    assert.equal(lockInfo.processLockStale, false);
+    assert.equal(lockInfo.hasCheckoutLease, true);
+    assert.equal(lockInfo.worktreeSlot, 2);
+    assert.equal(lockInfo.worktreePath, q1.state.worktree.path);
+
+    const listed = await listQuestsEnriched(guildRoot);
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].isLive, true);
+    assert.equal(listed[0].hasCheckoutLease, true);
+    assert.equal(listed[0].checkoutMode, "worktree");
+    assert.equal(listed[0].worktreeSlot, 2);
+
+    const detail = await loadQuestDetail(guildRoot, q1.state.questId);
+    assert.equal(detail.ok, true);
+    assert.equal(detail.viewModel.live.isLive, true);
+    assert.equal(detail.viewModel.live.hasCheckoutLease, true);
+    assert.equal(detail.viewModel.live.worktreeSlot, 2);
+    assert.equal(detail.viewModel.checkoutMode, "worktree");
+    assert.deepEqual(detail.viewModel.worktree, {
+      slot: 2,
+      composeProject: "demo-repo-q2",
+      active: true,
+    });
+  });
 });

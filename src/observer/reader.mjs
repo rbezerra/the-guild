@@ -206,7 +206,8 @@ export function isPidAlive(pid, options = {}) {
 }
 
 /**
- * Inspects optional `.proc.lock` and `active-checkout.json` read-only for a repository/quest.
+ * Inspects optional per-quest / per-repo `.proc.lock`, `active-checkout.json`, and
+ * `leases/slot-*.json` read-only for a repository/quest.
  */
 export function readRepoLockInfo(guildRoot, repoSlug, questId, options = {}) {
   const result = {
@@ -214,6 +215,8 @@ export function readRepoLockInfo(guildRoot, repoSlug, questId, options = {}) {
     processLockStale: false,
     lockPid: null,
     hasCheckoutLease: false,
+    worktreeSlot: null,
+    worktreePath: null,
   };
 
   if (!guildRoot || !isValidRepoSlug(repoSlug)) {
@@ -222,18 +225,26 @@ export function readRepoLockInfo(guildRoot, repoSlug, questId, options = {}) {
 
   const repoStoreDir = path.join(guildRoot, "quests", repoSlug);
 
-  // Read .proc.lock read-only
-  const procLockPath = path.join(repoStoreDir, ".proc.lock");
-  try {
-    const raw = fs.readFileSync(procLockPath, "utf8");
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && parsed.questId === questId) {
-      result.hasProcessLock = true;
-      result.lockPid = Number.isInteger(parsed.pid) ? parsed.pid : null;
-      result.processLockStale = !isPidAlive(parsed.pid, options);
+  // Check per-quest .proc.lock first when questDir is provided, then fall back to repo .proc.lock
+  const lockCandidates = [];
+  if (typeof options.questDir === "string" && options.questDir.length > 0) {
+    lockCandidates.push(path.join(options.questDir, ".proc.lock"));
+  }
+  lockCandidates.push(path.join(repoStoreDir, ".proc.lock"));
+
+  for (const procLockPath of lockCandidates) {
+    try {
+      const raw = fs.readFileSync(procLockPath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && parsed.questId === questId) {
+        result.hasProcessLock = true;
+        result.lockPid = Number.isInteger(parsed.pid) ? parsed.pid : null;
+        result.processLockStale = !isPidAlive(parsed.pid, options);
+        break;
+      }
+    } catch {
+      // Missing or unreadable lock file
     }
-  } catch {
-    // Missing or unreadable lock file
   }
 
   // Read active-checkout.json read-only
@@ -246,6 +257,33 @@ export function readRepoLockInfo(guildRoot, repoSlug, questId, options = {}) {
     }
   } catch {
     // Missing or unreadable checkout lease
+  }
+
+  // Scan leases/slot-*.json read-only
+  const leasesDir = path.join(repoStoreDir, "leases");
+  try {
+    const entries = fs.readdirSync(leasesDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const match = /^slot-(\d+)\.json$/.exec(entry.name);
+      if (!match) continue;
+      try {
+        const raw = fs.readFileSync(path.join(leasesDir, entry.name), "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && parsed.questId === questId) {
+          result.hasCheckoutLease = true;
+          result.worktreeSlot = Number.isInteger(parsed.slot)
+            ? parsed.slot
+            : Number.parseInt(match[1], 10);
+          result.worktreePath = typeof parsed.worktreePath === "string" ? parsed.worktreePath : null;
+          break;
+        }
+      } catch {
+        // Corrupt or in-flight slot file — skip cleanly
+      }
+    }
+  } catch {
+    // Missing leases directory
   }
 
   return result;
@@ -456,7 +494,10 @@ export async function listQuestsEnriched(
 
         const questId = String(stateObj.questId ?? questEntry.name);
         const bardLanguages = detectBardDraftLanguages(questDir);
-        const lockInfo = readRepoLockInfo(guildRoot, repoSlug, questId, lockOptions);
+        const lockInfo = readRepoLockInfo(guildRoot, repoSlug, questId, {
+          ...lockOptions,
+          questDir,
+        });
         const labels = Array.isArray(stateObj.issueSnapshot?.labels)
           ? stateObj.issueSnapshot.labels.map(String)
           : [];
@@ -495,6 +536,13 @@ export async function listQuestsEnriched(
               hasProcessLock: lockInfo.hasProcessLock,
               processLockStale: lockInfo.processLockStale,
               hasCheckoutLease: lockInfo.hasCheckoutLease,
+              checkoutMode: stateObj.checkoutMode === "worktree" ? "worktree" : "in_place",
+              worktreeSlot:
+                Number.isInteger(lockInfo.worktreeSlot)
+                  ? lockInfo.worktreeSlot
+                  : Number.isInteger(stateObj.worktree?.slot)
+                    ? stateObj.worktree.slot
+                    : null,
               hasBardDraft: bardLanguages.length > 0,
               bardLanguages,
               prUrl,
@@ -1328,7 +1376,10 @@ export async function loadQuestDetail(
   const polled = tailer.poll();
   const artifacts = discoverQuestArtifacts(resolved.questDir, stateRes.state, secrets);
   const retryLimits = loadRepoRetryLimits(guildRoot, resolved.repoSlug);
-  const lockInfo = readRepoLockInfo(guildRoot, resolved.repoSlug, questId, lockOptions);
+  const lockInfo = readRepoLockInfo(guildRoot, resolved.repoSlug, questId, {
+    ...lockOptions,
+    questDir: resolved.questDir,
+  });
 
   const viewModel = redactValueDeep(
     buildQuestViewModel({

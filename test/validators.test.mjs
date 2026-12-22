@@ -5,17 +5,23 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  ALLOWED_COMPOSE_ENV_PLACEHOLDERS,
+  ALLOWED_COMPOSE_PROJECT_PLACEHOLDERS,
+  ALLOWED_GIT_WORKTREE_MOUNT_MODES,
   ALLOWED_HANDOFF_HOOK_MODES,
   ALLOWED_HANDOFF_TEMPLATE_VARS,
   ALLOWED_LENSES,
   ALLOWED_ROLE_OVERRIDE_KEYS,
+  ALLOWED_WORKTREE_CLEANUP_MODES,
   DEFAULT_ARTIFICER_PARALLEL,
   DEFAULT_LENSES,
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_RETRY_LIMITS,
   DEFAULT_TEST_FILE_PATTERNS,
   DEFAULT_TIMEOUTS_SEC,
+  DEFAULT_WORKTREE_CONFIG,
   HANDOFF_PLACEHOLDER_RE,
+  RESERVED_COMPOSE_ENV_KEYS,
   compileGlobMatcher,
   estimateSpecTargetFiles,
   extractFirstH1Heading,
@@ -2283,4 +2289,215 @@ test("estimateSpecTargetFiles scans non-excluded sections, filters noise/globs/U
   // Prose-only spec returns empty array
   const proseOnly = "# Simple Goal\n\nImprove clarity and reduce latency across the system.\n";
   assert.deepEqual(estimateSpecTargetFiles(proseOnly), []);
+});
+
+test("validateManifest validates and normalizes worktree and dockerCompose configuration", () => {
+  assert.deepEqual(ALLOWED_WORKTREE_CLEANUP_MODES, ["pr_opened", "terminal", "manual"]);
+  assert.deepEqual(ALLOWED_GIT_WORKTREE_MOUNT_MODES, ["auto", "mount", "off"]);
+  assert.deepEqual(ALLOWED_COMPOSE_PROJECT_PLACEHOLDERS, [
+    "repo_slug",
+    "slot",
+    "issue_number",
+    "quest_hash",
+  ]);
+  assert.deepEqual(ALLOWED_COMPOSE_ENV_PLACEHOLDERS, [
+    "slot",
+    "compose_project",
+    "quest_id",
+    "repo_slug",
+  ]);
+  assert.deepEqual(RESERVED_COMPOSE_ENV_KEYS, [
+    "COMPOSE_PROJECT_NAME",
+    "GUILD_WORKTREE_SLOT",
+    "GUILD_QUEST_ID",
+    "GUILD_WORKTREE_PATH",
+  ]);
+
+  // Defaults injected when worktree is omitted
+  const defaultRes = validateManifest(minimalManifest());
+  assert.equal(defaultRes.ok, true);
+  assert.deepEqual(defaultRes.value.worktree, DEFAULT_WORKTREE_CONFIG);
+
+  // Full valid worktree + dockerCompose config
+  const fullRes = validateManifest(
+    minimalManifest({
+      worktree: {
+        enabled: true,
+        cleanupOn: "terminal",
+        maxSlots: 8,
+        dockerCompose: {
+          enabled: true,
+          files: ["./compose/base.yml", "compose\\test.yml"],
+          projectNameTemplate: "{repo_slug}-i{issue_number}-q{slot}-{quest_hash}",
+          portOffsetStep: 50,
+          portEnvVars: { POSTGRES_PORT: 5432, API_PORT: 4000 },
+          servicePorts: {
+            db: [{ baseHostPort: 5432, containerPort: 5432 }],
+            api: [{ baseHostPort: 4000, containerPort: 4000, protocol: "udp", hostIp: "::1" }],
+          },
+          env: {
+            MIX_ENV: "test",
+            TAG: "{repo_slug}-{compose_project}-{slot}-{quest_id}",
+          },
+          overrideFile: "compose/custom-override.yml",
+          gitWorktreeMount: {
+            mode: "mount",
+            services: ["api"],
+            containerRepoPath: "/workspace/",
+            containerGitDir: "/guild-git/",
+          },
+          startupCmd: ["docker", "compose", "up", "-d", "db"],
+          teardownOnCleanup: false,
+        },
+      },
+    })
+  );
+  assert.equal(fullRes.ok, true);
+  assert.equal(fullRes.value.worktree.enabled, true);
+  assert.equal(fullRes.value.worktree.cleanupOn, "terminal");
+  assert.equal(fullRes.value.worktree.maxSlots, 8);
+  assert.deepEqual(fullRes.value.worktree.dockerCompose.files, [
+    "compose/base.yml",
+    "compose/test.yml",
+  ]);
+  assert.equal(fullRes.value.worktree.dockerCompose.servicePorts.db[0].hostIp, "127.0.0.1");
+  assert.equal(fullRes.value.worktree.dockerCompose.servicePorts.db[0].protocol, "tcp");
+  assert.equal(fullRes.value.worktree.dockerCompose.servicePorts.api[0].hostIp, "::1");
+  assert.equal(fullRes.value.worktree.dockerCompose.gitWorktreeMount.containerRepoPath, "/workspace");
+  assert.equal(fullRes.value.worktree.dockerCompose.gitWorktreeMount.containerGitDir, "/guild-git");
+
+  // getEffectiveProtectedPaths includes overrideFile and dockerCompose.files
+  const effProtected = getEffectiveProtectedPaths(fullRes.value);
+  assert.ok(effProtected.includes("compose/custom-override.yml"));
+  assert.ok(effProtected.includes("compose/base.yml"));
+  assert.ok(effProtected.includes("compose/test.yml"));
+
+  // Invalid configurations rejected with SCHEMA_VIOLATION
+  const invalidRes = validateManifest(
+    minimalManifest({
+      worktree: {
+        enabled: "yes",
+        cleanupOn: "never",
+        maxSlots: 99,
+        extraWtKey: true,
+        dockerCompose: {
+          enabled: true,
+          unknownDcKey: 1,
+          files: ["../outside.yml", "C:/abs.yml", ".git/config"],
+          projectNameTemplate: "{repo_slug}-{bad_token}-{unclosed",
+          portOffsetStep: 0,
+          portEnvVars: {
+            COMPOSE_PROJECT_NAME: 5432,
+            BAD_PORT_ZERO: 0,
+            BAD_PORT_HIGH: 65536,
+          },
+          servicePorts: {
+            db: [
+              { baseHostPort: 5432, containerPort: 5432, hostIp: "[::1]", extraPortKey: 1 },
+              { baseHostPort: 0, containerPort: 70000, hostIp: "127.0.0.1:5432", protocol: "icmp" },
+            ],
+          },
+          env: {
+            GUILD_QUEST_ID: "reserved",
+            BAD_PORT_HIGH: "collides",
+            CUSTOM: "{unknown_placeholder}",
+          },
+          overrideFile: "../escape.yml",
+          gitWorktreeMount: {
+            mode: "mount",
+            services: [],
+            containerRepoPath: "relative/app",
+            containerGitDir: "/app",
+          },
+          startupCmd: [],
+          teardownOnCleanup: "true",
+        },
+      },
+    })
+  );
+  assert.equal(invalidRes.ok, false);
+  assert.equal(invalidRes.code, "SCHEMA_VIOLATION");
+  const errPaths = new Set(invalidRes.errors.map((e) => e.path));
+  assert.ok(errPaths.has("$.worktree.enabled"));
+  assert.ok(errPaths.has("$.worktree.cleanupOn"));
+  assert.ok(errPaths.has("$.worktree.maxSlots"));
+  assert.ok(errPaths.has("$.worktree.extraWtKey"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.unknownDcKey"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.files[0]"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.files[1]"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.files[2]"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.projectNameTemplate"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.portOffsetStep"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.portEnvVars.COMPOSE_PROJECT_NAME"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.portEnvVars.BAD_PORT_ZERO"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.portEnvVars.BAD_PORT_HIGH"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.servicePorts.db[0].hostIp"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.servicePorts.db[0].extraPortKey"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.servicePorts.db[1].baseHostPort"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.servicePorts.db[1].containerPort"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.servicePorts.db[1].hostIp"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.servicePorts.db[1].protocol"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.env.GUILD_QUEST_ID"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.env.BAD_PORT_HIGH"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.env.CUSTOM"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.overrideFile"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.gitWorktreeMount.services"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.gitWorktreeMount.containerRepoPath"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.startupCmd"));
+  assert.ok(errPaths.has("$.worktree.dockerCompose.teardownOnCleanup"));
+});
+
+test("validateLocalConfig supports symmetric global and per-repo worktree settings and rejects unknown keys", () => {
+  const valid = validateLocalConfig({
+    schemaVersion: 1,
+    worktree: {
+      enabled: true,
+      rootDir: "../shared-wt",
+      cleanupOn: "terminal",
+      maxSlots: 12,
+    },
+    repos: {
+      "ticket-rush": {
+        repoPath: "D:/Codes/ticket-rush",
+        worktree: {
+          enabled: false,
+          rootDir: null,
+          cleanupOn: "manual",
+          maxSlots: 4,
+        },
+      },
+    },
+  });
+  assert.equal(valid.ok, true);
+  assert.deepEqual(valid.value.worktree, {
+    enabled: true,
+    rootDir: "../shared-wt",
+    cleanupOn: "terminal",
+    maxSlots: 12,
+  });
+  assert.deepEqual(valid.value.repos["ticket-rush"].worktree, {
+    enabled: false,
+    rootDir: null,
+    cleanupOn: "manual",
+    maxSlots: 4,
+  });
+
+  const invalid = validateLocalConfig({
+    schemaVersion: 1,
+    worktree: { enabled: "nope", maxSlots: 0, extra: true },
+    repos: {
+      demo: {
+        worktree: { cleanupOn: "invalid", maxSlots: 65, badKey: 1 },
+      },
+    },
+  });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.code, "SCHEMA_VIOLATION");
+  const paths = new Set(invalid.errors.map((e) => e.path));
+  assert.ok(paths.has("$.worktree.enabled"));
+  assert.ok(paths.has("$.worktree.maxSlots"));
+  assert.ok(paths.has("$.worktree.extra"));
+  assert.ok(paths.has("$.repos.demo.worktree.cleanupOn"));
+  assert.ok(paths.has("$.repos.demo.worktree.maxSlots"));
+  assert.ok(paths.has("$.repos.demo.worktree.badKey"));
 });
