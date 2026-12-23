@@ -1,8 +1,9 @@
 # The Guild — Agent-Agnostic Software Factory
 
 * **Author:** Ramon Bezerra
-* **Status:** Proposed
+* **Status:** Implemented (living design; see repository code for latest post-MVP details)
 * **Date:** 2026-12-02
+* **Last Updated:** 2026-12-23
 
 ---
 
@@ -260,8 +261,11 @@ Repository rules live in a portable manifest stored inside The Guild (`the-guild
   "branchTemplate": "feature/issue-{issue_number}-{slug}",
   "commitStyle": "conventional",
   "defaultLenses": ["zoom-out", "design", "readiness"],
+  "goldfishConcurrency": 1,
   "paladinEnabled": false,
+  "illusionistEnabled": false,
   "contextFiles": ["AGENTS.md", "docs/design.md"],
+  "contextExcludeDirs": [],
   "protectedPaths": [
     ".github/workflows/**",
     "docker-compose*.yml",
@@ -272,6 +276,24 @@ Repository rules live in a portable manifest stored inside The Guild (`the-guild
   "testFilePatterns": ["test/**", "*_test.*", "*.test.*"],
   "retryLimits": { "spec": 5, "gauntlet": 3, "paladin": 2, "maxArtificerAttempts": 5 },
   "timeoutsSec": { "sage": 300, "goldfish": 240, "artificer": 600, "paladin": 240, "gauntlet": 300, "bard": 240 },
+  "artificerParallel": {
+    "enabled": false,
+    "maxWorkers": 2,
+    "maxPlanRetries": 2,
+    "plannerTimeoutSec": 180,
+    "workerTimeoutSec": null,
+    "fallbackToSingle": true,
+    "minFilesForWaves": null
+  },
+  "artificerSandbox": {
+    "enabled": false,
+    "image": null
+  },
+  "worktree": {
+    "enabled": false,
+    "cleanupOn": "pr_opened",
+    "maxSlots": 16
+  },
   "handoffHooks": [
     {
       "name": "progress-log",
@@ -308,6 +330,10 @@ Machine-specific checkout paths, host Git global transport flags (prepended befo
   "defaultAdapter": "agy",
   "model": null,
   "effort": null,
+  "goldfishConcurrency": null,
+  "artificerParallel": { "enabled": false, "maxWorkers": 2, "minFilesForWaves": null },
+  "artificerSandbox": { "enabled": false, "image": null, "passthroughEnv": [], "mounts": [] },
+  "worktree": { "enabled": false, "rootDir": null, "cleanupOn": "pr_opened", "maxSlots": 16 },
   "secretEnvVars": ["CUSTOM_API_TOKEN"],
   "adapters": { "agy": { "binaryPath": null } },
   "repos": {
@@ -490,31 +516,31 @@ Implementation is partitioned into five incremental phases so the repository rem
 
 #### Phase 1 Files
 
-1. **`the-guild/package.json` (Create)**
+1. **`the-guild/package.json` (Create)** — [package.json](../../package.json)
    * Declare `"name": "the-guild"`, `"type": "module"`, `"engines": { "node": ">=22.0.0" }`, zero third-party runtime dependencies, `"bin": { "guild": "./bin/guild.mjs" }`, and `"scripts": { "test": "node --test" }` (Node auto-discovers `test/**/*.test.mjs` identically across Windows and POSIX).
-2. **`the-guild/.gitignore` (Create)**
+2. **`the-guild/.gitignore` (Create)** — [.gitignore](../../.gitignore)
    * Ignore `quests/`, `guild.local.json`, `.runtime/`, `*.log`, `.env`, and `node_modules/` so quest artifacts, workstation-local settings, ephemeral runtime isolation directories, raw logs, `.env` secrets, and third-party directories are not committed.
-3. **`the-guild/README.md` (Create)**
+3. **`the-guild/README.md` (Create)** — [README.md](../../README.md)
    * Document Windows/POSIX prerequisites (`node >= 22`, `git >= 2.24`, `gh`, `docker`, `agy.exe` v1.5.22), the RPG-to-engineering role table, all `guild` CLI subcommands/exit codes, portable `repos/<name>.json` vs. local `guild.local.json`, and Checkpoints 1 & 2.
-4. **`the-guild/schemas/review-report.schema.json` (Create)**
+4. **`the-guild/schemas/review-report.schema.json` (Create)** — [review-report.schema.json](../../schemas/review-report.schema.json)
    * Define `{ verdict: "APPROVE"|"REQUEST_CHANGES", summary: string, findings: [{ severity: "blocker"|"major"|"nit", file: string, line?: integer, issue: string, fix: string }] }`, passed via `outputSchemaPath` when opt-in Paladin runs.
-5. **`the-guild/src/core/validators.mjs` (Create)**
+5. **`the-guild/src/core/validators.mjs` (Create)** — [validators.mjs](../../src/core/validators.mjs)
    * Export `validateManifest(obj)`, `validateLocalConfig(obj, { fromFile = true } = {})`, `validateReviewReport(obj)` returning `{ ok: true, value }` or `{ ok: false, code: "SCHEMA_VIOLATION", errors: [{ path, message }] }`.
    * Built-in defaults injected during manifest normalization when optional fields are omitted: `contextFiles: []`, `protectedPaths: [".github/workflows/**", "docker-compose*.yml", "**/Dockerfile*", "Makefile", "scripts/**"]`, `defaultLenses: ["zoom-out", "design", "readiness"]`, `paladinEnabled: false`, `testFilePatterns: ["test/**", "*_test.*", "*.test.*"]`, `retryLimits: { spec: 5, gauntlet: 3, paladin: 2, maxArtificerAttempts: 5 }`, `timeoutsSec: { sage: 300, goldfish: 240, artificer: 600, paladin: 240, gauntlet: 300, bard: 240 }`. Allowed `defaultLenses` items: `"zoom-out" | "design" | "readiness" | "combined"`. `validateManifest` requires `schemaVersion === 1`, non-empty `name`, `baseBranch`, `branchTemplate`, `commitStyle === "conventional"`, and `gauntlet.commands` (each element requiring non-empty `name` and non-empty `string[]` `cmd`, defaulting `{ required: true, continueOnFail: false }`; optional `preflightCmd` must be non-empty `string[]`).
    * `validateLocalConfig(obj, { fromFile = true } = {})` requires `schemaVersion === 1` when `fromFile === true` (defaults to `1` on absent-file `{}`), injects defaults `{ defaultAdapter: "agy", model: null, effort: null, secretEnvVars: [], adapters: {}, repos: {} }`, validates `secretEnvVars` as `string[]`, and validates each `repos[k]` as `{ repoPath?: string, gitGlobalArgs?: string[] }`.
    * Export `validateMarkdownArtifact(text)` -> `{ ok: true, markdown }` or `{ ok: false, errors: string[] }`: normalizes `CRLF -> LF`, strips a single outer ```` ```markdown ... ``` ```` or ```` ```md ... ``` ```` code fence if it wraps the entire response, and rejects if non-whitespace character count `< 40` OR no line matches `/^#\s+\S+/m`.
    * Export `findUnresolvedCheckpoints(specMarkdown)` -> `string[]`: scans line-by-line outside fenced code blocks (` ``` ` / `~~~`), excluding lines inside any section matching `/^##\s+(Post-PR|DM Checklist)\b/i` until the next H1/H2 heading, and returns any line containing `🛑`.
-6. **`the-guild/src/core/redactor.mjs` (Create)**
-   * Export `redact(text, secretValues)` and `createRedactingLineTransform(secretValues)`: strips `(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}`, `github_pat_[A-Za-z0-9_]{20,}`, `\bsk-[A-Za-z0-9_-]{16,}`, `AIza[0-9A-Za-z_-]{20,}`, `Bearer\s+[A-Za-z0-9._~+/=-]{8,}`, `(?:postgres|postgresql):\/\/[^:\s]+:[^@\s]+@` (replacing `user:pass` with `[REDACTED]`), and multi-line `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`.
+6. **`the-guild/src/core/redactor.mjs` (Create)** — [redactor.mjs](../../src/core/redactor.mjs)
+   * Export `redact(text, secretValues)` and `createRedactingLineTransform(secretValues)`: strips `(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}`, `github_pat_[A-Za-z0-9_]{20,}`, `\bsk-[A-Za-z0-9_-]{16,}`, `AIza[0-9A-Za-z_-]{20,}`, `\bya29\.[A-Za-z0-9._-]{20,}`, `Bearer\s+[A-Za-z0-9._~+/=-]{8,}`, `(?:postgres|postgresql):\/\/[^:\s]+:[^@\s]+@` (replacing `user:pass` with `[REDACTED]`), and multi-line `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`.
    * Matches literal, `JSON.stringify(val).slice(1, -1)`, and `encodeURIComponent(val)` forms for registered secret env values (`>= 8`-char minimum length guard; `GH_TOKEN`/`GITHUB_TOKEN` always registered when set).
    * `createRedactingLineTransform` buffers incomplete trailing lines up to a `65536`-byte cap (retaining a `256`-byte tail overlap window on forced flush, flushing remainder on EOF) and buffers active PEM blocks up to a `32768`-byte PEM cap before flushing redacted lines.
-7. **`the-guild/src/core/process.mjs` (Create)**
+7. **`the-guild/src/core/process.mjs` (Create)** — [process.mjs](../../src/core/process.mjs)
    * Export `ensureRuntimeDirs(guildRoot)` creating gitignored `the-guild/.runtime/{empty-gh-config,empty-gitconfig-dir,empty-hooks}` and empty `the-guild/.runtime/empty-gitconfig` on demand.
    * Export `buildAgentEnv({ baseEnv, requiredEnvVars, runtimeDirs, secretEnvNames })` -> `{ env, secretValues }`: forwards Windows/POSIX OS vars (`PATH`, `SYSTEMROOT`, `TEMP`, `TMPDIR`, `HOME`, `LOCALAPPDATA`, `USERPROFILE`, `APPDATA`, `COMSPEC`), proxy vars (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`), and adapter `requiredEnvVars.passthrough` + `requiredEnvVars.secret` (auto-registering `secret` values >= 8 chars plus `secretEnvNames` into `secretValues`). Injects SCM/SSH neutralizers compatible with both Git `>= 2.24` and Git `>= 2.32`: `GH_CONFIG_DIR=runtimeDirs.emptyGhConfig`, `GIT_CONFIG_NOSYSTEM=1`, `XDG_CONFIG_HOME=runtimeDirs.emptyGitConfigDir`, `GIT_CONFIG_GLOBAL=runtimeDirs.emptyGitConfigFile`, `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=""`, `SSH_AUTH_SOCK=""`, `GIT_SSH_COMMAND` (`cmd /c exit 1` on Windows / `false` on POSIX), `GIT_CONFIG_COUNT="2"`, `GIT_CONFIG_KEY_0="credential.helper"`, `GIT_CONFIG_VALUE_0=""`, `GIT_CONFIG_KEY_1="core.sshCommand"`, `GIT_CONFIG_VALUE_1=<same failing ssh cmd>`.
    * Export `killProcessTree(pid)`: on Windows spawns `taskkill /PID <pid> /T /F`, treating exit `128` or "not found" as non-fatal already-exited PID; on POSIX calls `process.kill(-pid, "SIGKILL")` ignoring `ESRCH`.
    * Export `spawnProcess({ command, args, cwd, env, stdinText = null, timeoutMs, stdoutFile = null, stderrFile = null, secretValues, onVerboseLine = null })` -> `{ exitCode, durationMs, timedOut, stdoutText, stderrText }`: resolves Windows binaries (rejecting `.cmd`/`.bat` shims under `shell: false`), pipes `stdinText`, captures in memory up to a `4 MB` safety cap while streaming redacted lines to `stdoutFile`/`stderrFile` when non-null (and `process.stderr` when `onVerboseLine` is enabled), and calls `killProcessTree` on timeout.
    * Export `createAdapterExec({ cwd, env, secretValues, logDir = null, logPrefix = "cmd", onVerboseLine = null })` returning `async exec({ command, args, stdinText = null, timeoutMs, logName = null }) -> Promise<{ exitCode, durationMs, timedOut, stdoutText, stderrText }>` (invoking `spawnProcess` with optional `logDir`/`logPrefix`/`logName` paths so `doctor` probes run with null log files and adapters never write unredacted log files directly), plus `cleanupDockerContainers(questId)` (best-effort `docker ps -q --filter label=guild.quest=<questId>` -> `docker rm -f`).
-8. **`the-guild/src/core/store.mjs` (Create)**
+8. **`the-guild/src/core/store.mjs` (Create)** — [store.mjs](../../src/core/store.mjs)
    * Quest store root: `the-guild/quests/<repo-slug>/issue-<N>/<quest-id>/` with subdirectories `artifacts/`, `logs/`, `drafts/`. Generate `<quest-id>` as `<repo-slug>-issue-<N>-<YYYYMMDD-HHMMSS>-<4hex>` (`crypto.randomBytes(2).toString("hex")`); export `findQuestDir(guildRoot, questId)` scanning `the-guild/quests/` and throwing a clear ambiguity/not-found error if missing.
    * Exact `state.json` v1 schema: `{ schemaVersion: 1, questId, repoSlug, state, interruptedState, adapter, model, effort, paladinEnabled, lenses, baseBranch, branchName, issueSnapshot: { number, title, body, labels, state, url }, issueBodySha256, baseSha, lastCheckpointSha, specRevision, substeps, checkpoint1: { specSha256, manualDiffPath, approvedAt }, retryCounts: { spec, gauntlet, paladin, artificerAttempts }, grantedRetries: { spec, gauntlet, paladin, artificerAttempts }, publishing: { squashedSha, pushedSha, prNumber, prUrl }, escalation: { reason, failedState, summary, archiveDir, occurredAt }, pr: { number, url, state }, createdAt, updatedAt }` where `substeps[specRevision]` stores `{ mode: "initial"|"revise"|"re_audit", draft?: {path,sha256}, lenses: { [name]: {path,sha256} }, summary?: {path,sha256}, synthesize?: {path,sha256}, revise?: {path,sha256} }`.
    * Exact 17-value `eventType` enum: `quest_started`, `substep_completed`, `goldfish_completed`, `spec_ready`, `spec_revised`, `spec_approved`, `attempt_started`, `attempt_checkpointed`, `gauntlet_passed`, `gauntlet_failed`, `paladin_reviewed`, `pr_squashed`, `pr_pushed`, `pr_opened`, `quest_paused`, `quest_blocked`, `quest_terminal`.
@@ -522,12 +548,12 @@ Implementation is partitioned into five incremental phases so the repository rem
    * Two-tier locking under `the-guild/quests/<repo-slug>/`:
      * `.proc.lock`: JSON `{ pid, startedAtUtc, questId, repoSlug, canonicalRepoPath, acquiredAt }` created atomically via `fs.openSync(..., "wx")`. On `EEXIST`, verify liveness on Windows via `powershell.exe -NoProfile -Command "(Get-Process -Id <pid> -ErrorAction SilentlyContinue).StartTime.ToUniversalTime().ToString('o')"` (`<= 2000ms` delta from `startedAtUtc`; POSIX `process.kill(pid, 0)`) and reclaim stale dead-PID locks.
      * `active-checkout.json`: `{ questId, repoSlug, branchName, acquiredAt }` acquired when entering `IMPLEMENTING` and released on `AWAITING_PR_APPROVAL`, `ABORTED`, `COMPLETED`, or `FAILED`.
-9. **`the-guild/src/config/manifest.mjs` (Create)**
+9. **`the-guild/src/config/manifest.mjs` (Create)** — [manifest.mjs](../../src/config/manifest.mjs)
    * Export `resolveConfig({ guildRoot, repoArg, configArg, cliOverrides })`: loads local config from `the-guild/guild.local.json` (or `{}` with `{ fromFile: false }` validated by `validateLocalConfig`), resolves `<repo-slug>` from `--config`'s `manifest.name` or `--repo <path-or-name>` (matching key in `localConfig.repos`, reverse-matching canonical path lowercased on `win32` only, or `path.basename(resolvedPath)`), loads manifest from `--config` or `the-guild/repos/<repo-slug>.json`, validates via `validateManifest`, and merges precedence strictly `CLI (non-undefined) > guild.local.json (non-null) > manifest (non-undefined) > built-in defaults`.
    * Export `slugifyTitle(title, maxLen = 40)` (NFD strip marks -> ASCII lowercase -> `[^a-z0-9]+` to `-` -> trim `-` -> truncate 40 chars -> `"task"` fallback) and `resolveBranchName(template, issueSnapshot, branchOverride)`.
-10. **`the-guild/src/core/context-pack.mjs` (Create)**
+10. **`the-guild/src/core/context-pack.mjs` (Create)** — [context-pack.mjs](../../src/core/context-pack.mjs)
     * Export `ensureFreshContextPack(questDir, repoPath, manifest, issueSnapshot, secretValues)`: enforces strict `65536`-byte cap and truncation order: (1) Issue snapshot (if > 48 KB alone, hard-truncate with marker leaving >= 16 KB for metadata), (2) `git log --oneline -10`, (3) bounded file tree (max 200 entries excluding `.git`, `_build`, `deps`, `node_modules`), (4) `manifest.contextFiles` sorted within remaining budget (skipping missing optional files with a chronicle warning; full content if `<= 16384` bytes; Markdown > 16 KB -> path + `#..###` heading TOC with line numbers while tracking ` ``` ` / `~~~` fences so `#` comments in code blocks are ignored; non-Markdown > 16 KB -> first 64 lines + byte note). Runs `redact()`, computes SHA-256, and writes `artifacts/context-pack.md` only if digest differs.
-11. **`the-guild/test/fixtures/review-report.fixtures.json`, `the-guild/test/fixtures/agy-envelope.fixtures.json`, `the-guild/test/validators.test.mjs`, `the-guild/test/redactor.test.mjs`, `the-guild/test/store.test.mjs`, `the-guild/test/config-context.test.mjs` (Create)**
+11. **[`review-report.fixtures.json`](../../test/fixtures/review-report.fixtures.json), [`agy-envelope.fixtures.json`](../../test/fixtures/agy-envelope.fixtures.json), [`validators.test.mjs`](../../test/validators.test.mjs), [`redactor.test.mjs`](../../test/redactor.test.mjs), [`store.test.mjs`](../../test/store.test.mjs), [`config-context.test.mjs`](../../test/config-context.test.mjs) (Create)**
     * `validators.test.mjs`: Parity checks linking `schemas/review-report.schema.json` with `validateReviewReport`, manifest/localConfig defaults (empty `{}` vs `fromFile: true`), `validateMarkdownArtifact` fence-strip / 40-char / `#` heading checks, and `findUnresolvedCheckpoints` fence & Post-PR section exclusion.
     * `redactor.test.mjs`: Pattern scrubbing (`ghp_`, tightened `sk-`, `AIza`, `Bearer`, `postgres://`/`postgresql://`), chunk-split & 32 KB-capped PEM blocks, 64 KB / 256-byte overlap boundary, JSON/URL-escaped secrets, `>= 8` char guard.
     * `store.test.mjs`: `state.json` atomic NTFS retry, `repairChronicle` trailing-line recovery, same-minute `<quest-id>` uniqueness, `.proc.lock` PID/start-time reclamation, `active-checkout.json` release states (including `FAILED`).
@@ -535,7 +561,7 @@ Implementation is partitioned into five incremental phases so the repository rem
 
 #### Phase 2 Files
 
-12. **`the-guild/src/core/git.mjs` (Create)**
+12. **`the-guild/src/core/git.mjs` (Create)** — [git.mjs](../../src/core/git.mjs)
     * Every control-plane Git call injects `[...gitGlobalArgs, "-c", "core.hooksPath=" + emptyHooksDir, "-c", "commit.gpgsign=false"]` **strictly before** the Git subcommand.
     * `assertCleanWorkingTree`, `getCurrentBranch`, `getHeadSha`, `switchBranch`, `getDiff(repoPath, fromSha, toSha)`.
     * `checkBaseSync(repoPath, baseBranch, gitGlobalArgs, { offline })`: fetches `origin <baseBranch>` unless `offline` and returns `{ ahead, behind, headSha, originSha }`.
@@ -548,55 +574,55 @@ Implementation is partitioned into five incremental phases so the repository rem
     * `archiveAndRollback(repoPath, lastCheckpointSha, archiveDir, preIgnoredSet)`: exports tracked diff (`tracked.patch`) + newly created untracked/ignored files to external `archiveDir`, runs `git reset --hard <lastCheckpointSha>`, `git clean -fd`, and deletes only newly created ignored files absent from `preIgnoredSet`.
     * `createSquashedCommit(repoPath, baseSha, lastCheckpointSha, message)`: plumbing `git commit-tree <lastCheckpointSha>^{tree} -p <baseSha> -m <message>`, `git update-ref`, `git reset --hard <squashedSha>` (also exports `detectUnpersistedSquash(repoPath, baseSha, lastCheckpointSha)`).
     * `diffFilesNoIndex(baselinePath, editedPath)`: normalizes LF inputs, treats exit codes `0` and `1` as non-error output and `> 1` as failure.
-13. **`the-guild/src/core/github.mjs` (Create)**
+13. **`the-guild/src/core/github.mjs` (Create)** — [github.mjs](../../src/core/github.mjs)
     * Control-plane-only `gh` CLI wrapper: `checkAuth()`, `listOpenIssues(repoPath)`, `viewIssue(repoPath, issueNumber)`, `findOpenPullRequest(repoPath, headBranch)`, `createPullRequest({ repoPath, base, head, title, bodyFile })`, and `viewPullRequestState(repoPath, prNumber)`.
-14. **`the-guild/src/core/gauntlet.mjs` (Create)**
+14. **`the-guild/src/core/gauntlet.mjs` (Create)** — [gauntlet.mjs](../../src/core/gauntlet.mjs)
     * Export `runPreflight({ preflightCmd, repoPath, timeoutMs, questId, logFile, secretValues })` (also invoked by `doctor.mjs` when `preflightCmd` is configured; `engine.mjs` routes `GAUNTLET` preflight failures directly to `BLOCKED_DM` without incrementing `retryCounts.gauntlet`).
     * Export `runGauntlet({ manifest, repoPath, questId, attempt, logFile, reportOutPath, secretValues })`: executes with `cwd: repoPath`, splices `["--label", "guild.quest=" + questId]` at index `3` whenever a command starts with `["docker", "compose", "run"]`, applies `manifest.timeoutsSec.gauntlet` per command, stops immediately on failed `required: true` unless `continueOnFail: true`, keeps `verdict: "PASS"` if only `required: false` commands fail, allocates `Math.floor(12288 / failedCommands.length)` bytes keeping the **tail lines** of each failed command output, and writes `artifacts/gauntlet-report-<attempt>.json` (`{ schemaVersion: 1, attempt, verdict: "PASS"|"FAIL", preflightOk, commands: [{ name, required, exitCode, durationMs, passed }], excerpt, logPath }`).
-15. **`the-guild/test/git.test.mjs`, `the-guild/test/gauntlet.test.mjs` (Create)**
+15. **[`git.test.mjs`](../../test/git.test.mjs), [`gauntlet.test.mjs`](../../test/gauntlet.test.mjs) (Create)**
     * Cover preflight, branch collision refusal, pre-subcommand `gitGlobalArgs`, idempotent `pushBranch`, checkpoint commits & `attempt-<N>.patch`, external archive + new-`.env` deletion preserving `.env.example` & pre-existing `.env`, working-tree vs `baseSha` & `listModifiedPreexistingTests` flagging, `:(glob,icase)` blocking (including `api/Dockerfile.dev`), empty hooks dir + `--no-verify`, `commit-tree` squash & unpersisted-squash detection, `diffFilesNoIndex` exit `1`, Gauntlet `--label` splicing, `continueOnFail`, `required: false` pass preservation, and 12 KB tail-preserving excerpt splits.
 
 #### Phase 3 Files
 
-16. **`the-guild/src/adapters/index.mjs` (Create)**
+16. **`the-guild/src/adapters/index.mjs` (Create)** — [index.mjs](../../src/adapters/index.mjs)
     * Export `getAdapter(name, localConfig)` returning an initialized `"agy"` or `"mock"` adapter instance bound to `localConfig` (exposing `probe(exec)`, `requiredEnvVars()`, and `run(request)`).
-17. **`the-guild/src/adapters/agy.mjs` (Create)**
+17. **`the-guild/src/adapters/agy.mjs` (Create)** — [agy.mjs](../../src/adapters/agy.mjs)
     * `probe(exec)`: Resolve binary in exact order: `localConfig.adapters?.agy?.binaryPath` -> `PATH` -> `%LOCALAPPDATA%\agy\bin\agy.exe`; run `--version` (returns informative version string) and `usage` (parse 4-column TSV `<family>\t<window>\t<percent>%\t<reset_iso8601>`, failing probe on non-zero exit and warning in `details` if any window reports `0%`).
     * `requiredEnvVars()`: `{ passthrough: ["AGY_ACCOUNT"], secret: [] }`.
     * `run(request)`: Pass `--add-dir <path.dirname(promptFile)>`, `--print=Follow every instruction in the file: ${promptFile}` (via argv array without literal shell quotes, keeping argv compact below 8,191 chars), `--output-format json`, `--print-timeout <Math.max(10, Math.floor(timeoutMs/1000) - 10)>s`, `--mode plan --sandbox` for `read_only` (omitting `--disable-slash-commands` so `--mode plan` remains effective), or `--mode accept-edits --sandbox --disable-slash-commands` for `workspace_write`, plus optional `["--json-schema", outputSchemaPath]`, `--model`, `--effort`.
     * Envelope & error parsing: Parse final JSON object `{ conversation_id, status, response, error, duration_seconds, num_turns, usage: { input_tokens, output_tokens, ... }, finished_reason }` into `{ resultText, structuredOutput?, usage }` (using `test/fixtures/agy-envelope.fixtures.json`). When `outputSchemaPath` is set, extract `structuredOutput` via `JSON.parse` on `response` after stripping optional ```` ```json ... ``` ```` fences (mapping JSON parse failure to `status: "crash"`). Map `AGY_ERROR: {...}` `reason`/`status` and stderr patterns (`DEADLINE_EXCEEDED`/`print_timeout` -> `timeout`; `RESOURCE_EXHAUSTED` + `retryable: true` or `429`/`retry-after` -> `rate_limited`; `RESOURCE_EXHAUSTED` + `retryable: false` or `quota exceeded` -> `quota_exhausted`; `UNAUTHENTICATED`/login errors -> `auth_error`; empty whitespace `response` on exit 0 -> `crash`).
-18. **`the-guild/src/adapters/mock.mjs` (Create)**
+18. **`the-guild/src/adapters/mock.mjs` (Create)** — [mock.mjs](../../src/adapters/mock.mjs)
     * Export `setMockScenario(steps)` / `resetMockScenario()` (plus reading `GUILD_MOCK_SCENARIO_FILE` JSON when invoked as a CLI subprocess in tests) supporting deterministic simulated results, file edits, illegal mutations/commits, `.env` creation, `rate_limited`, `quota_exhausted`, `timeout`, malformed Markdown, and invalid JSON.
-19. **`the-guild/test/agy-adapter.test.mjs` (Create)**
+19. **`the-guild/test/agy-adapter.test.mjs` (Create)** — [agy-adapter.test.mjs](../../test/agy-adapter.test.mjs)
     * Verify binary precedence, `--add-dir` + `--print=` + `<sec>s` `--print-timeout` + `--mode plan` without `--disable-slash-commands` + `--json-schema <path>`, SCM/SSH env isolation across Git 2.24 & 2.32, JSON envelope unwrapping + `structuredOutput` fence stripping against `agy-envelope.fixtures.json`, `AGY_ERROR` classification, empty exit-0 -> `crash`, and `usage` TSV parsing.
 
 #### Phase 4 Files
 
 20. **Prompt Templates (10 Markdown Files — Create)**
-    * `the-guild/prompts/egm/sage-draft.md`: Audit live repo code and embedded `context-pack.md`, catch stale plan snippets, place runtime-only interactive or explanation steps targeting `docs/notes/*` (such as `SQL.Sandbox` notes and `make iex` observations) under `## Post-PR DM Checklist`, mark unresolved architectural questions with `- 🛑 ...`, return raw Markdown to stdout only.
-    * `the-guild/prompts/egm/goldfish-combined.md`, `the-guild/prompts/egm/goldfish-zoom-out.md`, `the-guild/prompts/egm/goldfish-design.md`, `the-guild/prompts/egm/goldfish-readiness.md`: Fresh-context lens prompts emitting findings formatted strictly as `- [BLOCKER] ...`, `- [MAJOR] ...`, `- [NIT] ...` bullets to stdout.
-    * `the-guild/prompts/egm/sage-synthesize.md`: Reconcile embedded `artifacts/spec.draft.md` and `artifacts/goldfish-summary.md` against live repo state into final `spec.md`.
-    * `the-guild/prompts/egm/sage-revise.md`: Apply embedded DM `artifacts/spec-diff.patch` feedback onto `spec.baseline.md` while preserving untouched sections.
-    * `the-guild/prompts/roles/artificer.md`: Instruct Artificer to disregard conflicting target-repo `AGENTS.md` directives about Docker execution, commits/pushes, `docs/notes/*` edits, or PR creation.
-    * `the-guild/prompts/roles/paladin.md`: Instruct opt-in Paladin to audit embedded `spec.md`, diff, and Gauntlet output into the structured `review-report.schema.json` verdict.
-    * `the-guild/prompts/roles/bard.md`: Instruct offline Bard (`pt-BR` or `en`) to draft technical narrative from redacted `events.jsonl`, `spec.md`, `artifacts/goldfish-summary.md`, and saved `artifacts/attempt-*.patch` diffs.
+    * [`prompts/egm/sage-draft.md`](../../prompts/egm/sage-draft.md): Audit live repo code and embedded `context-pack.md`, catch stale plan snippets, place runtime-only interactive or explanation steps targeting `docs/notes/*` (such as `SQL.Sandbox` notes and `make iex` observations) under `## Post-PR DM Checklist`, mark unresolved architectural questions with `- 🛑 ...`, return raw Markdown to stdout only.
+    * [`prompts/egm/goldfish-combined.md`](../../prompts/egm/goldfish-combined.md), [`prompts/egm/goldfish-zoom-out.md`](../../prompts/egm/goldfish-zoom-out.md), [`prompts/egm/goldfish-design.md`](../../prompts/egm/goldfish-design.md), [`prompts/egm/goldfish-readiness.md`](../../prompts/egm/goldfish-readiness.md): Fresh-context lens prompts emitting findings formatted strictly as `- [BLOCKER] ...`, `- [MAJOR] ...`, `- [NIT] ...` bullets to stdout.
+    * [`prompts/egm/sage-synthesize.md`](../../prompts/egm/sage-synthesize.md): Reconcile embedded `artifacts/spec.draft.md` and `artifacts/goldfish-summary.md` against live repo state into final `spec.md`.
+    * [`prompts/egm/sage-revise.md`](../../prompts/egm/sage-revise.md): Apply embedded DM `artifacts/spec-diff.patch` feedback onto `spec.baseline.md` while preserving untouched sections.
+    * [`prompts/roles/artificer.md`](../../prompts/roles/artificer.md): Instruct Artificer to disregard conflicting target-repo `AGENTS.md` directives about Docker execution, commits/pushes, `docs/notes/*` edits, or PR creation.
+    * [`prompts/roles/paladin.md`](../../prompts/roles/paladin.md): Instruct opt-in Paladin to audit embedded `spec.md`, diff, and Gauntlet output into the structured `review-report.schema.json` verdict.
+    * [`prompts/roles/bard.md`](../../prompts/roles/bard.md): Instruct offline Bard (`pt-BR` or `en`) to draft technical narrative from redacted `events.jsonl`, `spec.md`, `artifacts/goldfish-summary.md`, and saved `artifacts/attempt-*.patch` diffs.
 21. **Role Modules (4 Modules — Create)**
     * All role modules write each assembled prompt to `<questDir>/logs/prompt-<step>.md` and inline all required quest-store inputs inside `promptFile` (subject to existing caps) so sandboxed agents never require cross-directory reads inside `questDir/`.
-    * `the-guild/src/roles/sage.mjs`: Run sequential initial EGM (`sage-draft` -> Goldfish lenses -> deterministic `artifacts/goldfish-summary.md` with `/^[-*]\s*\[(BLOCKER|MAJOR|NIT)\]/gim` severity table -> `sage-synthesize`) and `quest revise` (`artifacts/spec-diff.patch` persisted before adapter call -> `sage-revise`, or on `--re-audit` `sage-revise` updating `artifacts/spec.draft.md` -> Goldfish lenses -> `sage-synthesize`), recording `substeps[specRevision].mode` (`"initial" | "revise" | "re_audit"`) so `resumeQuest` restores the exact path. Retry `validateMarkdownArtifact` failures up to `retryLimits.spec` cumulative per `specRevision`, checkpoint each sub-step in `state.json.substeps[specRevision]`, emit `goldfish_completed` events for Goldfish lenses, and enforce `git.assertUnchangedRepo` after every call.
-    * `the-guild/src/roles/artificer.mjs`: Compute attempt `N = retryCounts.artificerAttempts + 1`, refresh `context-pack.md`, snapshot ignored files, run adapter with `permissionMode: "workspace_write"` and no `outputSchemaPath`, save prose to `artifacts/artificer-attempt-<N>.md`, run `git.auditWriteChanges`, retry zero-diff exits with diagnostics up to `maxArtificerAttempts`, and create checkpoint commit + `artifacts/attempt-<N>.patch`.
-    * `the-guild/src/roles/paladin.mjs`: Invoked only when `paladinEnabled === true`. Diff `baseSha..HEAD`, run `read_only` adapter with `outputSchemaPath: schemas/review-report.schema.json`, enforce `git.assertUnchangedRepo`, validate via `validators.validateReviewReport` (routing invalid output directly to `BLOCKED_DM` without incrementing `retryCounts.paladin`), write `artifacts/review-report-<attempt>.json`.
-    * `the-guild/src/roles/bard.mjs`: Valid for `AWAITING_PR_APPROVAL`, `COMPLETED`, or `ABORTED` (only if `spec.md` or `events.jsonl` exists; treats `state.json.pr` and `attempt-*.patch` as optional for pre-PR aborts, capping included patch diffs at `32 KB` with truncation markers). Run `read_only` adapter in quest dir and write `drafts/article-<lang>.md`.
-22. **`the-guild/src/fsm/engine.mjs` (Create)**
+    * [`src/roles/sage.mjs`](../../src/roles/sage.mjs): Run sequential initial EGM (`sage-draft` -> Goldfish lenses -> deterministic `artifacts/goldfish-summary.md` with `/^[-*]\s*\[(BLOCKER|MAJOR|NIT)\]/gim` severity table -> `sage-synthesize`) and `quest revise` (`artifacts/spec-diff.patch` persisted before adapter call -> `sage-revise`, or on `--re-audit` `sage-revise` updating `artifacts/spec.draft.md` -> Goldfish lenses -> `sage-synthesize`), recording `substeps[specRevision].mode` (`"initial" | "revise" | "re_audit"`) so `resumeQuest` restores the exact path. Retry `validateMarkdownArtifact` failures up to `retryLimits.spec` cumulative per `specRevision`, checkpoint each sub-step in `state.json.substeps[specRevision]`, emit `goldfish_completed` events for Goldfish lenses, and enforce `git.assertUnchangedRepo` after every call.
+    * [`src/roles/artificer.mjs`](../../src/roles/artificer.mjs): Compute attempt `N = retryCounts.artificerAttempts + 1`, refresh `context-pack.md`, snapshot ignored files, run adapter with `permissionMode: "workspace_write"` and no `outputSchemaPath`, save prose to `artifacts/artificer-attempt-<N>.md`, run `git.auditWriteChanges`, retry zero-diff exits with diagnostics up to `maxArtificerAttempts`, and create checkpoint commit + `artifacts/attempt-<N>.patch`.
+    * [`src/roles/paladin.mjs`](../../src/roles/paladin.mjs): Invoked only when `paladinEnabled === true`. Diff `baseSha..HEAD`, run `read_only` adapter with `outputSchemaPath: schemas/review-report.schema.json`, enforce `git.assertUnchangedRepo`, validate via `validators.validateReviewReport` (routing invalid output directly to `BLOCKED_DM` without incrementing `retryCounts.paladin`), write `artifacts/review-report-<attempt>.json`.
+    * [`src/roles/bard.mjs`](../../src/roles/bard.mjs): Valid for `AWAITING_PR_APPROVAL`, `COMPLETED`, or `ABORTED` (only if `spec.md` or `events.jsonl` exists; treats `state.json.pr` and `attempt-*.patch` as optional for pre-PR aborts, capping included patch diffs at `32 KB` with truncation markers). Run `read_only` adapter in quest dir and write `drafts/article-<lang>.md`.
+22. **`the-guild/src/fsm/engine.mjs` (Create)** — [engine.mjs](../../src/fsm/engine.mjs)
     * Implement `startQuest`, `reviseSpec`, `approveSpec`, `resumeQuest`, and `abortQuest` across all FSM states (`INIT`, `ANALYZING`, `AWAITING_SPEC_APPROVAL`, `IMPLEMENTING`, `GAUNTLET`, `PALADIN`, `PR_PUBLISHING`, `AWAITING_PR_APPROVAL`, `PAUSED_QUOTA`, `BLOCKED_DM`, `COMPLETED`, `ABORTED`, `FAILED`).
     * Enforce bounded `rate_limited` backoff (`3` retries, `<= 60s` total) and cumulative retry caps (`spec -> retryLimits.spec`, `gauntlet -> retryLimits.gauntlet`, `paladin -> retryLimits.paladin`, `artificerAttempts -> retryLimits.maxArtificerAttempts`, checking `retryCounts[k] < limit + (grantedRetries[k] ?? 0)`). When `resume --grant-retries <N>` runs from `BLOCKED_DM` after retry exhaustion, increment `grantedRetries[failedGate]` by `N` and—when `failedState` is `GAUNTLET` or `PALADIN`—also ensure `grantedRetries.artificerAttempts` increases by `N`.
     * Enforce two-tier checkout locking (`.proc.lock` + `active-checkout.json`), `SIGKILL` crash recovery + `detectUnpersistedSquash`, `approve` guards (`findUnresolvedCheckpoints` unless `--allow-open-checkpoints`, `manualDiffPath` capture + `spec.baseline.md` update on direct edit, `issueBodySha256` & `checkBaseSync` `--force` guards), and lease-ownership guard on `abortQuest` (running archive/rollback/branch-switch ONLY if `activeCheckout?.questId === questId`, skipping repo Git mutations when aborting from `ANALYZING`, `AWAITING_SPEC_APPROVAL`, or `AWAITING_PR_APPROVAL`).
     * In `PR_PUBLISHING`, derive commit `feat(issue-<N>): <normalized-issue-title>` (<= 72 chars) and PR title `[Issue #<N>] <issue-title>`, build redacted PR body (Issue link + approved spec summary + Gauntlet verification summary + `listModifiedPreexistingTests` across `baseSha..lastCheckpointSha`), run plumbing `createSquashedCommit` -> `pushBranch` -> `findOpenPullRequest` / `createPullRequest`, release checkout lease, and update `state.json.pr`.
-23. **`the-guild/src/commands/doctor.mjs`, `the-guild/src/commands/quest.mjs`, `the-guild/src/commands/bard.mjs`, `the-guild/bin/guild.mjs` (Create)**
+23. **[`doctor.mjs`](../../src/commands/doctor.mjs), [`quest.mjs`](../../src/commands/quest.mjs), [`bard.mjs`](../../src/commands/bard.mjs), [`guild.mjs`](../../bin/guild.mjs) (Create)**
     * `bin/guild.mjs`: Define `parseArgs` with `strict: true` (booleans: `with-paladin`, `re-audit`, `allow-open-checkpoints`, `force`, `to-base`, `verbose`, `help` with `short: "h"`; strings: `repo`, `config`, `issue`, `lenses`, `branch`, `adapter`, `model`, `effort`, `grant-retries`, `lang`), deterministic exit codes (`0` ok/checkpoint pause, `1` CLI usage/unrecoverable error, `2` `PAUSED_QUOTA`, `3` `BLOCKED_DM`), and re-entrant-safe `SIGINT`/`SIGTERM` handler awaiting child process-tree kill, Docker cleanup, and `writeState` before `process.exit(130)`.
     * `commands/doctor.mjs`: Pass/fail preflight table verifying `node >= 22`, `git >= 2.24`, `gh auth status`, `git.assertCleanWorkingTree`, `git.checkBaseSync`, `gauntlet.runPreflight` (when `preflightCmd` is configured), Docker availability (when any Gauntlet command invokes `docker`), and adapter `probe(exec)`.
     * `commands/quest.mjs`: Interactive picker for TTY `quest start` (number or issue selection; fails with exit `1` demanding `--issue <N>` in non-TTY or when 0 open issues exist), `quest status` listing all quests if `<quest-id>` omitted, and subcommand dispatch.
     * `commands/bard.mjs`: Dispatch `src/roles/bard.mjs` and print draft path.
-24. **`the-guild/test/fsm.test.mjs` (Create)**
+24. **`the-guild/test/fsm.test.mjs` (Create)** — [fsm.test.mjs](../../test/fsm.test.mjs)
     * Using `mock.mjs` + temporary local Git repos, test scenarios `(a)`–`(l)`:
       * `(a)` Happy path (Paladin off + `--with-paladin`) through `revise` (`sage-revise`, zero-diff rejection, `--re-audit`) + direct edited `approve` (`🛑` blocking, `issueBodySha256`/`baseBranch` `--force`) -> `GAUNTLET` -> optional `PALADIN` -> `PR_PUBLISHING`.
       * `(b)` Gauntlet failure -> incremental Attempt 2 on top of Attempt 1 -> pass; `(c)` Attempt 2 quota pause -> external archive + rollback preserving Attempt 1 -> `resume --adapter`.
@@ -606,7 +632,7 @@ Implementation is partitioned into five incremental phases so the repository rem
 
 #### Phase 5 Files & Operational Prep
 
-25. **`the-guild/repos/ticket-rush.json` and `the-guild/guild.local.example.json` (Create)**
+25. **[`repos/ticket-rush.json`](../../repos/ticket-rush.json) and [`guild.local.example.json`](../../guild.local.example.json) (Create)**
     * `repos/ticket-rush.json` (portable): `schemaVersion: 1`, `name: "ticket-rush"`, `baseBranch: "main"`, `branchTemplate: "feature/issue-{issue_number}-{slug}"`, `commitStyle: "conventional"`, `defaultLenses: ["zoom-out", "design", "readiness"]`, `paladinEnabled: false`, `contextFiles: ["AGENTS.md", "docs/2026-11-25-ticket-rush-design.md", "docs/plans/2026-11-25-ticket-rush-implementation-plan.md", "docs/notes/progress.md"]`, `protectedPaths: [".github/workflows/**", "docker-compose*.yml", "**/Dockerfile*", "Makefile", "scripts/**", "docs/notes/**"]`, `testFilePatterns: ["api/test/**", "*_test.exs"]`, `retryLimits` & `timeoutsSec` populated, `gauntlet.preflightCmd: ["docker", "compose", "exec", "-T", "db", "pg_isready", "-U", "postgres"]`, `gauntlet.commands`: `test` (`["docker", "compose", "run", "--rm", "-e", "MIX_ENV=test", "api", "mix", "test"]`, `required: true, continueOnFail: true`), `compile-strict` (`["docker", "compose", "run", "--rm", "-e", "MIX_ENV=test", "api", "mix", "compile", "--warnings-as-errors"]`, `required: true`), `format-check` (`["docker", "compose", "run", "--rm", "api", "mix", "format", "--check-formatted"]`, `required: false`).
     * `guild.local.example.json` (committed template copied locally to gitignored `guild.local.json`): `schemaVersion: 1`, `defaultAdapter: "agy"`, `model: null`, `effort: null`, `secretEnvVars: []`, `adapters: { agy: { binaryPath: null } }`, `repos: { "ticket-rush": { repoPath: "<local-checkout-path>", gitGlobalArgs: ["-c", "http.sslBackend=schannel"] } }`.
 26. **`../ticket-rush` Operational Preparation (Prerequisite, No Committed Guild Files)**
