@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Schema validators, built-in defaults, and Markdown validation/checkpoint helpers
  * for The Guild control plane.
@@ -270,7 +271,7 @@ function isValidIpv6(ip) {
   if (typeof ip !== "string" || ip.length === 0) {
     return false;
   }
-  if (/[\s\[\]%]/.test(ip) || !ip.includes(":")) {
+  if (/[\s[\]%]/.test(ip) || !ip.includes(":")) {
     return false;
   }
   const doubleColonParts = ip.split("::");
@@ -466,7 +467,7 @@ function validateManifestWorktree(rawWorktree, errors) {
     if (!isPlainObject(dcRaw)) {
       errors.push({ path: dcBase, message: "must be an object" });
     } else {
-      const dc = normalized.dockerCompose;
+      const dc = /** @type {Record<string, any>} */ (normalized.dockerCompose);
       for (const key of Object.keys(dcRaw)) {
         if (!DOCKER_COMPOSE_KEYS.has(key)) {
           errors.push({ path: `${dcBase}.${key}`, message: `unknown property '${key}'` });
@@ -682,7 +683,7 @@ function validateManifestWorktree(rawWorktree, errors) {
         if (!isPlainObject(gwmRaw)) {
           errors.push({ path: gwmBase, message: "must be an object" });
         } else {
-          const gwm = dc.gitWorktreeMount;
+          const gwm = /** @type {Record<string, any>} */ (dc.gitWorktreeMount);
           for (const key of Object.keys(gwmRaw)) {
             if (!GIT_WORKTREE_MOUNT_KEYS.has(key)) {
               errors.push({ path: `${gwmBase}.${key}`, message: `unknown property '${key}'` });
@@ -1099,7 +1100,7 @@ export function validateManifest(obj) {
   const retryLimits = validateIntMap(obj.retryLimits, DEFAULT_RETRY_LIMITS, "$.retryLimits", errors, { min: 0 });
   const timeoutsSec = validateIntMap(obj.timeoutsSec, DEFAULT_TIMEOUTS_SEC, "$.timeoutsSec", errors, { min: 1 });
 
-  const artificerParallel = { ...DEFAULT_ARTIFICER_PARALLEL };
+  const artificerParallel = /** @type {Record<string, any>} */ ({ ...DEFAULT_ARTIFICER_PARALLEL });
   if (obj.artificerParallel !== undefined) {
     if (!isPlainObject(obj.artificerParallel)) {
       errors.push({ path: "$.artificerParallel", message: "must be an object" });
@@ -1257,6 +1258,7 @@ export function validateManifest(obj) {
 
   const worktree = validateManifestWorktree(obj.worktree, errors);
 
+  /** @type {{ commands: any[], preflightCmd?: string[] }} */
   const normalizedGauntlet = { commands: [] };
   if (!isPlainObject(obj.gauntlet)) {
     errors.push({ path: "$.gauntlet", message: "must be an object" });
@@ -1476,6 +1478,7 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
     localWorktree = validateLocalWorktreeObject(obj.worktree, "$.worktree", errors);
   }
 
+  /** @type {Record<string, any> | undefined} */
   let localArtificerParallel;
   if (obj.artificerParallel !== undefined) {
     if (!isPlainObject(obj.artificerParallel)) {
@@ -1668,7 +1671,7 @@ const TOML_OPEN_RE = /^\+\+\+[ \t]*$/;
 const TOML_CLOSE_RE = /^\+\+\+[ \t]*$/;
 const TOML_KEY_VALUE_RE =
   /^(?:[A-Za-z0-9_-]+|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')(?:[ \t]*\.[ \t]*(?:[A-Za-z0-9_-]+|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'))*[ \t]*=/;
-const TOML_TABLE_HEADER_RE = /^(?:\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\])[ \t]*(?:#.*)?$/;
+const TOML_TABLE_HEADER_RE = /^(?:\[\[[^[\]\n]+\]\]|\[[^[\]\n]+\])[ \t]*(?:#.*)?$/;
 const TOML_MULTILINE_TERM_RE = /^(?:"""|''')[ \t]*(?:#.*)?$/;
 
 function matchFenceOpen(line) {
@@ -2548,7 +2551,7 @@ function normalizeCandidateSpecFile(rawToken, { allowBareRootFile = false } = {}
   if (
     token.includes("://") ||
     /^mailto:/i.test(token) ||
-    /[<>*?{}\[\]]/.test(token) ||
+    /[<>*?{}[\]]/.test(token) ||
     token.startsWith("/") ||
     token.startsWith("\\") ||
     /^[A-Za-z]:/.test(token)

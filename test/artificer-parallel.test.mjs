@@ -10,7 +10,7 @@ import { resetMockScenario, setMockScenario } from "../src/adapters/mock.mjs";
 import { createSignalHandler, parseGuildCliArgs } from "../bin/guild.mjs";
 import { runQuestCommand } from "../src/commands/quest.mjs";
 import { createCheckpointCommit, createWorktree, getHeadSha, listWorktrees } from "../src/core/git.mjs";
-import { readEvents, readState, writeState } from "../src/core/store.mjs";
+import { readEvents, readState } from "../src/core/store.mjs";
 import {
   abortQuest,
   approveSpec,
@@ -399,10 +399,14 @@ describe("parallel wave-based Artificer execution", () => {
           clearTimeout(safetyTimer);
         } else if (wave2EnteredCount === 2) {
           // Hold briefly while both slots are active so an uncapped 3rd worker would raise peakWave2 to 3
-          await new Promise((r) => setTimeout(r, 100));
+          await new Promise((r) => {
+            setTimeout(r, 100);
+          });
           releaseWave2Barrier();
         } else {
-          await new Promise((r) => setTimeout(r, 20));
+          await new Promise((r) => {
+            setTimeout(r, 20);
+          });
         }
         inFlightWave2 -= 1;
 

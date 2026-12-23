@@ -52,7 +52,7 @@ afterEach(() => {
   }
 });
 
-function sampleState(guildRoot, overrides = {}) {
+function sampleState(_guildRoot, overrides = {}) {
   const now = overrides.now ?? new Date("2026-12-02T15:00:12.000Z");
   const repoSlug = overrides.repoSlug ?? "ticket-rush";
   const issueNumber = overrides.issueNumber ?? 4;
@@ -642,7 +642,9 @@ describe("acquireProcessLock (.proc.lock)", () => {
     // Spawn a short-lived child process and wait for exit so its PID is guaranteed dead
     const child = spawn(process.execPath, ["-e", "process.exit(0)"]);
     const deadPid = child.pid;
-    await new Promise((resolve) => child.once("exit", resolve));
+    await new Promise((resolve) => {
+      child.once("exit", resolve);
+    });
 
     fs.writeFileSync(
       lockPath,
@@ -741,7 +743,9 @@ describe("acquireProcessLock (.proc.lock)", () => {
       );
 
       child.kill();
-      await new Promise((resolve) => child.once("exit", resolve));
+      await new Promise((resolve) => {
+        child.once("exit", resolve);
+      });
 
       const afterKill = await acquireProcessLock(
         guildRoot,
@@ -1024,7 +1028,9 @@ describe("per-quest process locks, repo git lock, and worktree slot leases", () 
           active += 1;
           maxConcurrent = Math.max(maxConcurrent, active);
           order.push(`start-${n}`);
-          await new Promise((r) => setTimeout(r, 25));
+          await new Promise((r) => {
+            setTimeout(r, 25);
+          });
           order.push(`end-${n}`);
           active -= 1;
         })

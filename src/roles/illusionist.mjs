@@ -24,6 +24,10 @@ import {
   validateMarkdownArtifact,
 } from "../core/validators.mjs";
 
+/**
+ * @param {string} status
+ * @returns {"PAUSED_QUOTA" | "BLOCKED_DM"}
+ */
 function mapAdapterFailureToPauseOrBlock(status) {
   if (status === "quota_exhausted" || status === "rate_limited") {
     return "PAUSED_QUOTA";

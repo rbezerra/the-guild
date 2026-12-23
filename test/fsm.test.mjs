@@ -15,7 +15,6 @@ import { canonicalizePath } from "../src/config/manifest.mjs";
 import { getCurrentBranch, getHeadSha } from "../src/core/git.mjs";
 import {
   acquireProcessLock,
-  computeSha256,
   createInitialState,
   initQuestStore,
   readCheckoutLease,
@@ -647,7 +646,7 @@ describe("FSM and CLI integration tests (scenarios a-l)", () => {
   });
 
   it("(e) transient rate_limited backoff (<= 3 retries, <= 60s budget, instant via sleepFn)", async () => {
-    const { guildRoot, repoSlug, manifest } = setupTestEnv();
+    const { guildRoot, repoSlug: _repoSlug, manifest } = setupTestEnv();
     const sleeps = [];
     const sleepFn = async (ms) => {
       sleeps.push(ms);
@@ -726,7 +725,7 @@ describe("FSM and CLI integration tests (scenarios a-l)", () => {
   });
 
   it("(g) crash/push/PR failure mid-PR_PUBLISHING (adopt unpersisted squash, push fail -> BLOCKED_DM -> resume, adopt existing PR, remote SHA divergence)", async () => {
-    const { guildRoot, repoDir, bareDir, repoSlug } = setupTestEnv();
+    const { guildRoot, repoDir: _repoDir, bareDir, repoSlug } = setupTestEnv();
     const gh = makeFakeGithub({ createPrError: "GitHub API 502" });
     const sleepFn = async () => {};
 

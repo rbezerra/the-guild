@@ -16,8 +16,14 @@ import { HANDOFF_PLACEHOLDER_RE, normalizeHandoffTargetPath } from "./validators
 const SUMMARY_MAX_CHARS = 1500;
 const TRUNCATION_SUFFIX = "\n...[truncated]";
 
+/**
+ * @param {string} code
+ * @param {string} message
+ * @param {Record<string, any>} [details]
+ * @returns {import("./types.mjs").GuildError}
+ */
 function createHandoffError(code, message, details = {}) {
-  const err = new Error(message);
+  const err = /** @type {import("./types.mjs").GuildError} */ (new Error(message));
   err.code = code;
   Object.assign(err, details);
   return err;

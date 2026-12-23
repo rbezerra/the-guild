@@ -13,6 +13,10 @@ import { appendEvent, writeArtifact } from "../core/store.mjs";
 import { summarizeUsageForScope } from "../core/usage.mjs";
 import { DEFAULT_TIMEOUTS_SEC, validateReviewReport } from "../core/validators.mjs";
 
+/**
+ * @param {string} status
+ * @returns {"PAUSED_QUOTA" | "BLOCKED_DM"}
+ */
 function mapAdapterFailureToPauseOrBlock(status) {
   if (status === "quota_exhausted" || status === "rate_limited") {
     return "PAUSED_QUOTA";

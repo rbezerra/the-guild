@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { applyDockerComposeArgs } from "./docker-compose.mjs";
 import { buildFailureSummary } from "./gauntlet-parser.mjs";
-import { spawnProcess } from "./process.mjs";
+import { spawnProcess, withSystemCaNodeOptions } from "./process.mjs";
 import { safeNotify } from "./progress.mjs";
 import { collectSecretValues, redact } from "./redactor.mjs";
 
@@ -35,7 +35,7 @@ function sanitizeGauntletEnv(env) {
     isWin ? key.toUpperCase() === "NODE_TEST_CONTEXT" : key === "NODE_TEST_CONTEXT";
   const keys = Object.keys(env);
   if (!keys.some(isNodeTestContext)) {
-    return env;
+    return withSystemCaNodeOptions(env);
   }
   const cleaned = {};
   for (const key of keys) {
@@ -43,7 +43,7 @@ function sanitizeGauntletEnv(env) {
       cleaned[key] = env[key];
     }
   }
-  return cleaned;
+  return withSystemCaNodeOptions(cleaned);
 }
 
 function openSingleLogStream(logFile) {
@@ -286,7 +286,7 @@ export async function runPreflight({
   logFile = null,
   secretValues = [],
   onVerboseLine = null,
-  onProgress = null,
+  onProgress: _onProgress = null,
   env = process.env,
   exec = null,
   composeContext = null,

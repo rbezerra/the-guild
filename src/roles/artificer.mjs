@@ -46,6 +46,10 @@ const SECURITY_AUDIT_CODES = new Set([
   "OWNED_PATH_VIOLATION",
 ]);
 
+/**
+ * @param {string} status
+ * @returns {"PAUSED_QUOTA" | "BLOCKED_DM"}
+ */
 function mapAdapterFailureToPauseOrBlock(status) {
   if (status === "quota_exhausted" || status === "rate_limited") {
     return "PAUSED_QUOTA";
@@ -306,6 +310,10 @@ function findExpectedResumedHeadSha(artificerState) {
   return artificerState?.attemptBaseSha ?? null;
 }
 
+/**
+ * @param {any[]} failedWorkers
+ * @returns {{ pauseOrBlock: "PAUSED_QUOTA" | "BLOCKED_DM", primary: any }}
+ */
 function pickFailureOutcome(failedWorkers) {
   const security = failedWorkers.find(
     (w) => w.failureKind === "security" || SECURITY_AUDIT_CODES.has(w.errorCode)
@@ -327,7 +335,7 @@ function pickFailureOutcome(failedWorkers) {
  * Execute an Artificer implementation attempt in either classic single-Artificer mode
  * or contract-first parallel wave mode with isolated ephemeral `git worktree` sub-workers.
  *
- * @param {object} params
+ * @param {{ persistState?: import("../core/types.mjs").StatePersister, [key: string]: any }} params
  * @returns {Promise<
  *   | { ok: true, attempt: number, checkpointSha: string, patchPath: string, filesChanged: string[], modifiedPreexistingTests: string[], summaryText: string, durationMs: number, usage: object | null, taskBreakdown: object, waveSummary?: object }
  *   | { ok: false, pauseOrBlock?: "PAUSED_QUOTA" | "BLOCKED_DM", reason: string, zeroDiff?: boolean, archivedDir?: string, attempt: number }
@@ -864,7 +872,7 @@ export async function runArtificerAttempt({
           ok: false,
           attempt,
           zeroDiff: true,
-          ...(attempt >= maxAttempts ? { pauseOrBlock: "BLOCKED_DM" } : {}),
+          ...(attempt >= maxAttempts ? { pauseOrBlock: /** @type {"BLOCKED_DM"} */ ("BLOCKED_DM") } : {}),
           reason: auditErr.message,
         };
       }

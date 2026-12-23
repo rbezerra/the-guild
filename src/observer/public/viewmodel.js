@@ -323,6 +323,7 @@ export function formatGoldBreakdown(usage, { includeZero = false } = {}) {
 }
 
 function createEmptyGoldBucket({ includeTasks = false } = {}) {
+  /** @type {{ inputTokens: number, outputTokens: number, thinkingTokens: number, cacheReadTokens: number, totalTokens: number, calls: number, estimatedCalls: number, unmeasuredCalls: number, durationMs: number, tasks?: Record<string, any> }} */
   const bucket = {
     inputTokens: 0,
     outputTokens: 0,
@@ -1954,6 +1955,7 @@ export function projectReplayViewModel({ baseViewModel, events = [], upToIndex =
       reason: null,
       failedState: null,
       summary: null,
+      code: null,
     },
     pr: {
       number: null,

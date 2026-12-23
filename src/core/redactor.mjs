@@ -102,7 +102,7 @@ export function redact(text, secretValues = []) {
   }
 
   for (const { re, replace } of PATTERN_SCRUBBERS) {
-    out = out.replace(re, replace);
+    out = typeof replace === "function" ? out.replace(re, replace) : out.replace(re, replace);
   }
 
   return out;

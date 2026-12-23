@@ -39,6 +39,24 @@
   "gauntlet": {
     "commands": [
       {
+        "name": "lint",
+        "cmd": ["node", "tools/check.mjs", "lint"],
+        "required": true,
+        "continueOnFail": false
+      },
+      {
+        "name": "typecheck",
+        "cmd": ["node", "tools/check.mjs", "typecheck"],
+        "required": true,
+        "continueOnFail": false
+      },
+      {
+        "name": "test:unit",
+        "cmd": ["node", "tools/check.mjs", "test:unit"],
+        "required": true,
+        "continueOnFail": false
+      },
+      {
         "name": "test",
         "cmd": ["node", "--test"],
         "required": true,

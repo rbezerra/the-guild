@@ -586,6 +586,16 @@ test("buildAgentEnv preserves proxy and TLS CA bundle vars while stripping Antig
     assert.equal(env.GH_TOKEN, undefined);
     assert.equal(env.ANTIGRAVITY_APP_DATA_DIR, undefined);
     assert.equal(env.AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP, undefined);
+    if (process.allowedNodeEnvironmentFlags?.has("--use-system-ca")) {
+      assert.match(env.NODE_OPTIONS ?? "", /(?:^|\s)--use-system-ca(?:\s|$)/);
+      const { env: env2 } = buildAgentEnv({
+        baseEnv: env,
+        requiredEnvVars: { passthrough: ["NODE_OPTIONS"], secret: [] },
+        runtimeDirs,
+      });
+      const matches = (env2.NODE_OPTIONS ?? "").match(/--use-system-ca/g) ?? [];
+      assert.equal(matches.length, 1);
+    }
   } finally {
     fs.rmSync(guildRoot, { recursive: true, force: true });
   }

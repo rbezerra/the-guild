@@ -12,6 +12,7 @@ const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 const ANSI_ESC_2BYTE_RE = /\x1b[@-Z\\-_]/g;
 
+// oxlint-disable-next-line eslint/no-misleading-character-class
 const ZERO_WIDTH_STRIP_RE = /[\u200c\u200d\ufe00-\ufe0f\ufeff\u00ad]/g;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
 
@@ -306,7 +307,7 @@ function padRightVisible(styledStr, targetWidth) {
 export function createCliAnimator({
   stream = process.stderr,
   noAnim = false,
-  verbose = false,
+  verbose: _verbose = false,
   env = process.env,
   platform = process.platform,
   frameIntervalMs = 140,
