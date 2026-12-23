@@ -29,8 +29,8 @@
 
 ## Configuration
 
-* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `illusionistEnabled`, `paladinEnabled`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits` (including `retryLimits.illusionist`, default `3`), `timeoutsSec` (including `timeoutsSec.illusionist`, default `300`), optional `handoffHooks`, optional `worktree` (including `dockerCompose` overrides), and `gauntlet` commands without machine-local paths.
-* **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, `roleOverrides`, `artificerParallel` overrides, `worktree` overrides (global and per-repo `repos.<slug>.worktree`), adapter binary overrides, and `secretEnvVars`.
+* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `goldfishConcurrency` (integer `1..4`, default `1` to run Goldfish lenses sequentially unless opted into bounded parallelism), `illusionistEnabled`, `paladinEnabled`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits` (including `retryLimits.illusionist`, default `3`), `timeoutsSec` (including `timeoutsSec.illusionist`, default `300`), optional `handoffHooks`, optional `worktree` (including `dockerCompose` overrides), and `gauntlet` commands without machine-local paths.
+* **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, `goldfishConcurrency` (integer `1..4` or `null`), `roleOverrides`, `artificerParallel` overrides, `worktree` overrides (global and per-repo `repos.<slug>.worktree`), adapter binary overrides, and `secretEnvVars`.
 
 ### Cost-Tiered Role Overrides, Wave Tuning & Gauntlet Timeouts
 
@@ -112,10 +112,10 @@ Multiple quests can run concurrently against the same target repository by enabl
 ## CLI Subcommands
 
 * `guild doctor [--repo <path-or-name> | --config <path>] [--no-anim] [--verbose]`
-* `guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--branch <name>] [--with-illusionist] [--with-paladin] [--worktree | --no-worktree] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]`
-* `guild quest revise <quest-id> [--re-audit] [--no-comments] [--no-anim] [--verbose]`
+* `guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--goldfish-concurrency <N>] [--branch <name>] [--with-illusionist] [--with-paladin] [--worktree | --no-worktree] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]`
+* `guild quest revise <quest-id> [--re-audit] [--goldfish-concurrency <N>] [--no-comments] [--no-anim] [--verbose]`
 * `guild quest approve <quest-id> [--with-paladin] [--worktree | --no-worktree] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]`
-* `guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]`
+* `guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--goldfish-concurrency <N>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]`
 * `guild quest status [<quest-id>]`
 * `guild quest abort <quest-id> [--to-base]`
 * `guild gc [--repo <slug>] [--dry-run] [--keep-last <N>] [--max-age <days>] [--logs-max-age <days>] [--archive-max-age <days>] [--no-worktrees] [--json]`

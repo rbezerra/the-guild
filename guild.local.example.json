@@ -3,6 +3,7 @@
   "defaultAdapter": "agy",
   "model": null,
   "effort": null,
+  "goldfishConcurrency": null,
   "secretEnvVars": [],
   "worktree": {
     "enabled": false,

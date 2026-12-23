@@ -212,7 +212,7 @@ export async function assertCleanWorkingTree(repoPath, opts = {}) {
     repoPath,
     ["status", "--porcelain"],
     opts,
-    { extraGlobalArgs: ["-c", "core.quotepath=false"] }
+    { extraGlobalArgs: ["--no-optional-locks", "-c", "core.quotepath=false"] }
   );
   const entries = parsePorcelainStatus(result.stdoutText);
   if (entries.length > 0) {
@@ -498,7 +498,7 @@ export async function assertUnchangedRepo(repoPath, expectedHeadSha, opts = {}) 
     repoPath,
     ["status", "--porcelain"],
     opts,
-    { extraGlobalArgs: ["-c", "core.quotepath=false"] }
+    { extraGlobalArgs: ["--no-optional-locks", "-c", "core.quotepath=false"] }
   );
   const entries = parsePorcelainStatus(statusResult.stdoutText);
   if (entries.length > 0) {
@@ -535,7 +535,7 @@ export async function snapshotIgnoredFiles(repoPath, opts = {}) {
     repoPath,
     ["status", "--porcelain", "-uall", "--ignored"],
     opts,
-    { extraGlobalArgs: ["-c", "core.quotepath=false"] }
+    { extraGlobalArgs: ["--no-optional-locks", "-c", "core.quotepath=false"] }
   );
   const ignored = new Set();
   for (const entry of parsePorcelainStatus(result.stdoutText)) {
