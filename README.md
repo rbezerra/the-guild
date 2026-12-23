@@ -10,7 +10,7 @@
 * **Git** `>= 2.24`
 * **GitHub CLI (`gh`)** authenticated (`gh auth status`)
 * **Docker** (when any configured Gauntlet command invokes `docker`)
-* **Antigravity CLI (`agy.exe` `v1.5.22`)** on `PATH`, `%LOCALAPPDATA%\agy\bin\agy.exe`, or configured in `guild.local.json`
+* **Coding-Agent CLI (at least one):** Antigravity CLI (`agy`), Claude Code CLI (`claude`), OpenAI Codex CLI (`codex`), or Google Gemini CLI (`gemini`) on `PATH` or configured via `guild.local.json` (`adapters.<name>.binaryPath`)
 
 ## Party Roles & Engineering Mapping
 
@@ -30,7 +30,23 @@
 ## Configuration
 
 * **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `goldfishConcurrency` (integer `1..4`, default `1` to run Goldfish lenses sequentially unless opted into bounded parallelism), `illusionistEnabled`, `paladinEnabled`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits` (including `retryLimits.illusionist`, default `3`), `timeoutsSec` (including `timeoutsSec.illusionist`, default `300`), optional `handoffHooks`, optional `worktree` (including `dockerCompose` overrides), and `gauntlet` commands without machine-local paths.
-* **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, `goldfishConcurrency` (integer `1..4` or `null`), `roleOverrides`, `artificerParallel` overrides, `worktree` overrides (global and per-repo `repos.<slug>.worktree`), adapter binary overrides, and `secretEnvVars`.
+* **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter` (`agy`, `claude`, `codex`, `gemini`, or `mock`), `model`/`effort`, `goldfishConcurrency` (integer `1..4` or `null`), `roleOverrides`, `artificerParallel` overrides, `worktree` overrides (global and per-repo `repos.<slug>.worktree`), adapter binary overrides (`adapters.<name>.binaryPath`), and `secretEnvVars`.
+
+### Coding-Agent CLI Adapters (`agy`, `claude`, `codex`, `gemini`, `mock`)
+
+All adapters implement the normalized `AgentAdapter` contract (`probe`, `requiredEnvVars`, `run`) while keeping process execution (`shell: false`), allowlisted environments, SCM/SSH credential neutralization, and secret redaction inside The Guild's host control plane:
+
+| Adapter | CLI Binary | Auth / Environment Variables | Notes |
+| :--- | :--- | :--- | :--- |
+| **`agy`** | `agy` / `agy.exe` | `AGY_ACCOUNT` (passthrough) | Supports native `--json-schema`, `--model`, `--effort`, and `agy usage` quota checks |
+| **`claude`** | `claude` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` (secret); `CLAUDE_CONFIG_DIR`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_VERTEX`, `CLOUD_ML_REGION`, `ANTHROPIC_VERTEX_PROJECT_ID`, `GOOGLE_APPLICATION_CREDENTIALS` (passthrough) | Uses `--permission-mode plan` (`read_only`) / `--permission-mode acceptEdits --disallowedTools Bash` (`workspace_write`), native `--json-schema`, `--model`, `--effort` |
+| **`codex`** | `codex` | `OPENAI_API_KEY`, `CODEX_API_KEY` (secret); `CODEX_HOME`, `OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID` (passthrough) | Uses `codex exec --json --sandbox read-only` / `workspace-write`, `--model`, `-c model_reasoning_effort=...`, prompt-injected JSON Schema |
+| **`gemini`** | `gemini` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` (secret); `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_APPLICATION_CREDENTIALS`, `GEMINI_CLI_HOME` (passthrough) | Uses `--output-format json --approval-mode plan` / `auto_edit`, `--model`, prompt-injected JSON Schema (`effort` ignored) |
+| **`mock`** | in-process | `GUILD_MOCK_SCENARIO_FILE` (passthrough) | Offline deterministic scenario runner for automated tests |
+
+* **Adapter selection & mid-quest switching:** Override `defaultAdapter` per command via `--adapter <name>` on `guild doctor`, `guild quest start`, `guild quest resume` (e.g., switching vendors after `PAUSED_QUOTA`), and `guild bard`. When switching to a different vendor adapter without passing `--model`, The Guild automatically bypasses `guild.local.json` `model` / `roleOverrides.<role>.model` and clears stale cross-vendor persisted models so the alternate CLI falls back to its own default model (while preserving cross-vendor `effort` overrides).
+* **Windows npm `.cmd` shim resolution:** Global npm installs of `claude`, `codex`, and `gemini` place extensionless POSIX scripts, `.ps1` scripts, and `.cmd` shims in `%APPDATA%\npm\`. Under `shell: false`, The Guild skips extensionless POSIX scripts and `.ps1` files on Windows, prefers native `.exe`/`.com` binaries, and automatically unwraps standard npm `.cmd` shims to `process.execPath` (`node.exe`) + the resolved `.js` entrypoint.
+* **POSIX `XDG_CONFIG_HOME` isolation:** To neutralize host Git/GitHub credentials, agent subprocesses run with `XDG_CONFIG_HOME` redirected to `.runtime/empty-gitconfig-dir`. On Linux/macOS, CLIs using `~/.claude`, `~/.codex`, or `~/.gemini` via `HOME` work directly; if your credentials or Google Application Default Credentials (ADC) live under `$XDG_CONFIG_HOME`, set the corresponding explicit variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `GEMINI_CLI_HOME`).
 
 ### Cost-Tiered Role Overrides, Wave Tuning & Gauntlet Timeouts
 
@@ -111,7 +127,7 @@ Multiple quests can run concurrently against the same target repository by enabl
 
 ## CLI Subcommands
 
-* `guild doctor [--repo <path-or-name> | --config <path>] [--no-anim] [--verbose]`
+* `guild doctor [--repo <path-or-name> | --config <path>] [--adapter <name>] [--no-anim] [--verbose]`
 * `guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--goldfish-concurrency <N>] [--branch <name>] [--with-illusionist] [--with-paladin] [--worktree | --no-worktree] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]`
 * `guild quest revise <quest-id> [--re-audit] [--goldfish-concurrency <N>] [--no-comments] [--no-anim] [--verbose]`
 * `guild quest approve <quest-id> [--with-paladin] [--worktree | --no-worktree] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]`
@@ -119,7 +135,7 @@ Multiple quests can run concurrently against the same target repository by enabl
 * `guild quest status [<quest-id>]`
 * `guild quest abort <quest-id> [--to-base]`
 * `guild gc [--repo <slug>] [--dry-run] [--keep-last <N>] [--max-age <days>] [--logs-max-age <days>] [--archive-max-age <days>] [--no-worktrees] [--json]`
-* `guild bard <quest-id> [--lang pt-BR|en] [--no-anim] [--verbose]`
+* `guild bard <quest-id> [--lang pt-BR|en] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]`
 * `guild ui [--port 4173] [--host 127.0.0.1] [--quest <quest-id>] [--repo <name>] [--poll-ms 1000] [--open]`
 
 ### Built-In CLI Persona Animations

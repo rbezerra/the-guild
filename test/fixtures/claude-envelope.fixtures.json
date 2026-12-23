@@ -1,0 +1,87 @@
+{
+  "successText": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"# Spec\\n\\nReady from Claude.\",\"total_cost_usd\":0.042,\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":200,\"output_tokens\":300,\"cache_read_input_tokens\":500}}",
+    "stderr": ""
+  },
+  "successEventArray": {
+    "exitCode": 0,
+    "stdout": "[{\"type\":\"system\",\"subtype\":\"init\"},{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Working...\"}]}},{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"# Array Result\\n\\nCompleted.\",\"total_cost_usd\":0.015,\"usage\":{\"input_tokens\":400,\"output_tokens\":100}}]",
+    "stderr": ""
+  },
+  "successStructuredNative": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"I reviewed the changes and everything looks great.\",\"structured_output\":{\"verdict\":\"APPROVE\",\"summary\":\"Looks solid\",\"findings\":[]},\"usage\":{\"input_tokens\":800,\"output_tokens\":120}}",
+    "stderr": ""
+  },
+  "successStructuredFenced": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"```json\\n{\\\"verdict\\\":\\\"APPROVE\\\",\\\"summary\\\":\\\"Clean diff\\\",\\\"findings\\\":[]}\\n```\",\"usage\":{\"input_tokens\":500,\"output_tokens\":90}}",
+    "stderr": ""
+  },
+  "successStructuredProseWithBrace": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Review note: check { config block before finalizing.\\n{\\\"verdict\\\":\\\"REQUEST_CHANGES\\\",\\\"summary\\\":\\\"One finding\\\",\\\"findings\\\":[{\\\"severity\\\":\\\"major\\\",\\\"file\\\":\\\"src/a.mjs\\\",\\\"line\\\":12,\\\"issue\\\":\\\"Bug\\\",\\\"fix\\\":\\\"Fix bug\\\"}]}\",\"usage\":{\"input_tokens\":600,\"output_tokens\":140}}",
+    "stderr": ""
+  },
+  "emptyUsage": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"# Spec\\n\\nNo usage reported.\",\"usage\":{}}",
+    "stderr": ""
+  },
+  "emptyResponseExitZero": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"   \\n\",\"usage\":{\"input_tokens\":50,\"output_tokens\":0}}",
+    "stderr": ""
+  },
+  "invalidStructuredArray": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"[1, 2, 3]\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}",
+    "stderr": ""
+  },
+  "invalidStructuredMalformed": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{not valid json\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}",
+    "stderr": ""
+  },
+  "quotaMaxBudget": {
+    "exitCode": 1,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"error_max_budget_usd\",\"is_error\":true,\"result\":\"Exceeded max budget USD\",\"usage\":{\"input_tokens\":200,\"output_tokens\":10}}",
+    "stderr": ""
+  },
+  "quotaCreditBalance": {
+    "exitCode": 1,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"\",\"errors\":[\"Your credit balance is too low to access the Anthropic API.\"]}",
+    "stderr": ""
+  },
+  "rateLimited": {
+    "exitCode": 1,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"API Error 429: rate_limit_error (requests per minute exceeded)\"}",
+    "stderr": ""
+  },
+  "overloaded": {
+    "exitCode": 1,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"API Error 529: overloaded_error\"}",
+    "stderr": ""
+  },
+  "authError": {
+    "exitCode": 1,
+    "stdout": "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"authentication_error: invalid_api_key\"}",
+    "stderr": "HTTP 401 Unauthorized"
+  },
+  "timeoutError": {
+    "exitCode": 1,
+    "stdout": "",
+    "stderr": "Request timed out (ETIMEDOUT)"
+  },
+  "crashUnanchoredNumbers": {
+    "exitCode": 1,
+    "stdout": "",
+    "stderr": "TypeError: Cannot read properties of undefined at src/cli.js:429:10 (port 529, step 401)"
+  },
+  "malformedStdout": {
+    "exitCode": 0,
+    "stdout": "not json output at all",
+    "stderr": ""
+  }
+}

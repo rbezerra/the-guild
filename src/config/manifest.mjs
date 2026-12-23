@@ -302,7 +302,16 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     cliOverrides.workerEffort !== undefined ? cliOverrides.workerEffort : undefined;
 
   const adapter = resolveSetting(cliOverrides.adapter, localConfig.defaultAdapter, undefined, "agy");
-  const model = resolveSetting(cliOverrides.model, localConfig.model, undefined, null);
+  const isForeignLocalAdapter =
+    typeof cliOverrides.adapter === "string" &&
+    cliOverrides.adapter.length > 0 &&
+    cliOverrides.adapter !== localConfig.defaultAdapter;
+  const model =
+    cliOverrides.model !== undefined
+      ? cliOverrides.model
+      : isForeignLocalAdapter
+        ? null
+        : (localConfig.model ?? null);
   const effort = resolveSetting(cliOverrides.effort, localConfig.effort, undefined, null);
   const cliModel = cliOverrides.model !== undefined ? cliOverrides.model : null;
   const cliEffort = cliOverrides.effort !== undefined ? cliOverrides.effort : null;
@@ -507,7 +516,20 @@ export function resolveRoleModelEffort({
   cliEffort = undefined,
   workerModel = undefined,
   workerEffort = undefined,
+  activeAdapter = undefined,
 } = {}) {
+  const defaultAdapter = localConfig?.defaultAdapter ?? "agy";
+  const isForeignLocalAdapter =
+    typeof activeAdapter === "string" &&
+    activeAdapter.length > 0 &&
+    activeAdapter !== defaultAdapter;
+  const isForeignStateAdapter =
+    typeof activeAdapter === "string" &&
+    activeAdapter.length > 0 &&
+    typeof state?.adapter === "string" &&
+    state.adapter.length > 0 &&
+    activeAdapter !== state.adapter;
+
   const hasStateCliModel =
     state !== null &&
     typeof state === "object" &&
@@ -516,11 +538,13 @@ export function resolveRoleModelEffort({
   const explicitCliModel =
     cliModel !== undefined
       ? cliModel
-      : hasStateCliModel
-        ? state.cliModel
-        : state?.model && state.model !== localConfig?.model
-          ? state.model
-          : null;
+      : isForeignStateAdapter
+        ? null
+        : hasStateCliModel
+          ? state.cliModel
+          : state?.model && state.model !== localConfig?.model
+            ? state.model
+            : null;
 
   const hasStateCliEffort =
     state !== null &&
@@ -537,12 +561,19 @@ export function resolveRoleModelEffort({
           : null;
 
   const resolvedWorkerModel =
-    workerModel !== undefined ? workerModel : (state?.artificerParallel?.workerModel ?? null);
+    workerModel !== undefined
+      ? workerModel
+      : isForeignStateAdapter
+        ? null
+        : (state?.artificerParallel?.workerModel ?? null);
   const resolvedWorkerEffort =
     workerEffort !== undefined ? workerEffort : (state?.artificerParallel?.workerEffort ?? null);
 
   const overrides = localConfig?.roleOverrides ?? {};
-  const baseModel = localConfig?.model ?? state?.model ?? null;
+  const roleOverrideModel = (key) => (isForeignLocalAdapter ? undefined : overrides[key]?.model);
+  const effectiveLocalModel = isForeignLocalAdapter ? null : (localConfig?.model ?? null);
+  const effectiveStateModel = isForeignStateAdapter ? null : (state?.model ?? null);
+  const baseModel = effectiveLocalModel ?? effectiveStateModel ?? null;
   const baseEffort = localConfig?.effort ?? state?.effort ?? null;
 
   let resolvedModel;
@@ -551,9 +582,9 @@ export function resolveRoleModelEffort({
   if (role === "artificer" && profile === "leaf") {
     resolvedModel = pickFirstNonEmpty(
       resolvedWorkerModel,
-      overrides.artificerWorker?.model,
+      roleOverrideModel("artificerWorker"),
       explicitCliModel,
-      overrides.artificer?.model,
+      roleOverrideModel("artificer"),
       baseModel
     );
     resolvedEffort = pickFirstNonEmpty(
@@ -565,9 +596,9 @@ export function resolveRoleModelEffort({
     );
   } else if (role === "artificer" && profile === "planner") {
     resolvedModel = pickFirstNonEmpty(
-      overrides.artificerPlanner?.model,
+      roleOverrideModel("artificerPlanner"),
       explicitCliModel,
-      overrides.artificer?.model,
+      roleOverrideModel("artificer"),
       baseModel
     );
     resolvedEffort = pickFirstNonEmpty(
@@ -579,8 +610,8 @@ export function resolveRoleModelEffort({
   } else if (role === "artificer" && profile === "fix") {
     resolvedModel = pickFirstNonEmpty(
       explicitCliModel,
-      overrides.artificerFix?.model,
-      overrides.artificer?.model,
+      roleOverrideModel("artificerFix"),
+      roleOverrideModel("artificer"),
       baseModel
     );
     resolvedEffort = pickFirstNonEmpty(
@@ -592,7 +623,7 @@ export function resolveRoleModelEffort({
   } else {
     resolvedModel = pickFirstNonEmpty(
       explicitCliModel,
-      overrides[role]?.model,
+      roleOverrideModel(role),
       baseModel
     );
     resolvedEffort = pickFirstNonEmpty(

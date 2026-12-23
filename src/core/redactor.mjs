@@ -21,6 +21,7 @@ const PATTERN_SCRUBBERS = [
   { re: /github_pat_[A-Za-z0-9_]{20,}/g, replace: "[REDACTED]" },
   { re: /\bsk-[A-Za-z0-9_-]{16,}/g, replace: "[REDACTED]" },
   { re: /AIza[0-9A-Za-z_-]{20,}/g, replace: "[REDACTED]" },
+  { re: /\bya29\.[A-Za-z0-9._-]{20,}/g, replace: "[REDACTED]" },
   { re: /(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/g, replace: "$1[REDACTED]" },
 ];
 

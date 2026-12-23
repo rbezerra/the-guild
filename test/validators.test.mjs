@@ -24,6 +24,7 @@ import {
   HANDOFF_PLACEHOLDER_RE,
   MAX_GOLDFISH_CONCURRENCY,
   RESERVED_COMPOSE_ENV_KEYS,
+  SUPPORTED_ADAPTERS,
   compileGlobMatcher,
   estimateSpecTargetFiles,
   extractFirstH1Heading,
@@ -2559,4 +2560,19 @@ test("goldfishConcurrency constants, helper bounds, manifest validation, and loc
       { path: "$.goldfishConcurrency", message: "must be an integer between 1 and 4 or null" },
     ]);
   }
+});
+
+test("validateLocalConfig validates defaultAdapter against SUPPORTED_ADAPTERS", () => {
+  assert.deepEqual(SUPPORTED_ADAPTERS, ["agy", "claude", "codex", "gemini", "mock"]);
+
+  for (const adapter of SUPPORTED_ADAPTERS) {
+    const res = validateLocalConfig({ schemaVersion: 1, defaultAdapter: adapter });
+    assert.equal(res.ok, true, `Expected defaultAdapter="${adapter}" to be valid`);
+    assert.equal(res.value.defaultAdapter, adapter);
+  }
+
+  const invalid = validateLocalConfig({ schemaVersion: 1, defaultAdapter: "unknown-cli" });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.code, "SCHEMA_VIOLATION");
+  assert.ok(invalid.errors.some((e) => e.path === "$.defaultAdapter"));
 });

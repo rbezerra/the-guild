@@ -1,0 +1,77 @@
+{
+  "successMultiTurn": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"thread.started\",\"thread_id\":\"th_1\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"Drafting initial response...\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1000,\"cached_input_tokens\":400,\"output_tokens\":250,\"reasoning_output_tokens\":100}}\n{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"item_2\",\"type\":\"agent_message\",\"text\":\"# Spec\\n\\nReady from Codex.\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":500,\"cached_input_tokens\":100,\"output_tokens\":200,\"reasoning_output_tokens\":50}}\n",
+    "stderr": ""
+  },
+  "successContentArray": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"content\":[{\"type\":\"output_text\",\"text\":\"# Spec\\n\\n\"},{\"type\":\"output_text\",\"text\":\"Joined content parts.\"}]}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":300,\"output_tokens\":80}}\n",
+    "stderr": ""
+  },
+  "successStructuredFenced": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"```json\\n{\\\"verdict\\\":\\\"APPROVE\\\",\\\"summary\\\":\\\"Codex approved\\\",\\\"findings\\\":[]}\\n```\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":450,\"output_tokens\":90}}\n",
+    "stderr": ""
+  },
+  "successStructuredProseWithBrace": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"Note: inspected { block in config.\\n{\\\"verdict\\\":\\\"APPROVE\\\",\\\"summary\\\":\\\"Clean\\\",\\\"findings\\\":[]}\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":400,\"output_tokens\":70}}\n",
+    "stderr": ""
+  },
+  "emptyUsage": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"# Spec\\n\\nUnmeasured turn.\"}}\n{\"type\":\"turn.completed\",\"usage\":{}}\n",
+    "stderr": ""
+  },
+  "emptyResponseExitZero": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"   \\n\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":0}}\n",
+    "stderr": ""
+  },
+  "invalidStructuredPrimitive": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"\\\"just a string\\\"\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}\n",
+    "stderr": ""
+  },
+  "transientReconnectSuccess": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"turn.started\"}\n{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"# Recovered\\n\\nTransient error succeeded.\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":200,\"output_tokens\":50}}\n",
+    "stderr": ""
+  },
+  "terminalErrorNoTurnCompleted": {
+    "exitCode": 0,
+    "stdout": "{\"type\":\"turn.started\"}\n{\"type\":\"error\",\"message\":\"HTTP 429 rate_limit_exceeded: Rate limit reached\"}\n",
+    "stderr": ""
+  },
+  "quotaInsufficientQuota429": {
+    "exitCode": 1,
+    "stdout": "{\"type\":\"turn.failed\",\"error\":{\"message\":\"HTTP 429: You exceeded your current quota, please check your plan and billing details (insufficient_quota)\"}}\n",
+    "stderr": ""
+  },
+  "rateLimit429": {
+    "exitCode": 1,
+    "stdout": "{\"type\":\"turn.failed\",\"error\":{\"message\":\"HTTP 429: rate_limit_exceeded (TPM limit reached)\"}}\n",
+    "stderr": ""
+  },
+  "authError": {
+    "exitCode": 1,
+    "stdout": "{\"type\":\"turn.failed\",\"error\":{\"message\":\"HTTP 401 Unauthorized: invalid_api_key\"}}\n",
+    "stderr": ""
+  },
+  "timeoutError": {
+    "exitCode": 1,
+    "stdout": "",
+    "stderr": "DEADLINE_EXCEEDED: request timed out"
+  },
+  "crashUnanchoredNumbers": {
+    "exitCode": 1,
+    "stdout": "",
+    "stderr": "RangeError at worker.js:429:7 on port 529 (codepath 401)"
+  },
+  "malformedStdout": {
+    "exitCode": 0,
+    "stdout": "not valid jsonl output",
+    "stderr": ""
+  }
+}

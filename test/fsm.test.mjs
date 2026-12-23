@@ -3275,4 +3275,290 @@ describe("Gold / token usage accounting, 1-to-1 reconciliation, CLI status, comm
     assert.ok(captured[2].specRefAtAttempt3.includes("REFRESHED_SPEC_V2"));
     assert.equal(captured[2].specRefAtAttempt3.includes(secretInSpec), false);
   });
+
+  it("rejects unknown --adapter fail-fast in startQuest, resumeQuest, and runBardCommand without creating dirs, mutating state, or acquiring locks", async () => {
+    const { guildRoot, repoDir, repoSlug } = setupTestEnv();
+    const gh = makeFakeGithub();
+    const sleepFn = async () => {};
+
+    // 1. startQuest rejects unknown adapter before creating any quest directory
+    await assert.rejects(
+      () =>
+        startQuest({
+          guildRoot,
+          repoArg: repoSlug,
+          issueNumber: 42,
+          adapter: "unknown-cli",
+          github: gh.api,
+          sleepFn,
+        }),
+      /Unknown adapter "unknown-cli"/
+    );
+    assert.equal(fs.existsSync(path.join(guildRoot, "quests", repoSlug, "issue-42")), false);
+
+    // Seed a valid paused quest on "mock"
+    setMockScenario([
+      { status: "quota_exhausted", resultText: "", error: "mock quota hit" },
+    ]);
+    const started = await startQuest({
+      guildRoot,
+      repoArg: repoSlug,
+      issueNumber: 42,
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(started.state.state, "PAUSED_QUOTA");
+    const stateBeforeBadResume = readState(started.questDir);
+
+    // 2. resumeQuest rejects unknown adapter before acquiring lock or mutating state.json
+    await assert.rejects(
+      () =>
+        resumeQuest({
+          guildRoot,
+          questId: started.questId,
+          adapter: "bogus-cli",
+          github: gh.api,
+          sleepFn,
+        }),
+      /Unknown adapter "bogus-cli"/
+    );
+    const stateAfterBadResume = readState(started.questDir);
+    assert.equal(stateAfterBadResume.adapter, stateBeforeBadResume.adapter);
+    assert.equal(stateAfterBadResume.state, stateBeforeBadResume.state);
+
+    // 3. runBardCommand rejects unknown adapter before acquiring process lock (even while lock is held)
+    const completedState = readState(started.questDir);
+    completedState.state = "COMPLETED";
+    writeState(started.questDir, completedState);
+    const heldLock = await acquireProcessLock(
+      guildRoot,
+      repoSlug,
+      canonicalizePath(repoDir),
+      "other-quest-holding-lock"
+    );
+    try {
+      await assert.rejects(
+        () =>
+          runBardCommand({
+            guildRoot,
+            positionals: ["bard", started.questId],
+            values: { adapter: "bogus-bard-cli", lang: "en" },
+            stdout: { write: () => {} },
+            stderr: { write: () => {} },
+            sleepFn,
+          }),
+        /Unknown adapter "bogus-bard-cli"/
+      );
+    } finally {
+      heldLock.release();
+    }
+  });
+
+  it("supports mid-quest adapter switching to claude, codex, and gemini via fake CLI scripts with model isolation and accurate chronicle attribution", async () => {
+    const tmpScripts = makeTempDir("guild-fake-clis-");
+    const claudeArgsLog = path.join(tmpScripts, "claude-args.json");
+    const codexArgsLog = path.join(tmpScripts, "codex-args.json");
+    const geminiArgsLog = path.join(tmpScripts, "gemini-args.json");
+
+    const fakeClaude = path.join(tmpScripts, "fake-claude.mjs");
+    fs.writeFileSync(
+      fakeClaude,
+      [
+        'import fs from "node:fs";',
+        `const argsLog = ${JSON.stringify(claudeArgsLog)};`,
+        "const prev = fs.existsSync(argsLog) ? JSON.parse(fs.readFileSync(argsLog, 'utf8')) : [];",
+        "prev.push(process.argv.slice(2));",
+        "fs.writeFileSync(argsLog, JSON.stringify(prev), 'utf8');",
+        "let stdin = '';",
+        "process.stdin.on('data', (d) => { stdin += d; });",
+        "process.stdin.on('end', () => {",
+        "  const isGoldfish = stdin.includes('Goldfish');",
+        `  const body = isGoldfish ? ${JSON.stringify(VALID_GOLDFISH)} : ${JSON.stringify(VALID_SPEC_RESOLVED)};`,
+        "  console.log(JSON.stringify({",
+        "    type: 'result',",
+        "    subtype: 'success',",
+        "    is_error: false,",
+        "    result: body,",
+        "    total_cost_usd: 0.01,",
+        "    usage: { input_tokens: 300, output_tokens: 120 }",
+        "  }));",
+        "});",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const fakeCodex = path.join(tmpScripts, "fake-codex.mjs");
+    fs.writeFileSync(
+      fakeCodex,
+      [
+        'import fs from "node:fs";',
+        `const argsLog = ${JSON.stringify(codexArgsLog)};`,
+        "const prev = fs.existsSync(argsLog) ? JSON.parse(fs.readFileSync(argsLog, 'utf8')) : [];",
+        "prev.push(process.argv.slice(2));",
+        "fs.writeFileSync(argsLog, JSON.stringify(prev), 'utf8');",
+        "let stdin = '';",
+        "process.stdin.on('data', (d) => { stdin += d; });",
+        "process.stdin.on('end', () => {",
+        `  console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: ${JSON.stringify(VALID_SPEC_RESOLVED)} } }));`,
+        "  console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 400, cached_input_tokens: 100, output_tokens: 150, reasoning_output_tokens: 50 } }));",
+        "});",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const fakeGemini = path.join(tmpScripts, "fake-gemini.mjs");
+    fs.writeFileSync(
+      fakeGemini,
+      [
+        'import fs from "node:fs";',
+        `const argsLog = ${JSON.stringify(geminiArgsLog)};`,
+        "const prev = fs.existsSync(argsLog) ? JSON.parse(fs.readFileSync(argsLog, 'utf8')) : [];",
+        "prev.push(process.argv.slice(2));",
+        "fs.writeFileSync(argsLog, JSON.stringify(prev), 'utf8');",
+        "let stdin = '';",
+        "process.stdin.on('data', (d) => { stdin += d; });",
+        "process.stdin.on('end', () => {",
+        "  console.log(JSON.stringify({",
+        "    response: '# Technical Chronicle from Gemini\\n\\nDetailed chronicle describing the full quest and adapter switch.',",
+        "    stats: { models: { 'gemini-2.5-pro': { tokens: { prompt: 500, candidates: 140, thoughts: 20, cached: 100, total: 660 } } } }",
+        "  }));",
+        "});",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const { guildRoot, repoSlug } = setupTestEnv({
+      localConfigOverrides: {
+        defaultAdapter: "mock",
+        model: "mock-base-model",
+        effort: "medium",
+        roleOverrides: {
+          sage: { model: "mock-sage-model", effort: "high" },
+          goldfish: { model: "mock-goldfish-model", effort: "high" },
+          bard: { model: "mock-bard-model", effort: "medium" },
+        },
+        adapters: {
+          mock: {},
+          claude: { binaryPath: fakeClaude },
+          codex: { binaryPath: fakeCodex },
+          gemini: { binaryPath: fakeGemini },
+        },
+      },
+    });
+    const gh = makeFakeGithub();
+    const sleepFn = async () => {};
+
+    // Start quest on mock with explicit vendor model & workerModel, then hit PAUSED_QUOTA on synthesize
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { status: "quota_exhausted", resultText: "", error: "mock vendor quota exhausted" },
+    ]);
+    const started = await startQuest({
+      guildRoot,
+      repoArg: repoSlug,
+      issueNumber: 42,
+      model: "mock-cli-model",
+      parallel: true,
+      maxWorkers: 2,
+      workerModel: "mock-worker-model",
+      workerEffort: "low",
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(started.state.state, "PAUSED_QUOTA");
+    assert.equal(started.state.adapter, "mock");
+    assert.equal(started.state.cliModel, "mock-cli-model");
+    assert.equal(started.state.artificerParallel.workerModel, "mock-worker-model");
+
+    // 1. Switch mid-quest from PAUSED_QUOTA -> claude (without --model / --worker-model)
+    const resumedClaude = await resumeQuest({
+      guildRoot,
+      questId: started.questId,
+      adapter: "claude",
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(resumedClaude.ok, true, resumedClaude.reason);
+    assert.equal(resumedClaude.state.state, "AWAITING_SPEC_APPROVAL");
+    assert.equal(resumedClaude.state.adapter, "claude");
+    assert.equal(resumedClaude.state.cliModel, null);
+    assert.equal(resumedClaude.state.model, null);
+    assert.equal(resumedClaude.state.artificerParallel.workerModel, null);
+    assert.equal(resumedClaude.state.artificerParallel.workerEffort, "low");
+
+    const claudeInvocations = JSON.parse(fs.readFileSync(claudeArgsLog, "utf8"));
+    assert.equal(claudeInvocations.length, 1);
+    assert.equal(claudeInvocations[0].includes("--model"), false);
+    assert.ok(claudeInvocations[0].includes("--effort"));
+    assert.ok(claudeInvocations[0].includes("high"));
+
+    const claudeUsageInv = resumedClaude.state.tokenUsage.invocations.find(
+      (inv) => inv.adapter === "claude"
+    );
+    assert.ok(claudeUsageInv);
+    assert.equal(claudeUsageInv.model, null);
+    assert.equal(claudeUsageInv.usage.totalTokens, 420);
+
+    // 2. Switch from PAUSED_QUOTA -> codex on a second paused quest
+    setMockScenario([
+      { resultText: "# Draft\n\nValid draft spec with sufficient length for validation." },
+      { resultText: VALID_GOLDFISH },
+      { status: "quota_exhausted", resultText: "", error: "mock vendor quota exhausted" },
+    ]);
+    const started2 = await startQuest({
+      guildRoot,
+      repoArg: repoSlug,
+      issueNumber: 42,
+      model: "mock-cli-model",
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(started2.state.state, "PAUSED_QUOTA");
+
+    const resumedCodex = await resumeQuest({
+      guildRoot,
+      questId: started2.questId,
+      adapter: "codex",
+      github: gh.api,
+      sleepFn,
+    });
+    assert.equal(resumedCodex.ok, true, resumedCodex.reason);
+    assert.equal(resumedCodex.state.state, "AWAITING_SPEC_APPROVAL");
+    assert.equal(resumedCodex.state.adapter, "codex");
+    assert.equal(resumedCodex.state.cliModel, null);
+    assert.equal(resumedCodex.state.model, null);
+
+    const codexInvocations = JSON.parse(fs.readFileSync(codexArgsLog, "utf8"));
+    assert.equal(codexInvocations.length, 1);
+    assert.equal(codexInvocations[0].includes("--model"), false);
+    assert.ok(codexInvocations[0].includes('model_reasoning_effort="high"'));
+
+    // 3. Run `guild bard --adapter gemini` on completed claude quest -> bypasses foreign models & records adapter: "gemini"
+    const doneState = readState(started.questDir);
+    doneState.state = "COMPLETED";
+    doneState.adapter = "claude";
+    doneState.model = "claude-opus-4-1";
+    doneState.cliModel = "claude-opus-4-1";
+    writeState(started.questDir, doneState);
+
+    const bardRes = await runBardCommand({
+      guildRoot,
+      positionals: ["bard", started.questId],
+      values: { adapter: "gemini", lang: "en" },
+      stdout: { write: () => {} },
+      stderr: { write: () => {} },
+      sleepFn,
+    });
+    assert.equal(bardRes.exitCode, 0);
+
+    const geminiInvocations = JSON.parse(fs.readFileSync(geminiArgsLog, "utf8"));
+    assert.equal(geminiInvocations.length, 1);
+    assert.equal(geminiInvocations[0].includes("--model"), false);
+
+    const events = readEvents(started.questDir);
+    const bardCompleted = events.find((ev) => ev.eventType === "bard_completed");
+    assert.ok(bardCompleted);
+    assert.equal(bardCompleted.adapter, "gemini");
+  });
 });

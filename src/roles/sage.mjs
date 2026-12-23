@@ -174,6 +174,48 @@ async function runWithConcurrencyCap(items, cap, workerFn, shouldStop) {
 }
 
 /**
+ * Computes the merged wall-clock span (in ms) covered by one or more
+ * `[startMs, endMs]` intervals so overlapping parallel invocations are counted
+ * once while gaps spent in control-plane git/disk checks are excluded.
+ *
+ * @param {Array<[number, number]>} intervals
+ * @returns {number}
+ */
+function computeUnionDurationMs(intervals) {
+  if (!Array.isArray(intervals) || intervals.length === 0) {
+    return 0;
+  }
+  const valid = intervals
+    .filter(
+      (pair) =>
+        Array.isArray(pair) &&
+        Number.isFinite(pair[0]) &&
+        Number.isFinite(pair[1]) &&
+        pair[1] > pair[0]
+    )
+    .sort((a, b) => a[0] - b[0]);
+  if (valid.length === 0) {
+    return 0;
+  }
+  let total = 0;
+  let [curStart, curEnd] = valid[0];
+  for (let i = 1; i < valid.length; i += 1) {
+    const [s, e] = valid[i];
+    if (s <= curEnd) {
+      if (e > curEnd) {
+        curEnd = e;
+      }
+    } else {
+      total += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    }
+  }
+  total += curEnd - curStart;
+  return total;
+}
+
+/**
  * Execute the Sage & Goldfish EGM analysis phase (`initial`, `revise`, or `re_audit`)
  * with per-substep SHA-256 checkpointing, bounded Markdown validation retries,
  * optional bounded parallel Goldfish lenses, and post-call read-only Git enforcement.
@@ -323,6 +365,7 @@ export async function runSagePhase({
     deferRollback = false,
     suppressStepStarted = false,
     keepActiveOnComplete = false,
+    onInvokeTiming = null,
   }) {
     let validationFeedback = "";
     let stepUsage = null;
@@ -434,6 +477,7 @@ export async function runSagePhase({
       const promptArtifact = writeArtifact(questDir, `logs/prompt-${stepId}.md`, redactedPrompt);
       const logPrefix = localRetry === 0 ? stepId : `${stepId}-r${localRetry}`;
 
+      const invokeStartMs = Date.now();
       let adapterRes;
       try {
         adapterRes = await invokeAdapter({
@@ -494,6 +538,9 @@ export async function runSagePhase({
           pauseOrBlock: "BLOCKED_DM",
           reason,
         };
+      }
+      if (typeof onInvokeTiming === "function") {
+        onInvokeTiming(invokeStartMs, Date.now());
       }
 
       stepUsage = addUsage(stepUsage, adapterRes?.usage);
@@ -952,6 +999,7 @@ export async function runSagePhase({
 
     // Bounded parallel path (effectiveConcurrency > 1)
     const batchStartMs = Date.now();
+    const invokeIntervals = [];
     const linked = createLinkedAbortController(signalContext);
     const lensAbortController = linked.controller;
     const failures = [];
@@ -991,6 +1039,9 @@ export async function runSagePhase({
             deferRollback: true,
             suppressStepStarted: true,
             keepActiveOnComplete: true,
+            onInvokeTiming: (startMs, endMs) => {
+              invokeIntervals.push([startMs, endMs]);
+            },
             progressMeta: {
               label: "Auditing spec draft",
               detail: item.lensLabel,
@@ -1218,7 +1269,7 @@ export async function runSagePhase({
       ok: true,
       lensOutputs: orderedOutputs,
       parallelExecuted: true,
-      wallDurationMs: Date.now() - batchStartMs,
+      wallDurationMs: computeUnionDurationMs(invokeIntervals),
     };
   }
 

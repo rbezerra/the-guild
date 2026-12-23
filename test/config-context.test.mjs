@@ -10,6 +10,7 @@ import {
   canonicalizePath,
   resolveBranchName,
   resolveConfig,
+  resolveRoleModelEffort,
   slugifyTitle,
 } from "../src/config/manifest.mjs";
 import {
@@ -956,6 +957,132 @@ describe("config/manifest worktree precedence and rootDir containment", () => {
           /Invalid --goldfish-concurrency override/
         );
       }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates cross-adapter models in resolveConfig and resolveRoleModelEffort while preserving effort and explicit CLI --model", () => {
+    const tmpRoot = makeTempDir("guild-xadapter-cfg-");
+    try {
+      const guildRoot = path.join(tmpRoot, "the-guild");
+      const reposDir = path.join(guildRoot, "repos");
+      const targetRepo = path.join(tmpRoot, "target-repo");
+      fs.mkdirSync(reposDir, { recursive: true });
+      fs.mkdirSync(targetRepo, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(reposDir, "demo.json"),
+        JSON.stringify(makeValidManifest({ name: "demo" }), null, 2),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(guildRoot, "guild.local.json"),
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            defaultAdapter: "agy",
+            model: "agy-default-model",
+            effort: "medium",
+            roleOverrides: {
+              sage: { model: "agy-sage-model", effort: "high" },
+              artificerWorker: { model: "agy-worker-model", effort: "low" },
+              bard: { model: "agy-bard-model", effort: "medium" },
+            },
+            repos: { demo: { repoPath: targetRepo } },
+          },
+          null,
+          2
+        ),
+        "utf8"
+      );
+
+      // 1. Default adapter inherits localConfig.model and localConfig.effort
+      const sameAdapter = resolveConfig({ guildRoot, repoArg: "demo" });
+      assert.equal(sameAdapter.effective.adapter, "agy");
+      assert.equal(sameAdapter.effective.model, "agy-default-model");
+      assert.equal(sameAdapter.effective.effort, "medium");
+
+      // 2. Foreign CLI --adapter bypasses localConfig.model unless CLI --model is given, but keeps effort
+      const foreignAdapter = resolveConfig({
+        guildRoot,
+        repoArg: "demo",
+        cliOverrides: { adapter: "claude" },
+      });
+      assert.equal(foreignAdapter.effective.adapter, "claude");
+      assert.equal(foreignAdapter.effective.model, null);
+      assert.equal(foreignAdapter.effective.effort, "medium");
+
+      const foreignWithExplicitModel = resolveConfig({
+        guildRoot,
+        repoArg: "demo",
+        cliOverrides: { adapter: "claude", model: "claude-sonnet-4-5" },
+      });
+      assert.equal(foreignWithExplicitModel.effective.model, "claude-sonnet-4-5");
+
+      // 3. resolveRoleModelEffort bypasses localConfig.model & roleOverrides.<role>.model for foreign activeAdapter
+      const localCfg = sameAdapter.localConfig;
+      assert.deepEqual(
+        resolveRoleModelEffort({
+          role: "sage",
+          state: { adapter: "claude", model: null, cliModel: null, effort: "medium", cliEffort: null },
+          localConfig: localCfg,
+          activeAdapter: "claude",
+        }),
+        { model: undefined, effort: "high" }
+      );
+
+      // 4. resolveRoleModelEffort bypasses foreign state.cliModel/state.model/workerModel (e.g., bard --adapter gemini)
+      const foreignState = {
+        adapter: "claude",
+        model: "claude-opus-4-1",
+        cliModel: "claude-opus-4-1",
+        effort: "medium",
+        cliEffort: null,
+        artificerParallel: { workerModel: "claude-haiku-4-5", workerEffort: "low" },
+      };
+      assert.deepEqual(
+        resolveRoleModelEffort({
+          role: "bard",
+          state: foreignState,
+          localConfig: localCfg,
+          activeAdapter: "gemini",
+        }),
+        { model: undefined, effort: "medium" }
+      );
+      assert.deepEqual(
+        resolveRoleModelEffort({
+          role: "artificer",
+          profile: "leaf",
+          state: foreignState,
+          localConfig: localCfg,
+          activeAdapter: "codex",
+        }),
+        { model: undefined, effort: "low" }
+      );
+
+      // 5. Explicit cliModel / workerModel is honored even for foreign activeAdapter
+      assert.deepEqual(
+        resolveRoleModelEffort({
+          role: "bard",
+          state: foreignState,
+          localConfig: localCfg,
+          cliModel: "gemini-2.5-pro",
+          activeAdapter: "gemini",
+        }),
+        { model: "gemini-2.5-pro", effort: "medium" }
+      );
+      assert.deepEqual(
+        resolveRoleModelEffort({
+          role: "artificer",
+          profile: "leaf",
+          state: foreignState,
+          localConfig: localCfg,
+          workerModel: "gpt-5.3-codex-mini",
+          activeAdapter: "codex",
+        }),
+        { model: "gpt-5.3-codex-mini", effort: "low" }
+      );
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { getAdapter } from "../adapters/index.mjs";
 import { createCliAnimator } from "../cli/animator.mjs";
 import { canonicalizePath } from "../config/manifest.mjs";
 import { safeNotify } from "../core/progress.mjs";
@@ -48,7 +49,7 @@ function loadManifestOptional(guildRoot, repoSlug) {
 }
 
 /**
- * Executes `guild bard <quest-id> [--lang pt-BR|en] [--no-anim] [--verbose]`.
+ * Executes `guild bard <quest-id> [--lang pt-BR|en] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]`.
  */
 export async function runBardCommand({
   guildRoot,
@@ -62,7 +63,9 @@ export async function runBardCommand({
 } = {}) {
   const questId = positionals[1];
   if (!questId) {
-    stderr.write("Usage: guild bard <quest-id> [--lang pt-BR|en] [--no-anim] [--verbose]\n");
+    stderr.write(
+      "Usage: guild bard <quest-id> [--lang pt-BR|en] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]\n"
+    );
     return { exitCode: 1 };
   }
 
@@ -104,6 +107,10 @@ export async function runBardCommand({
       localConfig?.repos?.[repoSlug]?.repoPath || questDir
     );
     const preLockState = readState(questDir);
+    const effectiveAdapter =
+      values.adapter ?? preLockState.adapter ?? localConfig.defaultAdapter ?? "agy";
+    // Validate adapter fail-fast before acquiring the process lock.
+    getAdapter(effectiveAdapter, localConfig);
 
     try {
       procLock =
@@ -168,13 +175,14 @@ export async function runBardCommand({
         secretValues
       );
 
+    const activeAdapter = values.adapter ?? state.adapter ?? localConfig.defaultAdapter ?? "agy";
     const invokeAdapter = createRateLimitedRunner({
       guildRoot,
       questDir,
       state,
       manifest,
       localConfig,
-      adapterName: values.adapter ?? state.adapter,
+      adapterName: activeAdapter,
       cliModel: values.model,
       cliEffort: values.effort,
       secretValues,
@@ -193,6 +201,7 @@ export async function runBardCommand({
       state,
       manifest,
       lang,
+      adapterName: activeAdapter,
       invokeAdapter,
       secretValues,
       recordEvent,

@@ -29,6 +29,15 @@
   "adapters": {
     "agy": {
       "binaryPath": null
+    },
+    "claude": {
+      "binaryPath": null
+    },
+    "codex": {
+      "binaryPath": null
+    },
+    "gemini": {
+      "binaryPath": null
     }
   },
   "repos": {

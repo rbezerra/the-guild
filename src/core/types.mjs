@@ -48,6 +48,98 @@
  */
 
 /**
+ * Request passed to the control-plane `exec` callback by an `AgentAdapter`.
+ * @typedef {{
+ *   command: string,
+ *   args?: string[],
+ *   stdinText?: string | null,
+ *   timeoutMs?: number,
+ *   logName?: string | null,
+ *   signal?: AbortSignal | null,
+ * }} AdapterExecRequest
+ */
+
+/**
+ * Result returned by the control-plane `exec` callback.
+ * @typedef {{
+ *   exitCode: number | null,
+ *   durationMs: number,
+ *   timedOut: boolean,
+ *   aborted?: boolean,
+ *   stdoutText: string,
+ *   stderrText: string,
+ * }} AdapterExecResult
+ */
+
+/**
+ * Control-plane subprocess execution callback provided to adapters.
+ * @typedef {(req: AdapterExecRequest) => Promise<AdapterExecResult>} AdapterExecFn
+ */
+
+/**
+ * Environment variable allowlist declared by an adapter.
+ * @typedef {{
+ *   passthrough: string[],
+ *   secret: string[],
+ * }} AdapterRequiredEnvVars
+ */
+
+/**
+ * Result returned by `AgentAdapter.probe(exec)`.
+ * @typedef {{
+ *   ok: boolean,
+ *   version: string,
+ *   binaryPath: string,
+ *   details?: string,
+ * }} AdapterProbeResult
+ */
+
+/**
+ * Request passed to `AgentAdapter.run(request)`.
+ * @typedef {{
+ *   role?: string,
+ *   promptFile: string,
+ *   cwd?: string,
+ *   permissionMode: "read_only" | "workspace_write",
+ *   outputSchemaPath?: string | null,
+ *   model?: string | null,
+ *   effort?: string | null,
+ *   timeoutMs?: number,
+ *   exec: AdapterExecFn,
+ *   signal?: AbortSignal | null,
+ *   [key: string]: any,
+ * }} AdapterRunRequest
+ */
+
+/**
+ * Normalized status codes returned by `AgentAdapter.run(request)`.
+ * @typedef {"ok" | "quota_exhausted" | "rate_limited" | "auth_error" | "timeout" | "crash" | "aborted"} AdapterRunStatus
+ */
+
+/**
+ * Normalized result returned by `AgentAdapter.run(request)`.
+ * @typedef {{
+ *   status: AdapterRunStatus,
+ *   exitCode: number | null,
+ *   durationMs: number,
+ *   resultText: string,
+ *   structuredOutput?: Record<string, any>,
+ *   usage?: NormalizedUsage,
+ *   error?: string,
+ * }} AdapterRunResult
+ */
+
+/**
+ * Normalized coding-agent CLI adapter contract.
+ * @typedef {{
+ *   name: string,
+ *   requiredEnvVars: () => AdapterRequiredEnvVars,
+ *   probe: (exec?: AdapterExecFn) => Promise<AdapterProbeResult>,
+ *   run: (request: AdapterRunRequest) => Promise<AdapterRunResult>,
+ * }} AgentAdapter
+ */
+
+/**
  * Aggregated token usage counters for totals, personas, or individual tasks.
  * @typedef {{
  *   inputTokens: number,

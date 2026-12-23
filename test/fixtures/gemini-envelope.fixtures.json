@@ -1,0 +1,62 @@
+{
+  "successMultiModelPrettyWithPreamble": {
+    "exitCode": 0,
+    "stdout": "Loaded cached credentials.\nDiagnostic notice with stray { brace.\n{\n  \"response\": \"# Spec\\n\\nReady from Gemini.\",\n  \"stats\": {\n    \"models\": {\n      \"gemini-2.5-pro\": {\n        \"tokens\": {\n          \"prompt\": 1200,\n          \"candidates\": 300,\n          \"thoughts\": 150,\n          \"cached\": 400,\n          \"total\": 1650\n        }\n      },\n      \"gemini-2.5-flash\": {\n        \"tokens\": {\n          \"input\": 600,\n          \"output\": 100,\n          \"thinking\": 50,\n          \"cacheRead\": 200,\n          \"totalTokens\": 750\n        }\n      }\n    }\n  }\n}\n",
+    "stderr": ""
+  },
+  "successStructuredFenced": {
+    "exitCode": 0,
+    "stdout": "{\n  \"response\": \"```json\\n{\\\"verdict\\\":\\\"APPROVE\\\",\\\"summary\\\":\\\"Gemini approved\\\",\\\"findings\\\":[]}\\n```\",\n  \"stats\": {\n    \"models\": {\n      \"gemini-2.5-pro\": {\n        \"tokens\": {\n          \"prompt\": 500,\n          \"candidates\": 100,\n          \"thoughts\": 20,\n          \"cached\": 100,\n          \"total\": 620\n        }\n      }\n    }\n  }\n}\n",
+    "stderr": ""
+  },
+  "successStructuredProseWithBrace": {
+    "exitCode": 0,
+    "stdout": "{\"response\":\"Intro note { unmatched brace\\n{\\\"verdict\\\":\\\"APPROVE\\\",\\\"summary\\\":\\\"Clean\\\",\\\"findings\\\":[]}\",\"stats\":{\"models\":{\"gemini-2.5-pro\":{\"tokens\":{\"prompt\":300,\"candidates\":60}}}}}",
+    "stderr": ""
+  },
+  "emptyUsage": {
+    "exitCode": 0,
+    "stdout": "{\"response\":\"# Spec\\n\\nNo stats reported.\",\"stats\":{\"models\":{}}}",
+    "stderr": ""
+  },
+  "emptyResponseExitZero": {
+    "exitCode": 0,
+    "stdout": "{\"response\":\"   \\n\",\"stats\":{\"models\":{\"gemini-2.5-pro\":{\"tokens\":{\"prompt\":100,\"candidates\":0}}}}}",
+    "stderr": ""
+  },
+  "invalidStructuredArray": {
+    "exitCode": 0,
+    "stdout": "{\"response\":\"[1, 2, 3]\",\"stats\":{\"models\":{\"gemini-2.5-pro\":{\"tokens\":{\"prompt\":100,\"candidates\":10}}}}}",
+    "stderr": ""
+  },
+  "rateLimitPerMinute": {
+    "exitCode": 1,
+    "stdout": "{\"response\":\"\",\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Quota exceeded for quota metric 'Generate Content API requests per minute'\"}}",
+    "stderr": ""
+  },
+  "quotaExhaustedDaily": {
+    "exitCode": 1,
+    "stdout": "{\"response\":\"\",\"error\":{\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Daily quota limit exceeded for project\",\"retryable\":false}}",
+    "stderr": ""
+  },
+  "authError": {
+    "exitCode": 1,
+    "stdout": "{\"response\":\"\",\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\",\"message\":\"API_KEY_INVALID: API key not valid\"}}",
+    "stderr": ""
+  },
+  "timeoutError": {
+    "exitCode": 1,
+    "stdout": "{\"response\":\"\",\"error\":{\"status\":\"DEADLINE_EXCEEDED\",\"message\":\"Deadline exceeded\"}}",
+    "stderr": ""
+  },
+  "crashUnanchoredNumbers": {
+    "exitCode": 1,
+    "stdout": "",
+    "stderr": "SyntaxError at line 429 near port 529 (segment 401)"
+  },
+  "malformedStdout": {
+    "exitCode": 0,
+    "stdout": "unexpected plain text without json",
+    "stderr": ""
+  }
+}
