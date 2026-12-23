@@ -931,15 +931,18 @@ export function readQuestArtifactPreview(
   const decodedText = safeBuf.toString("utf8");
   const redactedContent = redact(decodedText, secretValues);
 
+  const isJsonFile = /\.json$/i.test(normalizedRel);
+  const isMdFile = /\.md$/i.test(normalizedRel);
+
   let contentType = "text/plain; charset=utf-8";
-  if (normalizedRel.endsWith(".json")) {
+  if (isJsonFile) {
     contentType = "application/json; charset=utf-8";
-  } else if (normalizedRel.endsWith(".md")) {
+  } else if (isMdFile) {
     contentType = "text/markdown; charset=utf-8";
   }
 
   let parsedJson;
-  if (!truncated && normalizedRel.endsWith(".json")) {
+  if (!truncated && isJsonFile) {
     try {
       parsedJson = redactValueDeep(JSON.parse(decodedText), secretValues);
     } catch {

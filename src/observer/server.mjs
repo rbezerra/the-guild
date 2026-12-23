@@ -19,6 +19,7 @@ const SSE_HEARTBEAT_MS = 15000;
 const STATIC_ASSETS = Object.freeze({
   "styles.css": "text/css; charset=utf-8",
   "viewmodel.js": "application/javascript; charset=utf-8",
+  "markdown.js": "application/javascript; charset=utf-8",
   "sprites.js": "application/javascript; charset=utf-8",
   "app.js": "application/javascript; charset=utf-8",
 });
