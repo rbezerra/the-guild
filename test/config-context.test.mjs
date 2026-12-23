@@ -865,4 +865,99 @@ describe("config/manifest worktree precedence and rootDir containment", () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("merges goldfishConcurrency with precedence CLI > guild.local.json (non-null) > manifest > default (1) and rejects invalid CLI values", () => {
+    const tmpRoot = makeTempDir("guild-gf-cfg-");
+    try {
+      const guildRoot = path.join(tmpRoot, "the-guild");
+      const reposDir = path.join(guildRoot, "repos");
+      const targetRepo = path.join(tmpRoot, "target-repo");
+      fs.mkdirSync(reposDir, { recursive: true });
+      fs.mkdirSync(targetRepo, { recursive: true });
+
+      const writeManifest = (extra = {}) => {
+        fs.writeFileSync(
+          path.join(reposDir, "demo.json"),
+          JSON.stringify(makeValidManifest({ name: "demo", ...extra }), null, 2),
+          "utf8"
+        );
+      };
+      const writeLocal = (extra = {}) => {
+        fs.writeFileSync(
+          path.join(guildRoot, "guild.local.json"),
+          JSON.stringify(
+            {
+              schemaVersion: 1,
+              repos: { demo: { repoPath: targetRepo } },
+              ...extra,
+            },
+            null,
+            2
+          ),
+          "utf8"
+        );
+      };
+
+      // 1) Default = 1 when omitted everywhere
+      writeManifest();
+      writeLocal();
+      assert.equal(resolveConfig({ guildRoot, repoArg: "demo" }).effective.goldfishConcurrency, 1);
+
+      // 2) Manifest value applies; null in guild.local.json does NOT shadow manifest
+      writeManifest({ goldfishConcurrency: 3 });
+      writeLocal({ goldfishConcurrency: null });
+      assert.equal(
+        resolveConfig({
+          guildRoot,
+          repoArg: "demo",
+          cliOverrides: { goldfishConcurrency: undefined },
+        }).effective.goldfishConcurrency,
+        3
+      );
+
+      // 3) Non-null guild.local.json overrides manifest; undefined CLI does NOT shadow local
+      writeLocal({ goldfishConcurrency: 2 });
+      assert.equal(
+        resolveConfig({
+          guildRoot,
+          repoArg: "demo",
+          cliOverrides: { goldfishConcurrency: undefined },
+        }).effective.goldfishConcurrency,
+        2
+      );
+
+      // 4) CLI override beats guild.local.json and manifest
+      assert.equal(
+        resolveConfig({
+          guildRoot,
+          repoArg: "demo",
+          cliOverrides: { goldfishConcurrency: 4 },
+        }).effective.goldfishConcurrency,
+        4
+      );
+      assert.equal(
+        resolveConfig({
+          guildRoot,
+          repoArg: "demo",
+          cliOverrides: { goldfishConcurrency: "1" },
+        }).effective.goldfishConcurrency,
+        1
+      );
+
+      // 5) Invalid CLI overrides throw clear errors
+      for (const badVal of [0, 5, 9, 1.5, "abc", "", true]) {
+        assert.throws(
+          () =>
+            resolveConfig({
+              guildRoot,
+              repoArg: "demo",
+              cliOverrides: { goldfishConcurrency: badVal },
+            }),
+          /Invalid --goldfish-concurrency override/
+        );
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

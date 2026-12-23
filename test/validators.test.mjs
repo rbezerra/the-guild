@@ -14,6 +14,7 @@ import {
   ALLOWED_ROLE_OVERRIDE_KEYS,
   ALLOWED_WORKTREE_CLEANUP_MODES,
   DEFAULT_ARTIFICER_PARALLEL,
+  DEFAULT_GOLDFISH_CONCURRENCY,
   DEFAULT_LENSES,
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_RETRY_LIMITS,
@@ -21,6 +22,7 @@ import {
   DEFAULT_TIMEOUTS_SEC,
   DEFAULT_WORKTREE_CONFIG,
   HANDOFF_PLACEHOLDER_RE,
+  MAX_GOLDFISH_CONCURRENCY,
   RESERVED_COMPOSE_ENV_KEYS,
   compileGlobMatcher,
   estimateSpecTargetFiles,
@@ -30,6 +32,7 @@ import {
   getEffectiveProtectedPaths,
   isForbiddenSecretFile,
   isOwnedPatternTargetingProtected,
+  isValidGoldfishConcurrency,
   matchesAnyOwnedPattern,
   normalizeHandoffTargetPath,
   normalizeOwnedPattern,
@@ -2500,4 +2503,60 @@ test("validateLocalConfig supports symmetric global and per-repo worktree settin
   assert.ok(paths.has("$.repos.demo.worktree.cleanupOn"));
   assert.ok(paths.has("$.repos.demo.worktree.maxSlots"));
   assert.ok(paths.has("$.repos.demo.worktree.badKey"));
+});
+
+test("goldfishConcurrency constants, helper bounds, manifest validation, and local config validation", () => {
+  assert.equal(DEFAULT_GOLDFISH_CONCURRENCY, 1);
+  assert.equal(MAX_GOLDFISH_CONCURRENCY, 4);
+
+  for (const validVal of [1, 2, 3, 4]) {
+    assert.equal(isValidGoldfishConcurrency(validVal), true);
+  }
+  for (const invalidVal of [0, -1, 5, 1.5, Number.NaN, null, undefined, "2", true]) {
+    assert.equal(isValidGoldfishConcurrency(invalidVal), false);
+  }
+
+  // Manifest defaults to 1 and accepts 1..4
+  const defaultManifest = validateManifest(minimalManifest());
+  assert.equal(defaultManifest.ok, true);
+  assert.equal(defaultManifest.value.goldfishConcurrency, 1);
+
+  for (const n of [1, 2, 3, 4]) {
+    const okManifest = validateManifest(minimalManifest({ goldfishConcurrency: n }));
+    assert.equal(okManifest.ok, true);
+    assert.equal(okManifest.value.goldfishConcurrency, n);
+  }
+
+  for (const badVal of [0, 5, 1.5, "2", null]) {
+    const badManifest = validateManifest(minimalManifest({ goldfishConcurrency: badVal }));
+    assert.equal(badManifest.ok, false);
+    assert.equal(badManifest.code, "SCHEMA_VIOLATION");
+    assert.deepEqual(badManifest.errors, [
+      { path: "$.goldfishConcurrency", message: "must be an integer between 1 and 4" },
+    ]);
+  }
+
+  // Local config omits key when absent, accepts null and 1..4, rejects invalid values
+  const absentLocal = validateLocalConfig({}, { fromFile: false });
+  assert.equal(absentLocal.ok, true);
+  assert.equal(Object.hasOwn(absentLocal.value, "goldfishConcurrency"), false);
+
+  const nullLocal = validateLocalConfig({ schemaVersion: 1, goldfishConcurrency: null });
+  assert.equal(nullLocal.ok, true);
+  assert.equal(nullLocal.value.goldfishConcurrency, null);
+
+  for (const n of [1, 2, 3, 4]) {
+    const okLocal = validateLocalConfig({ schemaVersion: 1, goldfishConcurrency: n });
+    assert.equal(okLocal.ok, true);
+    assert.equal(okLocal.value.goldfishConcurrency, n);
+  }
+
+  for (const badVal of [0, 5, "2", true, 2.5]) {
+    const badLocal = validateLocalConfig({ schemaVersion: 1, goldfishConcurrency: badVal });
+    assert.equal(badLocal.ok, false);
+    assert.equal(badLocal.code, "SCHEMA_VIOLATION");
+    assert.deepEqual(badLocal.errors, [
+      { path: "$.goldfishConcurrency", message: "must be an integer between 1 and 4 or null" },
+    ]);
+  }
 });

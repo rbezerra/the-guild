@@ -10,16 +10,18 @@ import {
 import { safeNotify } from "../core/progress.mjs";
 import { redact } from "../core/redactor.mjs";
 import {
-  appendEvent,
+  appendEventSerialized,
   computeSha256,
   writeArtifact,
-  writeState,
+  writeStateSerialized,
 } from "../core/store.mjs";
 import { addUsage, summarizeUsageForScope } from "../core/usage.mjs";
 import {
+  DEFAULT_GOLDFISH_CONCURRENCY,
   DEFAULT_RETRY_LIMITS,
   DEFAULT_TIMEOUTS_SEC,
   findUnresolvedCheckpoints,
+  isValidGoldfishConcurrency,
   validateMarkdownArtifact,
 } from "../core/validators.mjs";
 
@@ -126,10 +128,51 @@ export function compileGoldfishSummary(lensOutputs) {
   return body.endsWith("\n") ? body : `${body}\n`;
 }
 
+function createLinkedAbortController(signalContext) {
+  const controller = new AbortController();
+  if (signalContext?.aborted) {
+    controller.abort(new Error("Interrupted by signal"));
+  }
+  if (signalContext?.abortControllers && typeof signalContext.abortControllers.add === "function") {
+    signalContext.abortControllers.add(controller);
+  }
+  return {
+    controller,
+    signal: controller.signal,
+    dispose() {
+      if (
+        signalContext?.abortControllers &&
+        typeof signalContext.abortControllers.delete === "function"
+      ) {
+        signalContext.abortControllers.delete(controller);
+      }
+    },
+  };
+}
+
+async function runWithConcurrencyCap(items, cap, workerFn, shouldStop) {
+  let cursor = 0;
+  const workerCount = Math.min(cap, items.length);
+  const slots = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      if (typeof shouldStop === "function" && shouldStop()) {
+        return;
+      }
+      const idx = cursor;
+      if (idx >= items.length) {
+        return;
+      }
+      cursor += 1;
+      await workerFn(items[idx]);
+    }
+  });
+  await Promise.allSettled(slots);
+}
+
 /**
  * Execute the Sage & Goldfish EGM analysis phase (`initial`, `revise`, or `re_audit`)
  * with per-substep SHA-256 checkpointing, bounded Markdown validation retries,
- * and post-call read-only Git enforcement.
+ * optional bounded parallel Goldfish lenses, and post-call read-only Git enforcement.
  *
  * @param {object} params
  * @returns {Promise<
@@ -146,12 +189,14 @@ export async function runSagePhase({
   gitGlobalArgs = [],
   mode = "initial",
   nextState = "AWAITING_SPEC_APPROVAL",
+  goldfishConcurrency = undefined,
   invokeAdapter,
   secretValues = [],
   persistState,
   recordEvent,
   onPersonaComplete = null,
   onProgress = null,
+  signalContext = null,
 }) {
   if (mode !== "initial" && mode !== "revise" && mode !== "re_audit") {
     throw new Error(`Invalid Sage mode "${String(mode)}". Expected "initial", "revise", or "re_audit".`);
@@ -160,32 +205,91 @@ export async function runSagePhase({
     throw new TypeError("runSagePhase requires an invokeAdapter callback.");
   }
 
-  const persist = typeof persistState === "function"
-    ? async (nextState) => persistState(nextState)
-    : async (nextState) => writeState(questDir, nextState);
+  function mirrorPersistedState(saved) {
+    if (!saved || typeof saved !== "object") {
+      return;
+    }
+    if (saved.substeps !== undefined) {
+      state.substeps = structuredClone(saved.substeps);
+    }
+    if (saved.retryCounts !== undefined) {
+      state.retryCounts = structuredClone(saved.retryCounts);
+    }
+    if (saved.tokenUsage !== undefined) {
+      state.tokenUsage = structuredClone(saved.tokenUsage);
+    }
+    if (saved.updatedAt !== undefined) {
+      state.updatedAt = saved.updatedAt;
+    }
+  }
+
+  const hasCustomPersist = typeof persistState === "function";
+  const persistSupportsUpdater = !hasCustomPersist || persistState.supportsUpdater === true;
+
+  const persist = async (stateOrUpdater) => {
+    if (typeof stateOrUpdater === "function") {
+      if (hasCustomPersist && !persistSupportsUpdater) {
+        const updated = await stateOrUpdater(state);
+        const next = updated !== undefined ? updated : state;
+        next.updatedAt = new Date().toISOString();
+        const saved = await persistState(next);
+        if (saved && saved !== state) {
+          mirrorPersistedState(saved);
+        }
+        return saved ?? next;
+      }
+      const wrappedUpdater = async (latest) => {
+        const updated = await stateOrUpdater(latest);
+        const next = updated !== undefined ? updated : latest;
+        next.updatedAt = new Date().toISOString();
+        return next;
+      };
+      const saved = hasCustomPersist
+        ? await persistState(wrappedUpdater)
+        : await writeStateSerialized(questDir, wrappedUpdater);
+      mirrorPersistedState(saved);
+      return saved;
+    }
+
+    const target = stateOrUpdater ?? state;
+    target.updatedAt = new Date().toISOString();
+    const saved = hasCustomPersist
+      ? await persistState(target)
+      : await writeStateSerialized(questDir, target);
+    if (saved?.tokenUsage) {
+      state.tokenUsage = structuredClone(saved.tokenUsage);
+    }
+    return saved ?? target;
+  };
 
   const emitEvent = typeof recordEvent === "function"
     ? async (event) => recordEvent(event)
-    : async (event) => appendEvent(questDir, event, secretValues);
+    : async (event) => appendEventSerialized(questDir, event, secretValues);
 
   const gitOpts = { guildRoot, gitGlobalArgs, secretValues };
   const expectedHeadSha = await getHeadSha(repoPath, gitOpts);
   const preIgnoredSet = await snapshotIgnoredFiles(repoPath, gitOpts);
 
   const rev = String(state.specRevision ?? 1);
-  if (!state.substeps || typeof state.substeps !== "object") {
-    state.substeps = {};
-  }
-  if (!state.substeps[rev] || typeof state.substeps[rev] !== "object") {
-    state.substeps[rev] = { mode, lenses: {} };
-  } else {
-    state.substeps[rev].mode = mode;
-    if (!state.substeps[rev].lenses || typeof state.substeps[rev].lenses !== "object") {
-      state.substeps[rev].lenses = {};
+  function ensureSubstepsRev(target) {
+    if (!target.substeps || typeof target.substeps !== "object") {
+      target.substeps = {};
     }
+    if (!target.substeps[rev] || typeof target.substeps[rev] !== "object") {
+      target.substeps[rev] = { mode, lenses: {} };
+    } else {
+      target.substeps[rev].mode = mode;
+      if (!target.substeps[rev].lenses || typeof target.substeps[rev].lenses !== "object") {
+        target.substeps[rev].lenses = {};
+      }
+    }
+    return target.substeps[rev];
   }
-  state.updatedAt = new Date().toISOString();
-  await persist(state);
+
+  await persist((latest) => {
+    ensureSubstepsRev(latest);
+    return latest;
+  });
 
   const contextPackInfo = await ensureFreshContextPack(
     questDir,
@@ -211,9 +315,14 @@ export async function runSagePhase({
     timeoutMs,
     onSuccess,
     progressMeta = {},
+    signal = null,
+    deferRollback = false,
+    suppressStepStarted = false,
+    keepActiveOnComplete = false,
   }) {
     let validationFeedback = "";
     let stepUsage = null;
+    let localRetry = 0;
     const stepLabel = progressMeta.label || stepId;
     const completedLabel = progressMeta.completedLabel || stepLabel;
     const lensMeta = progressMeta.lens !== undefined ? { lens: progressMeta.lens } : {};
@@ -221,28 +330,105 @@ export async function runSagePhase({
       ...(progressMeta.lensIndex !== undefined ? { lensIndex: progressMeta.lensIndex } : {}),
       ...(progressMeta.lensTotal !== undefined ? { lensTotal: progressMeta.lensTotal } : {}),
     };
+    const keepActivePatch = keepActiveOnComplete ? { keepActive: true } : {};
 
-    safeNotify(
-      onProgress,
-      {
-        type: "step_started",
-        persona: role,
-        stage: "ANALYZING",
-        step: stepId,
-        label: stepLabel,
-        ...(progressMeta.detail !== undefined ? { detail: progressMeta.detail } : {}),
-        ...extraMeta,
-      },
-      secretValues
-    );
+    const makeAbortedResult = () => ({
+      ok: false,
+      aborted: true,
+      adapterStatus: "aborted",
+      pauseOrBlock: "BLOCKED_DM",
+      reason: `${role} step "${stepId}" aborted by control plane`,
+    });
+
+    async function handleImmediateMutationCheckOnAbort(adapterRes) {
+      if (deferRollback) {
+        return null;
+      }
+      try {
+        await assertUnchangedRepo(repoPath, expectedHeadSha, { ...gitOpts, preIgnoredSet });
+        return null;
+      } catch (mutationErr) {
+        const archiveDir = path.join(questDir, "artifacts", `aborted-ANALYZING-rev${rev}-${stepId}`);
+        try {
+          await archiveAndRollback(repoPath, expectedHeadSha, archiveDir, preIgnoredSet, gitOpts);
+        } catch {
+          // Best-effort rollback if repo mutation check failed
+        }
+        const singleUsage = adapterRes?.usage;
+        await emitEvent({
+          questId: state.questId,
+          eventType: "invocation_failed",
+          fromState: "ANALYZING",
+          toState: "ANALYZING",
+          stage: "ANALYZING",
+          actor: role,
+          adapter: state.adapter ?? null,
+          step: stepId,
+          ...lensMeta,
+          attempt: Number(rev),
+          status: "rollback",
+          model: adapterRes?.resolvedModel ?? null,
+          effort: adapterRes?.resolvedEffort ?? null,
+          durationMs: adapterRes?.durationMs ?? 0,
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: expectedHeadSha,
+          ...(singleUsage ? { usage: singleUsage } : {}),
+          summary: mutationErr.message,
+        });
+        safeNotify(
+          onProgress,
+          {
+            type: "step_failed",
+            persona: role,
+            stage: "ANALYZING",
+            step: stepId,
+            label: stepLabel,
+            summary: mutationErr.message,
+            durationMs: adapterRes?.durationMs ?? 0,
+            ...(singleUsage ? { usage: singleUsage } : {}),
+            ...(stepUsage ? { stepUsage } : {}),
+            ...extraMeta,
+            ...keepActivePatch,
+          },
+          secretValues
+        );
+        return {
+          ok: false,
+          pauseOrBlock: "BLOCKED_DM",
+          reason: mutationErr.message,
+          archivedDir: archiveDir,
+        };
+      }
+    }
+
+    if (!suppressStepStarted) {
+      safeNotify(
+        onProgress,
+        {
+          type: "step_started",
+          persona: role,
+          stage: "ANALYZING",
+          step: stepId,
+          label: stepLabel,
+          ...(progressMeta.detail !== undefined ? { detail: progressMeta.detail } : {}),
+          ...extraMeta,
+        },
+        secretValues
+      );
+    }
 
     while (true) {
+      if (signal?.aborted) {
+        return makeAbortedResult();
+      }
+
       let promptBody = renderPromptTemplate(path.join(guildRoot, templateRelPath), templateVars);
       if (validationFeedback) {
         promptBody = `${promptBody.trimEnd()}\n\n${validationFeedback}\n`;
       }
       const redactedPrompt = redact(promptBody, secretValues);
       const promptArtifact = writeArtifact(questDir, `logs/prompt-${stepId}.md`, redactedPrompt);
+      const logPrefix = localRetry === 0 ? stepId : `${stepId}-r${localRetry}`;
 
       let adapterRes;
       try {
@@ -255,8 +441,14 @@ export async function runSagePhase({
           stage: "ANALYZING",
           revision: Number(rev),
           step: stepId,
+          logPrefix,
+          ...(signal ? { signal } : {}),
         });
       } catch (err) {
+        if (signal?.aborted) {
+          const rollbackRes = await handleImmediateMutationCheckOnAbort(null);
+          return rollbackRes ?? makeAbortedResult();
+        }
         const reason = `${role} adapter invocation threw an error during ${stepId}: ${err?.message || String(err)}`;
         await emitEvent({
           questId: state.questId,
@@ -288,11 +480,13 @@ export async function runSagePhase({
             summary: reason,
             ...(stepUsage ? { stepUsage } : {}),
             ...extraMeta,
+            ...keepActivePatch,
           },
           secretValues
         );
         return {
           ok: false,
+          adapterStatus: "crash",
           pauseOrBlock: "BLOCKED_DM",
           reason,
         };
@@ -303,9 +497,61 @@ export async function runSagePhase({
       const model = adapterRes?.resolvedModel ?? null;
       const effort = adapterRes?.resolvedEffort ?? null;
 
+      if (adapterRes?.status === "aborted" || signal?.aborted) {
+        const rollbackRes = await handleImmediateMutationCheckOnAbort(adapterRes);
+        return rollbackRes ?? makeAbortedResult();
+      }
+
       try {
-        await assertUnchangedRepo(repoPath, expectedHeadSha, gitOpts);
+        await assertUnchangedRepo(repoPath, expectedHeadSha, { ...gitOpts, preIgnoredSet });
       } catch (mutationErr) {
+        if (deferRollback) {
+          await emitEvent({
+            questId: state.questId,
+            eventType: "invocation_failed",
+            fromState: "ANALYZING",
+            toState: "ANALYZING",
+            stage: "ANALYZING",
+            actor: role,
+            adapter: state.adapter ?? null,
+            step: stepId,
+            ...lensMeta,
+            attempt: Number(rev),
+            status: "rollback",
+            model,
+            effort,
+            durationMs: adapterRes?.durationMs ?? 0,
+            gitShaBefore: expectedHeadSha,
+            gitShaAfter: expectedHeadSha,
+            ...(singleUsage ? { usage: singleUsage } : {}),
+            summary: mutationErr.message,
+          });
+          safeNotify(
+            onProgress,
+            {
+              type: "step_failed",
+              persona: role,
+              stage: "ANALYZING",
+              step: stepId,
+              label: stepLabel,
+              summary: mutationErr.message,
+              durationMs: adapterRes?.durationMs ?? 0,
+              ...(singleUsage ? { usage: singleUsage } : {}),
+              ...(stepUsage ? { stepUsage } : {}),
+              ...extraMeta,
+              ...keepActivePatch,
+            },
+            secretValues
+          );
+          return {
+            ok: false,
+            mutationDetected: true,
+            pauseOrBlock: "BLOCKED_DM",
+            reason: mutationErr.message,
+            stepId,
+          };
+        }
+
         const archiveDir = path.join(questDir, "artifacts", `aborted-ANALYZING-rev${rev}-${stepId}`);
         try {
           await archiveAndRollback(repoPath, expectedHeadSha, archiveDir, preIgnoredSet, gitOpts);
@@ -345,6 +591,7 @@ export async function runSagePhase({
             ...(singleUsage ? { usage: singleUsage } : {}),
             ...(stepUsage ? { stepUsage } : {}),
             ...extraMeta,
+            ...keepActivePatch,
           },
           secretValues
         );
@@ -393,11 +640,13 @@ export async function runSagePhase({
             ...(singleUsage ? { usage: singleUsage } : {}),
             ...(stepUsage ? { stepUsage } : {}),
             ...extraMeta,
+            ...keepActivePatch,
           },
           secretValues
         );
         return {
           ok: false,
+          adapterStatus: status,
           pauseOrBlock: mapAdapterFailureToPauseOrBlock(status),
           reason,
         };
@@ -422,6 +671,7 @@ export async function runSagePhase({
             ...(singleUsage ? { usage: singleUsage } : {}),
             ...(stepUsage ? { stepUsage } : {}),
             ...extraMeta,
+            ...keepActivePatch,
             ...(extraCompleted && typeof extraCompleted === "object" ? extraCompleted : {}),
           },
           secretValues
@@ -435,16 +685,29 @@ export async function runSagePhase({
         };
       }
 
-      if (!state.retryCounts || typeof state.retryCounts !== "object") {
-        state.retryCounts = { spec: 0, illusionist: 0, gauntlet: 0, paladin: 0, artificerAttempts: 0 };
+      if (signal?.aborted) {
+        return makeAbortedResult();
       }
-      const nextRetryCount = (state.retryCounts.spec ?? 0) + 1;
-      state.retryCounts.spec = nextRetryCount;
-      state.updatedAt = new Date().toISOString();
+
+      let nextRetryCount = 0;
+      await persist((latest) => {
+        if (!latest.retryCounts || typeof latest.retryCounts !== "object") {
+          latest.retryCounts = {
+            spec: 0,
+            illusionist: 0,
+            gauntlet: 0,
+            paladin: 0,
+            prRework: 0,
+            artificerAttempts: 0,
+          };
+        }
+        nextRetryCount = (latest.retryCounts.spec ?? 0) + 1;
+        latest.retryCounts.spec = nextRetryCount;
+        return latest;
+      });
 
       const invalidRaw = redact(String(adapterRes.resultText ?? ""), secretValues);
       writeArtifact(questDir, `logs/invalid-${stepId}-retry${nextRetryCount}.txt`, invalidRaw);
-      await persist(state);
 
       const errorSummary = validation.errors.join("; ");
       const isCapExhausted = nextRetryCount >= specRetryLimit;
@@ -486,11 +749,13 @@ export async function runSagePhase({
             ...(singleUsage ? { usage: singleUsage } : {}),
             ...(stepUsage ? { stepUsage } : {}),
             ...extraMeta,
+            ...keepActivePatch,
           },
           secretValues
         );
         return {
           ok: false,
+          adapterStatus: "invalid_markdown",
           pauseOrBlock: "BLOCKED_DM",
           reason: failSummary,
         };
@@ -500,6 +765,7 @@ export async function runSagePhase({
         onProgress,
         {
           type: "step_retry",
+          retryKind: "validation",
           persona: role,
           stage: "ANALYZING",
           step: stepId,
@@ -511,10 +777,12 @@ export async function runSagePhase({
           ...(singleUsage ? { usage: singleUsage } : {}),
           ...(stepUsage ? { stepUsage } : {}),
           ...extraMeta,
+          ...keepActivePatch,
         },
         secretValues
       );
 
+      localRetry += 1;
       validationFeedback = [
         "## Previous Output Validation Failure",
         `Your previous output was rejected because: ${errorSummary}`,
@@ -523,19 +791,33 @@ export async function runSagePhase({
     }
   }
 
-  async function runSequentialLenses(draftMarkdown) {
-    const lenses = Array.isArray(state.lenses) && state.lenses.length > 0
-      ? state.lenses
-      : manifest?.defaultLenses ?? ["combined"];
-    const lensOutputs = [];
+  async function runGoldfishLenses(draftMarkdown) {
+    const rawLenses =
+      Array.isArray(state.lenses) && state.lenses.length > 0
+        ? state.lenses
+        : manifest?.defaultLenses ?? ["combined"];
+    const lenses = [...new Set(rawLenses)];
 
-    for (let i = 0; i < lenses.length; i += 1) {
-      const lens = lenses[i];
-      const lensIndex = i + 1;
+    const rawConcurrency =
+      goldfishConcurrency ??
+      state.goldfishConcurrency ??
+      manifest?.goldfishConcurrency ??
+      DEFAULT_GOLDFISH_CONCURRENCY;
+    const requestedConcurrency = isValidGoldfishConcurrency(rawConcurrency)
+      ? rawConcurrency
+      : DEFAULT_GOLDFISH_CONCURRENCY;
+
+    const orderedOutputs = new Array(lenses.length);
+    const uncachedItems = [];
+    let completedCount = 0;
+
+    for (let idx = 0; idx < lenses.length; idx += 1) {
+      const lens = lenses[idx];
+      const lensIndex = idx + 1;
       const lensTotal = lenses.length;
       const lensLabel = `lens ${lensIndex}/${lensTotal}: ${lens}`;
       const relPath = `artifacts/goldfish-${lens}.md`;
-      const existingRecord = state.substeps[rev].lenses[lens];
+      const existingRecord = state.substeps?.[rev]?.lenses?.[lens];
       const stepId = rev === "1" ? `goldfish-${lens}` : `goldfish-${lens}-rev${rev}`;
 
       if (isSubstepCompleted(questDir, existingRecord)) {
@@ -556,89 +838,394 @@ export async function runSagePhase({
           },
           secretValues
         );
-        lensOutputs.push({
+        orderedOutputs[idx] = {
           lens,
           stepId,
           markdown: existingMd,
           counts,
           durationMs: undefined,
           usage: null,
-        });
+        };
+        completedCount += 1;
         continue;
       }
 
-      const stepRes = await runMarkdownStep({
-        stepId,
-        role: "goldfish",
-        templateRelPath: `prompts/egm/goldfish-${lens}.md`,
-        templateVars: {
-          LENS: lens,
-          CONTEXT_PACK: contextPackText,
-          SPEC_DRAFT: draftMarkdown,
-        },
-        outputRelPaths: [relPath],
-        timeoutMs: goldfishTimeoutMs,
-        progressMeta: {
-          label: "Auditing spec draft",
-          detail: lensLabel,
-          completedLabel: lensLabel,
-          lens,
-          lensIndex,
-          lensTotal,
-        },
-        onSuccess: async ([written], markdown, adapterRes) => {
-          state.substeps[rev].lenses[lens] = {
-            path: written.path,
-            sha256: written.sha256,
-          };
-          state.updatedAt = new Date().toISOString();
-          await persist(state);
-
-          const counts = countSeverities(markdown);
-          await emitEvent({
-            questId: state.questId,
-            eventType: "goldfish_completed",
-            fromState: "ANALYZING",
-            toState: "ANALYZING",
-            actor: "goldfish",
-            adapter: state.adapter ?? null,
-            step: stepId,
-            lens,
-            attempt: Number(rev),
-            status: "ok",
-            model: adapterRes.resolvedModel ?? null,
-            effort: adapterRes.resolvedEffort ?? null,
-            durationMs: adapterRes.durationMs ?? 0,
-            gitShaBefore: expectedHeadSha,
-            gitShaAfter: expectedHeadSha,
-            ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
-            summary: `Goldfish ${lens} completed (BLOCKER: ${counts.BLOCKER}, MAJOR: ${counts.MAJOR}, NIT: ${counts.NIT})`,
-            artifactRefs: [{ name: `goldfish_${lens}`, path: written.path, sha256: written.sha256 }],
-          });
-          return { counts };
-        },
-      });
-
-      if (!stepRes.ok) {
-        return { ok: false, ...stepRes };
-      }
-      lensOutputs.push({
+      uncachedItems.push({
         lens,
+        idx,
+        lensIndex,
+        lensTotal,
+        lensLabel,
         stepId,
-        markdown: stepRes.markdown,
-        counts: countSeverities(stepRes.markdown),
-        durationMs: stepRes.durationMs,
-        usage: stepRes.usage ?? null,
+        relPath,
       });
     }
 
-    return { ok: true, lensOutputs };
+    if (uncachedItems.length === 0) {
+      return { ok: true, lensOutputs: orderedOutputs, parallelExecuted: false };
+    }
+
+    const effectiveConcurrency = Math.min(requestedConcurrency, uncachedItems.length);
+
+    // Sequential fast-path preserves exact existing progress event shapes & ordering
+    if (effectiveConcurrency === 1) {
+      const linked = createLinkedAbortController(signalContext);
+      try {
+        for (const item of uncachedItems) {
+          const stepRes = await runMarkdownStep({
+            stepId: item.stepId,
+            role: "goldfish",
+            templateRelPath: `prompts/egm/goldfish-${item.lens}.md`,
+            templateVars: {
+              LENS: item.lens,
+              CONTEXT_PACK: contextPackText,
+              SPEC_DRAFT: draftMarkdown,
+            },
+            outputRelPaths: [item.relPath],
+            timeoutMs: goldfishTimeoutMs,
+            signal: linked.signal,
+            progressMeta: {
+              label: "Auditing spec draft",
+              detail: item.lensLabel,
+              completedLabel: item.lensLabel,
+              lens: item.lens,
+              lensIndex: item.lensIndex,
+              lensTotal: item.lensTotal,
+            },
+            onSuccess: async ([written], markdown, adapterRes) => {
+              await persist((latest) => {
+                ensureSubstepsRev(latest);
+                latest.substeps[rev].lenses[item.lens] = {
+                  path: written.path,
+                  sha256: written.sha256,
+                };
+                return latest;
+              });
+
+              const counts = countSeverities(markdown);
+              await emitEvent({
+                questId: state.questId,
+                eventType: "goldfish_completed",
+                fromState: "ANALYZING",
+                toState: "ANALYZING",
+                actor: "goldfish",
+                adapter: state.adapter ?? null,
+                step: item.stepId,
+                lens: item.lens,
+                attempt: Number(rev),
+                status: "ok",
+                model: adapterRes.resolvedModel ?? null,
+                effort: adapterRes.resolvedEffort ?? null,
+                durationMs: adapterRes.durationMs ?? 0,
+                gitShaBefore: expectedHeadSha,
+                gitShaAfter: expectedHeadSha,
+                ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
+                summary: `Goldfish ${item.lens} completed (BLOCKER: ${counts.BLOCKER}, MAJOR: ${counts.MAJOR}, NIT: ${counts.NIT})`,
+                artifactRefs: [{ name: `goldfish_${item.lens}`, path: written.path, sha256: written.sha256 }],
+              });
+              return { counts };
+            },
+          });
+
+          if (!stepRes.ok) {
+            return { ok: false, ...stepRes };
+          }
+          orderedOutputs[item.idx] = {
+            lens: item.lens,
+            stepId: item.stepId,
+            markdown: stepRes.markdown,
+            counts: countSeverities(stepRes.markdown),
+            durationMs: stepRes.durationMs,
+            usage: stepRes.usage ?? null,
+          };
+        }
+
+        return { ok: true, lensOutputs: orderedOutputs, parallelExecuted: false };
+      } finally {
+        linked.dispose();
+      }
+    }
+
+    // Bounded parallel path (effectiveConcurrency > 1)
+    const batchStartMs = Date.now();
+    const linked = createLinkedAbortController(signalContext);
+    const lensAbortController = linked.controller;
+    const failures = [];
+
+    safeNotify(
+      onProgress,
+      {
+        type: "step_started",
+        persona: "goldfish",
+        stage: "ANALYZING",
+        step: "goldfish-lenses",
+        label: "Auditing spec draft (parallel)",
+        detail: `${completedCount}/${lenses.length} lenses · cap=${effectiveConcurrency}`,
+        lensIndex: Math.min(lenses.length, completedCount + 1),
+        lensTotal: lenses.length,
+      },
+      secretValues
+    );
+
+    try {
+      await runWithConcurrencyCap(
+        uncachedItems,
+        effectiveConcurrency,
+        async (item) => {
+          const stepRes = await runMarkdownStep({
+            stepId: item.stepId,
+            role: "goldfish",
+            templateRelPath: `prompts/egm/goldfish-${item.lens}.md`,
+            templateVars: {
+              LENS: item.lens,
+              CONTEXT_PACK: contextPackText,
+              SPEC_DRAFT: draftMarkdown,
+            },
+            outputRelPaths: [item.relPath],
+            timeoutMs: goldfishTimeoutMs,
+            signal: lensAbortController.signal,
+            deferRollback: true,
+            suppressStepStarted: true,
+            keepActiveOnComplete: true,
+            progressMeta: {
+              label: "Auditing spec draft",
+              detail: item.lensLabel,
+              completedLabel: item.lensLabel,
+              lens: item.lens,
+              lensTotal: item.lensTotal,
+            },
+            onSuccess: async ([written], markdown, adapterRes) => {
+              await persist((latest) => {
+                ensureSubstepsRev(latest);
+                latest.substeps[rev].lenses[item.lens] = {
+                  path: written.path,
+                  sha256: written.sha256,
+                };
+                return latest;
+              });
+
+              const counts = countSeverities(markdown);
+              await emitEvent({
+                questId: state.questId,
+                eventType: "goldfish_completed",
+                fromState: "ANALYZING",
+                toState: "ANALYZING",
+                actor: "goldfish",
+                adapter: state.adapter ?? null,
+                step: item.stepId,
+                lens: item.lens,
+                attempt: Number(rev),
+                status: "ok",
+                model: adapterRes.resolvedModel ?? null,
+                effort: adapterRes.resolvedEffort ?? null,
+                durationMs: adapterRes.durationMs ?? 0,
+                gitShaBefore: expectedHeadSha,
+                gitShaAfter: expectedHeadSha,
+                ...(adapterRes.usage ? { usage: adapterRes.usage } : {}),
+                summary: `Goldfish ${item.lens} completed (BLOCKER: ${counts.BLOCKER}, MAJOR: ${counts.MAJOR}, NIT: ${counts.NIT})`,
+                artifactRefs: [{ name: `goldfish_${item.lens}`, path: written.path, sha256: written.sha256 }],
+              });
+
+              completedCount += 1;
+              return {
+                counts,
+                keepActive: true,
+                lensIndex: Math.min(lenses.length, completedCount + 1),
+                lensTotal: lenses.length,
+                detail: `${completedCount}/${lenses.length} lenses · cap=${effectiveConcurrency}`,
+              };
+            },
+          });
+
+          if (stepRes.ok) {
+            orderedOutputs[item.idx] = {
+              lens: item.lens,
+              stepId: item.stepId,
+              markdown: stepRes.markdown,
+              counts: countSeverities(stepRes.markdown),
+              durationMs: stepRes.durationMs,
+              usage: stepRes.usage ?? null,
+            };
+          } else {
+            failures.push({
+              idx: item.idx,
+              lens: item.lens,
+              stepId: item.stepId,
+              ...stepRes,
+            });
+            if (!lensAbortController.signal.aborted) {
+              lensAbortController.abort(
+                new Error(stepRes.reason || `Goldfish lens "${item.lens}" failed`)
+              );
+            }
+          }
+        },
+        () => lensAbortController.signal.aborted
+      );
+    } finally {
+      linked.dispose();
+    }
+
+    // Post-batch serialized state sync: zero concurrent writers remain, so mirroring
+    // latest disk state eliminates any out-of-order in-memory regression.
+    await persist((latest) => latest);
+
+    // Unconditional post-abort repo mutation check + single serialized rollback.
+    let postBatchMutationErr = null;
+    try {
+      await assertUnchangedRepo(repoPath, expectedHeadSha, { ...gitOpts, preIgnoredSet });
+    } catch (err) {
+      postBatchMutationErr = err;
+    }
+
+    const mutationFailures = failures
+      .filter((f) => f.mutationDetected === true)
+      .sort((a, b) => a.idx - b.idx);
+
+    if (postBatchMutationErr || mutationFailures.length > 0) {
+      const sortedAllFailures = [...failures].sort((a, b) => a.idx - b.idx);
+      const rollbackStepId =
+        mutationFailures[0]?.stepId ??
+        sortedAllFailures[0]?.stepId ??
+        "goldfish-lenses";
+      const rollbackLens =
+        mutationFailures[0]?.lens ??
+        sortedAllFailures[0]?.lens ??
+        undefined;
+      const archiveDir = path.join(
+        questDir,
+        "artifacts",
+        `aborted-ANALYZING-rev${rev}-${rollbackStepId}`
+      );
+      try {
+        await archiveAndRollback(repoPath, expectedHeadSha, archiveDir, preIgnoredSet, gitOpts);
+      } catch {
+        // Best-effort rollback if repo mutation check failed
+      }
+      const mutationReason =
+        mutationFailures[0]?.reason ??
+        postBatchMutationErr?.message ??
+        "Read-only repository check failed during parallel Goldfish lenses.";
+      if (mutationFailures.length === 0) {
+        await emitEvent({
+          questId: state.questId,
+          eventType: "invocation_failed",
+          fromState: "ANALYZING",
+          toState: "ANALYZING",
+          stage: "ANALYZING",
+          actor: "goldfish",
+          adapter: state.adapter ?? null,
+          step: rollbackStepId,
+          ...(rollbackLens !== undefined ? { lens: rollbackLens } : {}),
+          attempt: Number(rev),
+          status: "rollback",
+          model: null,
+          effort: null,
+          durationMs: Date.now() - batchStartMs,
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: expectedHeadSha,
+          summary: mutationReason,
+        });
+      }
+      safeNotify(
+        onProgress,
+        {
+          type: "step_failed",
+          persona: "goldfish",
+          stage: "ANALYZING",
+          step: "goldfish-lenses",
+          label: "Auditing spec draft (parallel)",
+          summary: mutationReason,
+          durationMs: Date.now() - batchStartMs,
+          lensIndex: Math.min(lenses.length, completedCount + 1),
+          lensTotal: lenses.length,
+        },
+        secretValues
+      );
+      return {
+        ok: false,
+        pauseOrBlock: "BLOCKED_DM",
+        reason: mutationReason,
+        archivedDir: archiveDir,
+      };
+    }
+
+    const hasMissingOutput = uncachedItems.some((item) => !orderedOutputs[item.idx]);
+    if (failures.length > 0 || hasMissingOutput) {
+      const sortedFailures = [...failures].sort((a, b) => a.idx - b.idx);
+      const quotaFailure = sortedFailures.find((f) => f.pauseOrBlock === "PAUSED_QUOTA");
+      const nonAbortedFailure = sortedFailures.find((f) => !f.aborted);
+      const primary =
+        quotaFailure ??
+        nonAbortedFailure ??
+        sortedFailures[0] ?? {
+          pauseOrBlock: "BLOCKED_DM",
+          reason: "Parallel Goldfish lens execution aborted before completion.",
+          aborted: true,
+          stepId: "goldfish-lenses",
+        };
+
+      if (!quotaFailure && !nonAbortedFailure) {
+        await emitEvent({
+          questId: state.questId,
+          eventType: "invocation_failed",
+          fromState: "ANALYZING",
+          toState: "ANALYZING",
+          stage: "ANALYZING",
+          actor: "goldfish",
+          adapter: state.adapter ?? null,
+          step: primary.stepId || "goldfish-lenses",
+          ...(primary.lens !== undefined ? { lens: primary.lens } : {}),
+          attempt: Number(rev),
+          status: "aborted",
+          model: null,
+          effort: null,
+          durationMs: Date.now() - batchStartMs,
+          gitShaBefore: expectedHeadSha,
+          gitShaAfter: expectedHeadSha,
+          summary: primary.reason,
+        });
+      }
+
+      safeNotify(
+        onProgress,
+        {
+          type: "step_failed",
+          persona: "goldfish",
+          stage: "ANALYZING",
+          step: "goldfish-lenses",
+          label: "Auditing spec draft (parallel)",
+          summary: primary.reason,
+          durationMs: Date.now() - batchStartMs,
+          lensIndex: Math.min(lenses.length, completedCount + 1),
+          lensTotal: lenses.length,
+        },
+        secretValues
+      );
+
+      return {
+        ok: false,
+        pauseOrBlock: primary.pauseOrBlock,
+        reason: primary.reason,
+      };
+    }
+
+    return {
+      ok: true,
+      lensOutputs: orderedOutputs,
+      parallelExecuted: true,
+      wallDurationMs: Date.now() - batchStartMs,
+    };
   }
 
-  async function notifyGoldfishComplete(lensOutputs) {
+  async function notifyGoldfishComplete(lensesRes) {
     if (typeof onPersonaComplete !== "function") {
       return;
     }
+    const lensOutputs = Array.isArray(lensesRes) ? lensesRes : (lensesRes?.lensOutputs ?? []);
+    const parallelExecuted = !Array.isArray(lensesRes) && lensesRes?.parallelExecuted === true;
+    const wallDurationMs = !Array.isArray(lensesRes) ? lensesRes?.wallDurationMs : undefined;
+
     const lensResults = lensOutputs.map((entry) => {
       const stepId =
         entry.stepId ?? (rev === "1" ? `goldfish-${entry.lens}` : `goldfish-${entry.lens}-rev${rev}`);
@@ -658,19 +1245,29 @@ export async function runSagePhase({
     });
     const totalUsage = lensResults.reduce((acc, r) => addUsage(acc, r.usage), null);
     let totalDurationMs = 0;
+    let maxMeasuredLensDurationMs = 0;
     let hasMeasuredDuration = false;
     for (const entry of lensOutputs) {
       if (Number.isFinite(entry.durationMs) && entry.durationMs > 0) {
         totalDurationMs += entry.durationMs;
+        if (entry.durationMs > maxMeasuredLensDurationMs) {
+          maxMeasuredLensDurationMs = entry.durationMs;
+        }
         hasMeasuredDuration = true;
       }
     }
+    const durationMs = !hasMeasuredDuration
+      ? undefined
+      : parallelExecuted
+        ? Math.max(Number.isFinite(wallDurationMs) ? wallDurationMs : 0, maxMeasuredLensDurationMs)
+        : totalDurationMs;
+
     await onPersonaComplete({
       role: "goldfish",
       specRevision: Number(rev),
       lensResults,
       usage: totalUsage,
-      durationMs: hasMeasuredDuration ? totalDurationMs : undefined,
+      durationMs,
     });
   }
 
@@ -707,12 +1304,14 @@ export async function runSagePhase({
 
     const summaryMd = redact(compileGoldfishSummary(lensOutputs), secretValues);
     const written = writeArtifact(questDir, summaryRelPath, summaryMd);
-    state.substeps[rev].summary = {
-      path: written.path,
-      sha256: written.sha256,
-    };
-    state.updatedAt = new Date().toISOString();
-    await persist(state);
+    await persist((latest) => {
+      ensureSubstepsRev(latest);
+      latest.substeps[rev].summary = {
+        path: written.path,
+        sha256: written.sha256,
+      };
+      return latest;
+    });
 
     await emitEvent({
       questId: state.questId,
@@ -789,12 +1388,14 @@ export async function runSagePhase({
         completedLabel: "Synthesized spec.md",
       },
       onSuccess: async ([specWritten], _markdown, adapterRes) => {
-        state.substeps[rev].synthesize = {
-          path: specWritten.path,
-          sha256: specWritten.sha256,
-        };
-        state.updatedAt = new Date().toISOString();
-        await persist(state);
+        await persist((latest) => {
+          ensureSubstepsRev(latest);
+          latest.substeps[rev].synthesize = {
+            path: specWritten.path,
+            sha256: specWritten.sha256,
+          };
+          return latest;
+        });
 
         await emitEvent({
           questId: state.questId,
@@ -866,12 +1467,14 @@ export async function runSagePhase({
           completedLabel: "Drafted spec.draft.md",
         },
         onSuccess: async ([written], _markdown, adapterRes) => {
-          state.substeps[rev].draft = {
-            path: written.path,
-            sha256: written.sha256,
-          };
-          state.updatedAt = new Date().toISOString();
-          await persist(state);
+          await persist((latest) => {
+            ensureSubstepsRev(latest);
+            latest.substeps[rev].draft = {
+              path: written.path,
+              sha256: written.sha256,
+            };
+            return latest;
+          });
 
           await emitEvent({
             questId: state.questId,
@@ -906,7 +1509,7 @@ export async function runSagePhase({
       draftMarkdown = draftRes.markdown;
     }
 
-    const lensesRes = await runSequentialLenses(draftMarkdown);
+    const lensesRes = await runGoldfishLenses(draftMarkdown);
     if (!lensesRes.ok) {
       return {
         ok: false,
@@ -918,7 +1521,7 @@ export async function runSagePhase({
     }
 
     const summaryMarkdown = await ensureSummary(lensesRes.lensOutputs);
-    await notifyGoldfishComplete(lensesRes.lensOutputs);
+    await notifyGoldfishComplete(lensesRes);
     const synthRes = await ensureSynthesize(draftMarkdown, summaryMarkdown);
     if (!synthRes.ok) {
       return {
@@ -985,12 +1588,14 @@ export async function runSagePhase({
             completedLabel: "Revised spec.md",
           },
           onSuccess: async ([specWritten], _markdown, adapterRes) => {
-            state.substeps[rev].revise = {
-              path: specWritten.path,
-              sha256: specWritten.sha256,
-            };
-            state.updatedAt = new Date().toISOString();
-            await persist(state);
+            await persist((latest) => {
+              ensureSubstepsRev(latest);
+              latest.substeps[rev].revise = {
+                path: specWritten.path,
+                sha256: specWritten.sha256,
+              };
+              return latest;
+            });
 
             await emitEvent({
               questId: state.questId,
@@ -1063,10 +1668,12 @@ export async function runSagePhase({
           },
           onSuccess: async ([draftWritten], _markdown, adapterRes) => {
             const record = { path: draftWritten.path, sha256: draftWritten.sha256 };
-            state.substeps[rev].revise = record;
-            state.substeps[rev].draft = record;
-            state.updatedAt = new Date().toISOString();
-            await persist(state);
+            await persist((latest) => {
+              ensureSubstepsRev(latest);
+              latest.substeps[rev].revise = record;
+              latest.substeps[rev].draft = record;
+              return latest;
+            });
 
             await emitEvent({
               questId: state.questId,
@@ -1101,7 +1708,7 @@ export async function runSagePhase({
         updatedDraftMarkdown = reviseDraftRes.markdown;
       }
 
-      const lensesRes = await runSequentialLenses(updatedDraftMarkdown);
+      const lensesRes = await runGoldfishLenses(updatedDraftMarkdown);
       if (!lensesRes.ok) {
         return {
           ok: false,
@@ -1113,7 +1720,7 @@ export async function runSagePhase({
       }
 
       const summaryMarkdown = await ensureSummary(lensesRes.lensOutputs);
-      await notifyGoldfishComplete(lensesRes.lensOutputs);
+      await notifyGoldfishComplete(lensesRes);
       const synthRes = await ensureSynthesize(updatedDraftMarkdown, summaryMarkdown);
       if (!synthRes.ok) {
         return {

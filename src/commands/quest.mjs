@@ -7,6 +7,7 @@ import * as defaultGithub from "../core/github.mjs";
 import { safeNotify } from "../core/progress.mjs";
 import { findQuestDir, listQuests, readState } from "../core/store.mjs";
 import { formatGold, summarizeTokenUsage } from "../core/usage.mjs";
+import { MAX_GOLDFISH_CONCURRENCY, isValidGoldfishConcurrency } from "../core/validators.mjs";
 import {
   abortQuest,
   approveSpec,
@@ -147,7 +148,13 @@ function printQuestDetail(questDir, state, stdout) {
       }
     }
   }
-  stdout.write(`Spec Revision: ${state.specRevision} (mode=${substeps.mode ?? "none"}, lenses=${completedLenses.join(", ") || "none"})\n`);
+  const concurrencySuffix =
+    isValidGoldfishConcurrency(state.goldfishConcurrency) && state.goldfishConcurrency > 1
+      ? `, concurrency=${state.goldfishConcurrency}`
+      : "";
+  stdout.write(
+    `Spec Revision: ${state.specRevision} (mode=${substeps.mode ?? "none"}, lenses=${completedLenses.join(", ") || "none"}${concurrencySuffix})\n`
+  );
   stdout.write(
     `Retries: spec=${state.retryCounts?.spec ?? 0}, illusionist=${state.retryCounts?.illusionist ?? 0}, artificer=${state.retryCounts?.artificerAttempts ?? 0}, gauntlet=${state.retryCounts?.gauntlet ?? 0}, paladin=${state.retryCounts?.paladin ?? 0}, prRework=${state.retryCounts?.prRework ?? 0}\n`
   );
@@ -286,6 +293,23 @@ function parseWorktreeCliFlags(values, stderr) {
   return { ok: true, worktree };
 }
 
+function parseGoldfishConcurrencyFlag(values, stderr) {
+  if (values["goldfish-concurrency"] === undefined) {
+    return { ok: true, goldfishConcurrency: undefined };
+  }
+  const raw = values["goldfish-concurrency"];
+  const isEmptyOrBool =
+    typeof raw === "boolean" || (typeof raw === "string" && raw.trim().length === 0);
+  const parsed = isEmptyOrBool ? Number.NaN : Number(raw);
+  if (!isValidGoldfishConcurrency(parsed)) {
+    stderr.write(
+      `Invalid --goldfish-concurrency "${String(raw)}": expected an integer between 1 and ${MAX_GOLDFISH_CONCURRENCY}.\n`
+    );
+    return { ok: false };
+  }
+  return { ok: true, goldfishConcurrency: parsed };
+}
+
 /**
  * Executes `guild quest <start|revise|approve|resume|status|abort>` subcommands.
  */
@@ -338,6 +362,10 @@ export async function runQuestCommand({
     }
     const worktreeFlags = parseWorktreeCliFlags(values, stderr);
     if (!worktreeFlags.ok) {
+      return { exitCode: 1 };
+    }
+    const goldfishConcurrencyFlag = parseGoldfishConcurrencyFlag(values, stderr);
+    if (!goldfishConcurrencyFlag.ok) {
       return { exitCode: 1 };
     }
     let issueNumber;
@@ -400,6 +428,7 @@ export async function runQuestCommand({
         configArg: values.config,
         issueNumber,
         lenses: values.lenses,
+        goldfishConcurrency: goldfishConcurrencyFlag.goldfishConcurrency,
         branch: values.branch,
         withPaladin: values["with-paladin"] ? true : undefined,
         withIllusionist: values["with-illusionist"] ? true : undefined,
@@ -443,8 +472,12 @@ export async function runQuestCommand({
     const questId = positionals[2];
     if (!questId) {
       stderr.write(
-        "Usage: guild quest revise <quest-id> [--re-audit] [--no-comments] [--no-anim] [--verbose]\n"
+        "Usage: guild quest revise <quest-id> [--re-audit] [--goldfish-concurrency <N>] [--no-comments] [--no-anim] [--verbose]\n"
       );
+      return { exitCode: 1 };
+    }
+    const goldfishConcurrencyFlag = parseGoldfishConcurrencyFlag(values, stderr);
+    if (!goldfishConcurrencyFlag.ok) {
       return { exitCode: 1 };
     }
     const { animator, dispatchProgress, onVerboseLine, onWarning, cleanup } =
@@ -454,6 +487,7 @@ export async function runQuestCommand({
         guildRoot,
         questId,
         reAudit: Boolean(values["re-audit"]),
+        goldfishConcurrency: goldfishConcurrencyFlag.goldfishConcurrency,
         comments: values["no-comments"] ? false : undefined,
         verbose: Boolean(values.verbose),
         onVerboseLine,
@@ -506,6 +540,10 @@ export async function runQuestCommand({
     if (!worktreeFlags.ok) {
       return { exitCode: 1 };
     }
+    const goldfishConcurrencyFlag = parseGoldfishConcurrencyFlag(values, stderr);
+    if (!goldfishConcurrencyFlag.ok) {
+      return { exitCode: 1 };
+    }
     const { animator, dispatchProgress, onVerboseLine, onWarning, cleanup } =
       createAnimatorSession();
     try {
@@ -548,12 +586,16 @@ export async function runQuestCommand({
     const questId = positionals[2];
     if (!questId) {
       stderr.write(
-        "Usage: guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]\n"
+        "Usage: guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--goldfish-concurrency <N>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]\n"
       );
       return { exitCode: 1 };
     }
     const parallelFlags = parseParallelCliFlags(values, stderr);
     if (!parallelFlags.ok) {
+      return { exitCode: 1 };
+    }
+    const goldfishConcurrencyFlag = parseGoldfishConcurrencyFlag(values, stderr);
+    if (!goldfishConcurrencyFlag.ok) {
       return { exitCode: 1 };
     }
     const { animator, dispatchProgress, onVerboseLine, onWarning, cleanup } =
@@ -565,6 +607,7 @@ export async function runQuestCommand({
         adapter: values.adapter,
         model: values.model,
         effort: values.effort,
+        goldfishConcurrency: goldfishConcurrencyFlag.goldfishConcurrency,
         parallel: parallelFlags.parallel,
         maxWorkers: parallelFlags.maxWorkers,
         workerModel: parallelFlags.workerModel,

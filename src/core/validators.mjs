@@ -30,6 +30,13 @@ export const ALLOWED_LENSES = Object.freeze([
   "combined",
 ]);
 
+export const DEFAULT_GOLDFISH_CONCURRENCY = 1;
+export const MAX_GOLDFISH_CONCURRENCY = 4;
+
+export function isValidGoldfishConcurrency(value) {
+  return Number.isInteger(value) && value >= 1 && value <= MAX_GOLDFISH_CONCURRENCY;
+}
+
 export const DEFAULT_RETRY_LIMITS = Object.freeze({
   spec: 5,
   illusionist: 3,
@@ -1030,6 +1037,18 @@ export function validateManifest(obj) {
     }
   }
 
+  let goldfishConcurrency = DEFAULT_GOLDFISH_CONCURRENCY;
+  if (obj.goldfishConcurrency !== undefined) {
+    if (!isValidGoldfishConcurrency(obj.goldfishConcurrency)) {
+      errors.push({
+        path: "$.goldfishConcurrency",
+        message: "must be an integer between 1 and 4",
+      });
+    } else {
+      goldfishConcurrency = obj.goldfishConcurrency;
+    }
+  }
+
   let paladinEnabled = false;
   if (obj.paladinEnabled !== undefined) {
     if (typeof obj.paladinEnabled !== "boolean") {
@@ -1308,6 +1327,7 @@ export function validateManifest(obj) {
       branchTemplate: obj.branchTemplate,
       commitStyle: "conventional",
       defaultLenses,
+      goldfishConcurrency,
       paladinEnabled,
       illusionistEnabled,
       issueComments,
@@ -1369,6 +1389,20 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
       errors.push({ path: "$.effort", message: "must be a non-empty string or null" });
     } else {
       effort = obj.effort;
+    }
+  }
+
+  let localGoldfishConcurrency;
+  if (obj.goldfishConcurrency !== undefined) {
+    if (obj.goldfishConcurrency === null) {
+      localGoldfishConcurrency = null;
+    } else if (!isValidGoldfishConcurrency(obj.goldfishConcurrency)) {
+      errors.push({
+        path: "$.goldfishConcurrency",
+        message: "must be an integer between 1 and 4 or null",
+      });
+    } else {
+      localGoldfishConcurrency = obj.goldfishConcurrency;
     }
   }
 
@@ -1528,6 +1562,7 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
       secretEnvVars,
       adapters,
       repos,
+      ...(obj.goldfishConcurrency !== undefined ? { goldfishConcurrency: localGoldfishConcurrency } : {}),
       ...(obj.worktree !== undefined ? { worktree: localWorktree } : {}),
       ...(obj.artificerParallel !== undefined ? { artificerParallel: localArtificerParallel } : {}),
       ...(obj.roleOverrides !== undefined ? { roleOverrides } : {}),

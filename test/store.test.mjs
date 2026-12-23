@@ -35,6 +35,7 @@ import {
   writeState,
   writeStateSerialized,
 } from "../src/core/store.mjs";
+import { recordTokenUsageInState } from "../src/core/usage.mjs";
 
 const tempDirs = [];
 
@@ -870,6 +871,92 @@ describe("concurrency-safe serialized store writes (withQuestStoreLock)", () => 
     assert.deepEqual(
       events.map((e) => e.seq),
       Array.from({ length: 20 }, (_, i) => i + 1)
+    );
+  });
+
+  it("persists valid goldfishConcurrency in createInitialState and falls back to 1 when omitted or out of range", () => {
+    const guildRoot = makeTempDir();
+    assert.equal(sampleState(guildRoot).goldfishConcurrency, 1);
+    assert.equal(sampleState(guildRoot, { goldfishConcurrency: 2 }).goldfishConcurrency, 2);
+    assert.equal(sampleState(guildRoot, { goldfishConcurrency: 4 }).goldfishConcurrency, 4);
+    assert.equal(sampleState(guildRoot, { goldfishConcurrency: 0 }).goldfishConcurrency, 1);
+    assert.equal(sampleState(guildRoot, { goldfishConcurrency: 5 }).goldfishConcurrency, 1);
+    assert.equal(sampleState(guildRoot, { goldfishConcurrency: "bad" }).goldfishConcurrency, 1);
+  });
+
+  it("serializes concurrent Goldfish lens substeps, tokenUsage updates, and goldfish_completed events without data loss", async () => {
+    const guildRoot = makeTempDir();
+    const initial = sampleState(guildRoot, { goldfishConcurrency: 3 });
+    initial.substeps["1"] = { mode: "initial", lenses: {} };
+    const { questDir } = initQuestStore(guildRoot, initial);
+
+    const lenses = ["zoom-out", "design", "readiness", "combined"];
+    const ops = [];
+
+    for (const lens of lenses) {
+      ops.push(
+        writeStateSerialized(questDir, (latest) => {
+          recordTokenUsageInState(latest, {
+            ts: new Date().toISOString(),
+            persona: "goldfish",
+            task: `goldfish-${lens}`,
+            stage: "ANALYZING",
+            revision: 1,
+            adapter: "mock",
+            status: "ok",
+            durationMs: 120,
+            usage: {
+              inputTokens: 100,
+              outputTokens: 50,
+              thinkingTokens: 0,
+              cacheReadTokens: 0,
+              totalTokens: 150,
+              estimated: false,
+            },
+          });
+          return latest;
+        })
+      );
+      ops.push(
+        writeStateSerialized(questDir, (latest) => {
+          latest.substeps["1"].lenses[lens] = {
+            path: `artifacts/goldfish-${lens}.md`,
+            sha256: `sha-${lens}`,
+          };
+          return latest;
+        })
+      );
+      ops.push(
+        appendEventSerialized(questDir, {
+          questId: initial.questId,
+          eventType: "goldfish_completed",
+          fromState: "ANALYZING",
+          toState: "ANALYZING",
+          actor: "goldfish",
+          step: `goldfish-${lens}`,
+          lens,
+          attempt: 1,
+          status: "ok",
+          summary: `Goldfish ${lens} completed`,
+        })
+      );
+    }
+
+    await Promise.all(ops);
+
+    const saved = readState(questDir);
+    assert.deepEqual(Object.keys(saved.substeps["1"].lenses).sort(), [...lenses].sort());
+    for (const lens of lenses) {
+      assert.equal(saved.substeps["1"].lenses[lens].sha256, `sha-${lens}`);
+    }
+    assert.equal(saved.tokenUsage.totals.calls, lenses.length);
+    assert.equal(saved.tokenUsage.totals.totalTokens, lenses.length * 150);
+
+    const events = readEvents(questDir);
+    assert.equal(events.length, lenses.length);
+    assert.deepEqual(
+      events.map((e) => e.seq),
+      [1, 2, 3, 4]
     );
   });
 });

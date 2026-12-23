@@ -3,8 +3,11 @@ import path from "node:path";
 import {
   ALLOWED_LENSES,
   DEFAULT_ARTIFICER_PARALLEL,
+  DEFAULT_GOLDFISH_CONCURRENCY,
   DEFAULT_LENSES,
   DEFAULT_WORKTREE_CONFIG,
+  MAX_GOLDFISH_CONCURRENCY,
+  isValidGoldfishConcurrency,
   validateLocalConfig,
   validateManifest,
 } from "../core/validators.mjs";
@@ -250,6 +253,21 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
       : cliOverrides.defaultLenses;
   const cliLenses = cliLensesRaw !== undefined ? parseLensesOverride(cliLensesRaw) : undefined;
 
+  let cliGoldfishConcurrency;
+  if (cliOverrides.goldfishConcurrency !== undefined) {
+    const rawConcurrency = cliOverrides.goldfishConcurrency;
+    const isEmptyOrBool =
+      typeof rawConcurrency === "boolean" ||
+      (typeof rawConcurrency === "string" && rawConcurrency.trim().length === 0);
+    const parsedConcurrency = isEmptyOrBool ? Number.NaN : Number(rawConcurrency);
+    if (!isValidGoldfishConcurrency(parsedConcurrency)) {
+      throw new Error(
+        `Invalid --goldfish-concurrency override "${String(rawConcurrency)}": must be an integer between 1 and ${MAX_GOLDFISH_CONCURRENCY}.`
+      );
+    }
+    cliGoldfishConcurrency = parsedConcurrency;
+  }
+
   let cliMaxWorkers;
   if (cliOverrides.maxWorkers !== undefined) {
     const parsedMax = Number(cliOverrides.maxWorkers);
@@ -283,6 +301,12 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     resolveSetting(cliOverrides.issueComments, undefined, manifest.issueComments, true)
   );
   const lenses = resolveSetting(cliLenses, undefined, manifest.defaultLenses, [...DEFAULT_LENSES]);
+  const goldfishConcurrency = resolveSetting(
+    cliGoldfishConcurrency,
+    localConfig.goldfishConcurrency,
+    manifest.goldfishConcurrency,
+    DEFAULT_GOLDFISH_CONCURRENCY
+  );
   const gitGlobalArgs = resolveSetting(
     cliOverrides.gitGlobalArgs,
     localConfig.repos[repoSlug]?.gitGlobalArgs,
@@ -427,6 +451,7 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     issueComments,
     defaultLenses: [...lenses],
     lenses: [...lenses],
+    goldfishConcurrency,
     branchOverride: cliOverrides.branch !== undefined ? cliOverrides.branch : null,
     secretEnvVars: [...secretEnvVars],
     adapters: structuredClone(localConfig.adapters),

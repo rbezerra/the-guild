@@ -952,4 +952,198 @@ describe("CliAnimator lifecycle, frame progression, resize, and cursor hygiene",
     assert.ok(visibleWidth(narrowCompactLine) <= 31);
     wideCompactAnimator.stop();
   });
+
+  it("handles parallel Goldfish lenses smoothly (keepActive HP 95%->93%->90%, validation vs rate_limit retry, keepActive step_failed)", () => {
+    const stream = createMockTtyStream({ isTTY: true, columns: 90 });
+    const timers = createFakeTimers();
+    let now = 50_000;
+
+    const animator = createCliAnimator({
+      stream,
+      env: { WT_SESSION: "1", NO_COLOR: "1" },
+      platform: "win32",
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+      nowFn: () => now,
+    });
+
+    animator.handleProgress({
+      type: "quest_init",
+      stage: "ANALYZING",
+      questMeta: {
+        questId: "q-4",
+        issueNumber: 4,
+        issueTitle: "Bounded parallel Goldfish",
+        isBoss: true,
+      },
+    });
+
+    // 1. Batch step_started -> 95% HP (lensIndex 1/3)
+    animator.handleProgress({
+      type: "step_started",
+      persona: "goldfish",
+      stage: "ANALYZING",
+      step: "goldfish-lenses",
+      label: "Auditing spec draft (parallel)",
+      detail: "0/3 lenses · cap=2",
+      lensIndex: 1,
+      lensTotal: 3,
+    });
+    const startOut = stripAnsi(stream.allOutput());
+    assert.ok(startOut.includes("95%"), `Expected 95% HP on start:\n${startOut}`);
+    assert.ok(startOut.includes("Auditing spec draft (parallel)"));
+    assert.ok(startOut.includes("0/3 lenses · cap=2"));
+
+    // 2. First lens completes with keepActive: true -> milestone + 93% HP (lensIndex 2/3)
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_completed",
+      persona: "goldfish",
+      stage: "ANALYZING",
+      step: "goldfish-design",
+      label: "lens 2/3: design",
+      detail: "1/3 lenses · cap=2",
+      lensIndex: 2,
+      lensTotal: 3,
+      counts: { BLOCKER: 0, MAJOR: 1, NIT: 2 },
+      durationMs: 1200,
+      keepActive: true,
+    });
+    const afterFirst = stripAnsi(stream.allOutput());
+    assert.ok(afterFirst.includes("✓ Goldfish — lens 2/3: design (0 BLOCKER, 1 MAJOR, 2 NIT, 1.2s)"));
+    assert.ok(afterFirst.includes("93%"), `Expected 93% HP after first lens:\n${afterFirst}`);
+    assert.ok(afterFirst.includes("1/3 lenses · cap=2"));
+
+    // 3. Validation retry without campfire does NOT clobber batch label
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_retry",
+      retryKind: "validation",
+      persona: "goldfish",
+      stage: "ANALYZING",
+      step: "goldfish-readiness",
+      label: "Auditing spec draft",
+      detail: "Markdown retry 1/5",
+      retryAttempt: 1,
+      retryMax: 5,
+      keepActive: true,
+    });
+    const afterValRetry = stripAnsi(stream.allOutput());
+    assert.ok(
+      afterValRetry.includes("Auditing spec draft (parallel)"),
+      `Validation retry must preserve parallel batch label:\n${afterValRetry}`
+    );
+    assert.ok(afterValRetry.includes("Markdown retry 1/5"));
+
+    // 4. Sibling hits rate limit -> campfire overlay active; validation retry from other lens MUST NOT clear campfire
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "rate_limit_wait",
+      persona: "goldfish",
+      step: "goldfish-zoom-out",
+      label: "Rate limit hit — cooling down",
+      retryAttempt: 1,
+      retryMax: 3,
+      delayMs: 10_000,
+    });
+    const campfireOut = stripAnsi(stream.allOutput());
+    assert.ok(campfireOut.includes("Zzz"));
+    assert.ok(campfireOut.includes("Rate limit hit — cooling down"));
+
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_retry",
+      retryKind: "validation",
+      persona: "goldfish",
+      stage: "ANALYZING",
+      step: "goldfish-readiness",
+      label: "Auditing spec draft",
+      detail: "Markdown retry 2/5",
+      retryAttempt: 2,
+      retryMax: 5,
+      keepActive: true,
+    });
+    const stillCampfire = stripAnsi(stream.allOutput());
+    assert.ok(
+      stillCampfire.includes("Zzz"),
+      `Validation retry must NOT clear sibling's campfire overlay:\n${stillCampfire}`
+    );
+    assert.ok(stillCampfire.includes("Rate limit hit — cooling down"));
+    assert.equal(stillCampfire.includes("Markdown retry 2/5"), false);
+
+    // Rate-limit retry clears campfire overlay properly
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_retry",
+      retryKind: "rate_limit",
+      persona: "goldfish",
+      step: "goldfish-zoom-out",
+      label: "Retrying after rate-limit cooldown",
+      retryAttempt: 1,
+      retryMax: 3,
+    });
+    const clearedCampfire = stripAnsi(stream.allOutput());
+    assert.equal(clearedCampfire.includes("Zzz"), false, "rate_limit retry must clear campfire");
+
+    // 5. Second lens completes with keepActive: true -> 90% HP (lensIndex 3/3)
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_completed",
+      persona: "goldfish",
+      stage: "ANALYZING",
+      step: "goldfish-readiness",
+      label: "lens 3/3: readiness",
+      detail: "2/3 lenses · cap=2",
+      lensIndex: 3,
+      lensTotal: 3,
+      durationMs: 1400,
+      keepActive: true,
+    });
+    const afterSecond = stripAnsi(stream.allOutput());
+    assert.ok(afterSecond.includes("90%"), `Expected 90% HP after second lens:\n${afterSecond}`);
+    assert.ok(afterSecond.includes("2/3 lenses · cap=2"));
+
+    // 6. Per-lens step_failed with keepActive: true preserves active card (pause/resume re-activates) until final batch step_failed
+    stream.clearChunks();
+    animator.handleProgress({
+      type: "step_failed",
+      persona: "goldfish",
+      stage: "ANALYZING",
+      step: "goldfish-zoom-out",
+      label: "Auditing spec draft",
+      summary: "timeout",
+      lensIndex: 3,
+      lensTotal: 3,
+      keepActive: true,
+    });
+    const afterKeepActiveFail = stripAnsi(stream.allOutput());
+    assert.ok(afterKeepActiveFail.includes("✗ Goldfish — Auditing spec draft failed"));
+    animator.pause();
+    stream.clearChunks();
+    animator.resume();
+    assert.ok(
+      stream.allOutput().length > 0,
+      "step_failed with keepActive: true must preserve hasActiveStep"
+    );
+
+    // Final non-keepActive batch step_failed clears hasActiveStep
+    animator.handleProgress({
+      type: "step_failed",
+      persona: "goldfish",
+      stage: "ANALYZING",
+      step: "goldfish-lenses",
+      label: "Auditing spec draft (parallel)",
+      summary: "timeout",
+    });
+    animator.pause();
+    stream.clearChunks();
+    animator.resume();
+    assert.equal(
+      stream.allOutput().length,
+      0,
+      "Final non-keepActive step_failed must clear hasActiveStep"
+    );
+
+    animator.stop();
+  });
 });

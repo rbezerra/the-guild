@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { redact } from "./redactor.mjs";
 import { createEmptyTokenUsage } from "./usage.mjs";
+import { DEFAULT_GOLDFISH_CONCURRENCY, isValidGoldfishConcurrency } from "./validators.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -247,6 +248,7 @@ export function createInitialState({
   paladinEnabled = false,
   illusionistEnabled = false,
   lenses = [],
+  goldfishConcurrency = DEFAULT_GOLDFISH_CONCURRENCY,
   baseBranch,
   branchName,
   issueSnapshot,
@@ -279,6 +281,9 @@ export function createInitialState({
     paladinEnabled: Boolean(paladinEnabled),
     illusionistEnabled: Boolean(illusionistEnabled),
     lenses: Array.isArray(lenses) ? [...lenses] : [],
+    goldfishConcurrency: isValidGoldfishConcurrency(goldfishConcurrency)
+      ? goldfishConcurrency
+      : DEFAULT_GOLDFISH_CONCURRENCY,
     baseBranch,
     branchName,
     issueSnapshot: {

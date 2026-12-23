@@ -1086,10 +1086,12 @@ export function createCliAnimator({
 
       case "step_progress":
       case "step_retry": {
+        const isValidationRetry = event.type === "step_retry" && event.retryKind === "validation";
+        const keepActiveRetry = event.type === "step_retry" && event.keepActive === true;
         if (event.type === "step_retry") {
           accumulateGold(event.usage);
         }
-        if (event.type === "step_retry" && rateLimitWaitCount > 0) {
+        if (event.type === "step_retry" && !isValidationRetry && rateLimitWaitCount > 0) {
           rateLimitWaitCount = Math.max(0, rateLimitWaitCount - 1);
         }
         if (rateLimitWaitCount === 0) {
@@ -1103,12 +1105,6 @@ export function createCliAnimator({
         if (event.stage) {
           stage = event.stage;
         }
-        if (event.step) {
-          step = event.step;
-        }
-        if (event.label) {
-          label = event.label;
-        }
         if (Number.isFinite(event.waveIndex)) {
           waveIndex = event.waveIndex;
         }
@@ -1121,10 +1117,20 @@ export function createCliAnimator({
         if (Number.isFinite(event.workersTotal)) {
           workersTotal = event.workersTotal;
         }
-        if (event.detail !== undefined) {
-          detail = event.detail;
-        } else if (event.type === "step_retry" && event.retryAttempt && event.retryMax) {
-          detail = `Retry ${event.retryAttempt}/${event.retryMax}`;
+        if (keepActiveRetry && rateLimitWaitCount > 0) {
+          activeOverlay = "campfire";
+        } else {
+          if (event.step && !keepActiveRetry) {
+            step = event.step;
+          }
+          if (event.label && !keepActiveRetry) {
+            label = event.label;
+          }
+          if (event.detail !== undefined) {
+            detail = event.detail;
+          } else if (event.type === "step_retry" && event.retryAttempt && event.retryMax) {
+            detail = `Retry ${event.retryAttempt}/${event.retryMax}`;
+          }
         }
         if (active && !paused) {
           render();
@@ -1166,6 +1172,8 @@ export function createCliAnimator({
           }
         }
         if (event.keepActive === true) {
+          if (Number.isFinite(event.lensIndex)) lensIndex = event.lensIndex;
+          if (Number.isFinite(event.lensTotal)) lensTotal = event.lensTotal;
           if (Number.isFinite(event.waveIndex)) waveIndex = event.waveIndex;
           if (Number.isFinite(event.waveTotal)) waveTotal = event.waveTotal;
           if (Number.isFinite(event.workersDone)) workersDone = event.workersDone;
@@ -1194,10 +1202,15 @@ export function createCliAnimator({
           }
         }
         if (event.keepActive === true) {
+          if (Number.isFinite(event.lensIndex)) lensIndex = event.lensIndex;
+          if (Number.isFinite(event.lensTotal)) lensTotal = event.lensTotal;
           if (Number.isFinite(event.waveIndex)) waveIndex = event.waveIndex;
           if (Number.isFinite(event.waveTotal)) waveTotal = event.waveTotal;
           if (Number.isFinite(event.workersDone)) workersDone = event.workersDone;
           if (Number.isFinite(event.workersTotal)) workersTotal = event.workersTotal;
+          if (event.detail !== undefined) {
+            detail = event.detail;
+          }
         } else {
           hasActiveStep = false;
           rateLimitWaitCount = 0;

@@ -101,9 +101,11 @@ import {
   summarizeTokenUsage,
 } from "../core/usage.mjs";
 import {
+  DEFAULT_GOLDFISH_CONCURRENCY,
   extractFirstH1Heading,
   findUnresolvedCheckpoints,
   getEffectiveProtectedPaths,
+  isValidGoldfishConcurrency,
 } from "../core/validators.mjs";
 import { runArtificerAttempt } from "../roles/artificer.mjs";
 import { runIllusionistDesign } from "../roles/illusionist.mjs";
@@ -1194,6 +1196,7 @@ export function createRateLimitedRunner({
         onProgress,
         {
           type: "step_retry",
+          retryKind: "rate_limit",
           persona,
           step: request.step,
           label: "Retrying after rate-limit cooldown",
@@ -3036,6 +3039,11 @@ async function runAnalyzingAndHandleOutcome({
   };
 
   const headSha = await getHeadSha(repoPath, gitOpts);
+  const resolvedGoldfishConcurrency = isValidGoldfishConcurrency(effective?.goldfishConcurrency)
+    ? effective.goldfishConcurrency
+    : isValidGoldfishConcurrency(state.goldfishConcurrency)
+      ? state.goldfishConcurrency
+      : DEFAULT_GOLDFISH_CONCURRENCY;
   const sageRes = await runSagePhase({
     guildRoot,
     questDir,
@@ -3045,12 +3053,14 @@ async function runAnalyzingAndHandleOutcome({
     gitGlobalArgs: effective.gitGlobalArgs,
     mode,
     nextState: shouldRunIllusionist ? "DESIGNING" : "AWAITING_SPEC_APPROVAL",
+    goldfishConcurrency: resolvedGoldfishConcurrency,
     invokeAdapter,
     secretValues,
     persistState,
     recordEvent,
     onPersonaComplete,
     onProgress,
+    signalContext,
   });
 
   if (sageRes.ok) {
@@ -3218,6 +3228,7 @@ export async function startQuest({
   configArg,
   issueNumber,
   lenses,
+  goldfishConcurrency,
   branch,
   withPaladin,
   withIllusionist,
@@ -3259,6 +3270,7 @@ export async function startQuest({
     ...(worktree !== undefined ? { worktree } : {}),
     ...(comments !== undefined ? { issueComments: comments } : {}),
     ...(lenses !== undefined ? { lenses } : {}),
+    ...(goldfishConcurrency !== undefined ? { goldfishConcurrency } : {}),
   };
 
   const { repoSlug, repoPath, manifest, localConfig, effective } = resolveConfig({
@@ -3364,6 +3376,7 @@ export async function startQuest({
       paladinEnabled: effective.paladinEnabled,
       illusionistEnabled: effective.illusionistEnabled,
       lenses: selectedLenses,
+      goldfishConcurrency: effective.goldfishConcurrency,
       baseBranch: effective.baseBranch,
       branchName,
       issueSnapshot,
@@ -3537,6 +3550,7 @@ export async function reviseSpec({
   guildRoot,
   questId,
   reAudit = false,
+  goldfishConcurrency,
   verbose = false,
   offline = false,
   comments,
@@ -3565,6 +3579,11 @@ export async function reviseSpec({
       withIllusionist: Boolean(state.illusionistEnabled),
       ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
+      ...(goldfishConcurrency !== undefined
+        ? { goldfishConcurrency }
+        : isValidGoldfishConcurrency(state.goldfishConcurrency)
+          ? { goldfishConcurrency: state.goldfishConcurrency }
+          : {}),
     },
   });
   const mainRepoPath = repoPathOverride ?? resolved.repoPath;
@@ -3663,6 +3682,12 @@ export async function reviseSpec({
 
     const { persistState, recordEvent } = makePersister(questDir, secretValues, signalContext);
     state.specRevision = prevRevision + 1;
+    if (
+      goldfishConcurrency !== undefined ||
+      !isValidGoldfishConcurrency(state.goldfishConcurrency)
+    ) {
+      state.goldfishConcurrency = effective.goldfishConcurrency;
+    }
     const revKey = String(state.specRevision);
     if (!state.substeps || typeof state.substeps !== "object") {
       state.substeps = {};
@@ -5095,6 +5120,7 @@ export async function resumeQuest({
   adapter,
   model,
   effort,
+  goldfishConcurrency,
   parallel,
   maxWorkers,
   workerModel,
@@ -5150,6 +5176,11 @@ export async function resumeQuest({
           : {}),
       ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
+      ...(goldfishConcurrency !== undefined
+        ? { goldfishConcurrency }
+        : isValidGoldfishConcurrency(state.goldfishConcurrency)
+          ? { goldfishConcurrency: state.goldfishConcurrency }
+          : {}),
     },
   });
   const mainRepoPath = repoPathOverride ?? resolved.repoPath;
@@ -5203,6 +5234,12 @@ export async function resumeQuest({
       !state.artificerParallel
     ) {
       state.artificerParallel = { ...effective.artificerParallel };
+    }
+    if (
+      goldfishConcurrency !== undefined ||
+      !isValidGoldfishConcurrency(state.goldfishConcurrency)
+    ) {
+      state.goldfishConcurrency = effective.goldfishConcurrency;
     }
 
     if (TERMINAL_STATES.has(state.state)) {
