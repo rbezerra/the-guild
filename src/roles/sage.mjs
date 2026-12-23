@@ -25,6 +25,10 @@ import {
 
 const SEVERITY_BULLET_RE = /^[-*]\s*\[(BLOCKER|MAJOR|NIT)\]/gim;
 
+/**
+ * @param {string} status
+ * @returns {"PAUSED_QUOTA" | "BLOCKED_DM"}
+ */
 function mapAdapterFailureToPauseOrBlock(status) {
   if (status === "quota_exhausted" || status === "rate_limited") {
     return "PAUSED_QUOTA";

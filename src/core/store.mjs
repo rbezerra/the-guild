@@ -1,3 +1,4 @@
+// @ts-check
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -86,10 +87,26 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function sleepAsync(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * @param {string} message
+ * @param {string} code
+ * @param {Record<string, any>} [extra]
+ * @returns {import("./types.mjs").GuildError}
+ */
+function createStoreError(message, code, extra = {}) {
+  const err = /** @type {import("./types.mjs").GuildError} */ (new Error(message));
+  err.code = code;
+  Object.assign(err, extra);
+  return err;
 }
 
+function sleepAsync(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/** @param {Date | string | number} [now] */
 function toIsoString(now = new Date()) {
   const date = now instanceof Date ? now : new Date(now);
   if (Number.isNaN(date.getTime())) {
@@ -213,6 +230,7 @@ export function generateQuestId(repoSlug, issueNumber, now = new Date()) {
  * @param {string} repoSlug
  * @param {number | string} issueNumber
  * @param {string} questId
+ * @returns {import("./types.mjs").QuestPaths & { repoStoreDir: string }}
  */
 export function getQuestPaths(guildRoot, repoSlug, issueNumber, questId) {
   if (!guildRoot || !repoSlug || !issueNumber || !questId) {
@@ -233,6 +251,26 @@ export function getQuestPaths(guildRoot, repoSlug, issueNumber, questId) {
 
 /**
  * Create the initial v1 state.json object for a new quest.
+ * @param {{
+ *   questId: string,
+ *   repoSlug: string,
+ *   adapter?: string | null,
+ *   model?: string | null,
+ *   effort?: string | null,
+ *   cliModel?: string | null,
+ *   cliEffort?: string | null,
+ *   artificerParallel?: Record<string, any> | null,
+ *   checkoutMode?: string,
+ *   paladinEnabled?: boolean,
+ *   illusionistEnabled?: boolean,
+ *   lenses?: string[],
+ *   baseBranch: string,
+ *   branchName: string,
+ *   issueSnapshot: Partial<import("./types.mjs").IssueSnapshot> & { number: number },
+ *   issueBodySha256?: string,
+ *   now?: Date | string | number,
+ * }} params
+ * @returns {import("./types.mjs").QuestState}
  */
 export function createInitialState({
   questId,
@@ -357,7 +395,8 @@ export function createInitialState({
 /**
  * Initialize quest directories, state.json, and empty events.jsonl.
  * @param {string} guildRoot
- * @param {object} initialState
+ * @param {import("./types.mjs").QuestState} initialState
+ * @returns {{ questDir: string, statePath: string, eventsPath: string, state: import("./types.mjs").QuestState }}
  */
 export function initQuestStore(guildRoot, initialState) {
   if (!initialState?.questId || !initialState?.repoSlug || !initialState?.issueSnapshot?.number) {
@@ -497,6 +536,7 @@ export function listQuests(guildRoot) {
 /**
  * Read and parse state.json from a quest directory.
  * @param {string} questDir
+ * @returns {import("./types.mjs").QuestState}
  */
 export function readState(questDir) {
   const statePath = path.join(questDir, "state.json");
@@ -511,7 +551,7 @@ export function readState(questDir) {
 /**
  * Atomically write state.json with NTFS EPERM/EBUSY rename retries.
  * @param {string} questDir
- * @param {object} state
+ * @param {import("./types.mjs").QuestState} state
  * @param {object} [options]
  */
 export function writeState(questDir, state, options = {}) {
@@ -526,6 +566,10 @@ export function writeState(questDir, state, options = {}) {
 /**
  * Concurrency-safe serialized state persistence backed by `withQuestStoreLock`.
  * Accepts either a full state object or an updater function `(currentState) => nextState`.
+ * @param {string} questDir
+ * @param {import("./types.mjs").QuestState | ((current: import("./types.mjs").QuestState) => import("./types.mjs").QuestState | void | Promise<import("./types.mjs").QuestState | void>)} stateOrUpdater
+ * @param {object} [options]
+ * @returns {Promise<import("./types.mjs").QuestState>}
  */
 export async function writeStateSerialized(questDir, stateOrUpdater, options = {}) {
   return await withQuestStoreLock(questDir, async () => {
@@ -533,7 +577,7 @@ export async function writeStateSerialized(questDir, stateOrUpdater, options = {
     if (typeof stateOrUpdater === "function") {
       const current = readState(questDir);
       const updated = await stateOrUpdater(current);
-      targetState = updated !== undefined ? updated : current;
+      targetState = updated !== undefined ? /** @type {import("./types.mjs").QuestState} */ (updated) : current;
     } else {
       targetState = stateOrUpdater;
     }
@@ -618,8 +662,9 @@ export function repairChronicle(questDir) {
 /**
  * Redact strings and append a versioned chronicle event to events.jsonl.
  * @param {string} questDir
- * @param {object} event
+ * @param {import("./types.mjs").ChronicleEvent} event
  * @param {string[]} [secretValues]
+ * @returns {import("./types.mjs").ChronicleEvent}
  */
 export function appendEvent(questDir, event, secretValues = []) {
   if (!event || typeof event !== "object" || Array.isArray(event)) {
@@ -645,6 +690,10 @@ export function appendEvent(questDir, event, secretValues = []) {
 
 /**
  * Concurrency-safe serialized chronicle event append backed by `withQuestStoreLock`.
+ * @param {string} questDir
+ * @param {import("./types.mjs").ChronicleEvent} event
+ * @param {string[]} [secretValues]
+ * @returns {Promise<import("./types.mjs").ChronicleEvent>}
  */
 export async function appendEventSerialized(questDir, event, secretValues = []) {
   return await withQuestStoreLock(questDir, () => appendEvent(questDir, event, secretValues));
@@ -653,6 +702,7 @@ export async function appendEventSerialized(questDir, event, secretValues = []) 
 /**
  * Read all chronicle events from events.jsonl.
  * @param {string} questDir
+ * @returns {import("./types.mjs").ChronicleEvent[]}
  */
 export function readEvents(questDir) {
   const eventsPath = path.join(questDir, "events.jsonl");
@@ -918,12 +968,11 @@ async function acquireLockFile(lockPath, payload, options = {}) {
       }
 
       if (existing && (await isProcessLockAlive(existing, options))) {
-        const lockErr = new Error(
-          `Process lock already held at ${lockPath} by PID ${existing.pid} (quest ${existing.questId})`
+        throw createStoreError(
+          `Process lock already held at ${lockPath} by PID ${existing.pid} (quest ${existing.questId})`,
+          "LOCK_HELD",
+          { holder: existing }
         );
-        lockErr.code = "LOCK_HELD";
-        lockErr.holder = existing;
-        throw lockErr;
       }
 
       // Stale or corrupt lock: reclaim only if unchanged on disk, then retry exclusive open.
@@ -931,9 +980,10 @@ async function acquireLockFile(lockPath, payload, options = {}) {
     }
   }
 
-  const exhaustedErr = new Error(`Failed to acquire process lock after contention at ${lockPath}`);
-  exhaustedErr.code = "LOCK_CONTENTION";
-  throw exhaustedErr;
+  throw createStoreError(
+    `Failed to acquire process lock after contention at ${lockPath}`,
+    "LOCK_CONTENTION"
+  );
 }
 
 /**
@@ -943,7 +993,7 @@ async function acquireLockFile(lockPath, payload, options = {}) {
  * @param {string} canonicalRepoPath
  * @param {string} questId
  * @param {object} [options]
- * @returns {Promise<{ release: () => void, lockPath: string }>}
+ * @returns {Promise<import("./types.mjs").ProcessLockHandle>}
  */
 export async function acquireProcessLock(
   guildRoot,
@@ -975,6 +1025,10 @@ export async function acquireProcessLock(
  * Acquire a per-quest process lock (`<questDir>/.proc.lock`) for worktree-isolated quests,
  * allowing sibling quests on the same repository to execute concurrently while preventing
  * duplicate runs of the same `questId`.
+ * @param {string} questDir
+ * @param {{ repoSlug: string, canonicalRepoPath: string, questId: string, worktreePath?: string | null }} info
+ * @param {object} [options]
+ * @returns {Promise<import("./types.mjs").ProcessLockHandle>}
  */
 export async function acquireQuestProcessLock(
   questDir,
@@ -1003,6 +1057,12 @@ const WITH_LOCK_BACKOFF_MS = [50, 100, 200, 250];
 /**
  * Strictly asynchronous short-lived mutex backed by an exclusive lock file with unique tokens,
  * jittered backoff, Windows spawn-storm throttling, and stale dead-PID reclamation.
+ * @template T
+ * @param {string} lockPath
+ * @param {Record<string, any> | (() => Record<string, any>)} payloadFactory
+ * @param {() => T | Promise<T>} fn
+ * @param {{ timeoutMs?: number, staleCheckIntervalMs?: number, lockOptions?: Record<string, any> }} [options]
+ * @returns {Promise<T>}
  */
 export async function withLockFile(
   lockPath,
@@ -1132,12 +1192,11 @@ export async function withLockFile(
 
       const elapsed = Date.now() - startMs;
       if (elapsed >= timeoutMs) {
-        const timeoutErr = new Error(
-          `Timed out waiting for lock at ${lockPath} after ${timeoutMs}ms (held by PID ${lastHolder?.pid ?? "unknown"})`
+        throw createStoreError(
+          `Timed out waiting for lock at ${lockPath} after ${timeoutMs}ms (held by PID ${lastHolder?.pid ?? "unknown"})`,
+          "GIT_LOCK_TIMEOUT",
+          { holder: lastHolder }
         );
-        timeoutErr.code = "GIT_LOCK_TIMEOUT";
-        timeoutErr.holder = lastHolder;
-        throw timeoutErr;
       }
 
       const baseDelay = WITH_LOCK_BACKOFF_MS[Math.min(retryIdx, WITH_LOCK_BACKOFF_MS.length - 1)];
@@ -1152,6 +1211,12 @@ export async function withLockFile(
 /**
  * Serializes brief shared-`.git` metadata operations (`worktree add/remove/prune`, `checkBaseSync`,
  * `assertBranchAvailable`, `resolveRefSha`, etc.) per repository via `quests/<repoSlug>/.git-ops.lock`.
+ * @template T
+ * @param {string} guildRoot
+ * @param {string} repoSlug
+ * @param {() => T | Promise<T>} fn
+ * @param {{ timeoutMs?: number, staleCheckIntervalMs?: number, lockOptions?: Record<string, any> }} [options]
+ * @returns {Promise<T>}
  */
 export async function withRepoGitLock(guildRoot, repoSlug, fn, options = {}) {
   if (!guildRoot || !repoSlug) {
@@ -1174,6 +1239,7 @@ function getCheckoutLeasePath(guildRoot, repoSlug) {
  * Read the persistent checkout lease for a repository, or null if none is held.
  * @param {string} guildRoot
  * @param {string} repoSlug
+ * @returns {import("./types.mjs").CheckoutLease | null}
  */
 export function readCheckoutLease(guildRoot, repoSlug) {
   const leasePath = getCheckoutLeasePath(guildRoot, repoSlug);
@@ -1190,6 +1256,7 @@ export function readCheckoutLease(guildRoot, repoSlug) {
  * @param {string} guildRoot
  * @param {string} repoSlug
  * @param {{ questId: string, repoSlug?: string, branchName: string, acquiredAt?: string }} lease
+ * @returns {import("./types.mjs").CheckoutLease}
  */
 export function acquireCheckoutLease(guildRoot, repoSlug, lease) {
   if (!guildRoot || !repoSlug || !lease?.questId || !lease?.branchName) {
@@ -1222,12 +1289,11 @@ export function acquireCheckoutLease(guildRoot, repoSlug, lease) {
     if (existing && existing.questId === lease.questId) {
       return existing;
     }
-    const leaseErr = new Error(
-      `Checkout lease for "${repoSlug}" is held by quest "${existing?.questId}" (branch "${existing?.branchName}")`
+    throw createStoreError(
+      `Checkout lease for "${repoSlug}" is held by quest "${existing?.questId}" (branch "${existing?.branchName}")`,
+      "CHECKOUT_LEASE_HELD",
+      { holder: existing }
     );
-    leaseErr.code = "CHECKOUT_LEASE_HELD";
-    leaseErr.holder = existing;
-    throw leaseErr;
   }
 }
 
@@ -1236,6 +1302,7 @@ export function acquireCheckoutLease(guildRoot, repoSlug, lease) {
  * @param {string} guildRoot
  * @param {string} repoSlug
  * @param {string} questId
+ * @returns {{ released: boolean, reason?: string, ownerQuestId?: string }}
  */
 export function releaseCheckoutLease(guildRoot, repoSlug, questId) {
   if (!guildRoot || !repoSlug || !questId) {
@@ -1301,6 +1368,9 @@ function parseSlotLeaseFileSafe(filePath, expectedSlot = null) {
 /**
  * Lists all valid worktree slot leases for a repository, sorted ascending by slot number.
  * Read-only and resilient to corrupt or in-flight files.
+ * @param {string} guildRoot
+ * @param {string} repoSlug
+ * @returns {import("./types.mjs").WorktreeLease[]}
  */
 export function listWorktreeLeases(guildRoot, repoSlug) {
   if (!guildRoot || !repoSlug) {
@@ -1334,6 +1404,10 @@ export function listWorktreeLeases(guildRoot, repoSlug) {
 
 /**
  * Reads the active worktree slot lease for a specific `questId`, or returns `null`.
+ * @param {string} guildRoot
+ * @param {string} repoSlug
+ * @param {string} questId
+ * @returns {import("./types.mjs").WorktreeLease | null}
  */
 export function readWorktreeLease(guildRoot, repoSlug, questId) {
   if (!guildRoot || !repoSlug || !questId) {
@@ -1346,6 +1420,19 @@ export function readWorktreeLease(guildRoot, repoSlug, questId) {
 /**
  * Atomically acquires (or idempotently re-acquires/updates) a per-slot worktree lease
  * (`quests/<repoSlug>/leases/slot-<N>.json`), guarded by `.lease.lock` and atomic rename.
+ * @param {string} guildRoot
+ * @param {string} repoSlug
+ * @param {{
+ *   questId?: string,
+ *   branchName?: string,
+ *   worktreePath?: string | null,
+ *   composeProject?: string | null,
+ *   portEnv?: Record<string, string>,
+ *   maxSlots?: number,
+ *   update?: boolean,
+ *   lockOptions?: Record<string, any>,
+ * }} [options]
+ * @returns {Promise<import("./types.mjs").WorktreeLease>}
  */
 export async function acquireWorktreeLease(
   guildRoot,
@@ -1443,12 +1530,11 @@ export async function acquireWorktreeLease(
 
       for (const { lease } of occupiedBySlot.values()) {
         if (lease.branchName === branchName && lease.questId !== questId) {
-          const conflictErr = new Error(
-            `Branch "${branchName}" in "${repoSlug}" already has an active worktree lease held by quest "${lease.questId}" (slot ${lease.slot}).`
+          throw createStoreError(
+            `Branch "${branchName}" in "${repoSlug}" already has an active worktree lease held by quest "${lease.questId}" (slot ${lease.slot}).`,
+            "BRANCH_LEASE_CONFLICT",
+            { holder: lease }
           );
-          conflictErr.code = "BRANCH_LEASE_CONFLICT";
-          conflictErr.holder = lease;
-          throw conflictErr;
         }
       }
 
@@ -1461,12 +1547,11 @@ export async function acquireWorktreeLease(
       }
 
       if (freeSlot === null) {
-        const exhaustedErr = new Error(
-          `All ${maxSlots} worktree slot(s) for "${repoSlug}" are currently occupied.`
+        throw createStoreError(
+          `All ${maxSlots} worktree slot(s) for "${repoSlug}" are currently occupied.`,
+          "WORKTREE_SLOTS_EXHAUSTED",
+          { maxSlots }
         );
-        exhaustedErr.code = "WORKTREE_SLOTS_EXHAUSTED";
-        exhaustedErr.maxSlots = maxSlots;
-        throw exhaustedErr;
       }
 
       const record = {
@@ -1490,6 +1575,11 @@ export async function acquireWorktreeLease(
 
 /**
  * Ownership-guarded atomic release of a quest's worktree slot lease.
+ * @param {string} guildRoot
+ * @param {string} repoSlug
+ * @param {string} questId
+ * @param {{ lockOptions?: Record<string, any> }} [options]
+ * @returns {Promise<{ released: boolean, slot?: number, reason?: string }>}
  */
 export async function releaseWorktreeLease(guildRoot, repoSlug, questId, { lockOptions = {} } = {}) {
   if (!guildRoot || !repoSlug || !questId) {

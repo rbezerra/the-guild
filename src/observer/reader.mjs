@@ -37,7 +37,9 @@ const SPEC_REV_RE = /^spec-rev-(\d+)\.md$/i;
 const DESIGN_REV_RE = /^design-rev-(\d+)\.md$/i;
 
 function sleepAsync(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 export function isValidQuestId(questId) {
@@ -967,7 +969,7 @@ function numericSuffix(name, re) {
  * Discovers strictly allowlisted top-level artifacts and Bard drafts inside `questDir`.
  * Never lists or descends into `artifacts/aborted-*` or `state.json`.
  */
-export function discoverQuestArtifacts(questDir, state = {}, secretValues = []) {
+export function discoverQuestArtifacts(questDir, _state = {}, secretValues = []) {
   const results = [];
   const rootAbs = path.resolve(questDir);
 

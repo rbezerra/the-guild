@@ -14,6 +14,7 @@ import { runQuestCommand } from "../src/commands/quest.mjs";
 
 const DEFAULT_GUILD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+/** @type {import("node:util").ParseArgsConfig} */
 export const CLI_PARSE_OPTIONS = {
   strict: true,
   allowPositionals: true,

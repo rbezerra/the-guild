@@ -191,6 +191,32 @@ export function ensureRuntimeDirs(guildRoot) {
   };
 }
 
+const SYSTEM_CA_FLAG = "--use-system-ca";
+const SYSTEM_CA_FLAG_RE = /(?:^|\s)--use-system-ca(?:\s|$)/;
+
+/**
+ * Ensures `NODE_OPTIONS` includes `--use-system-ca` when the current Node.js
+ * runtime supports it, without overwriting existing flags or duplicating it.
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {Record<string, string | undefined>}
+ */
+export function withSystemCaNodeOptions(env = process.env) {
+  if (!env || typeof env !== "object") {
+    return env;
+  }
+  if (process.allowedNodeEnvironmentFlags?.has(SYSTEM_CA_FLAG) !== true) {
+    return env;
+  }
+  const existing = typeof env.NODE_OPTIONS === "string" ? env.NODE_OPTIONS.trim() : "";
+  if (SYSTEM_CA_FLAG_RE.test(existing)) {
+    return env;
+  }
+  return {
+    ...env,
+    NODE_OPTIONS: existing ? `${existing} ${SYSTEM_CA_FLAG}` : SYSTEM_CA_FLAG,
+  };
+}
+
 /**
  * Builds an allowlisted agent subprocess environment with host SCM/SSH neutralizers
  * compatible with Git >= 2.24 and Git >= 2.32, and collects secret values for redaction.
@@ -205,6 +231,7 @@ export function buildAgentEnv({
     throw new TypeError("runtimeDirs is required.");
   }
 
+  /** @type {Record<string, string>} */
   const env = {};
 
   for (const name of [...ALLOWED_OS_VARS, ...ALLOWED_PROXY_VARS, ...ALLOWED_TLS_VARS]) {
@@ -248,7 +275,7 @@ export function buildAgentEnv({
 
   const secretValues = collectSecretValues(baseEnv, [...adapterSecrets, ...(secretEnvNames ?? [])]);
 
-  return { env, secretValues };
+  return { env: withSystemCaNodeOptions(env), secretValues };
 }
 
 /**
@@ -273,7 +300,8 @@ export async function killProcessTree(pid) {
       killer.stderr?.on("data", (d) => chunks.push(d));
 
       killer.on("error", (err) => {
-        if (err.code === "ESRCH" || err.code === "ENOENT") {
+        const errno = /** @type {NodeJS.ErrnoException} */ (err);
+        if (errno.code === "ESRCH" || errno.code === "ENOENT") {
           resolve();
           return;
         }

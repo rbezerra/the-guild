@@ -309,7 +309,9 @@ describe("parallel worktree quests, lifecycle, bard, and doctor integration", ()
       onArtificer: async (req) => {
         artificerCwds.push(req.cwd);
         // Brief async delay to overlap both quests concurrently
-        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => {
+          setTimeout(r, 30);
+        });
         const base = path.basename(req.cwd);
         return {
           status: "ok",

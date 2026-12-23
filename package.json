@@ -12,7 +12,16 @@
     "guild": "./bin/guild.mjs"
   },
   "scripts": {
+    "lint": "node tools/check.mjs lint",
+    "typecheck": "node tools/check.mjs typecheck",
+    "test:unit": "node tools/check.mjs test:unit",
     "test": "node --test",
+    "check": "node tools/check.mjs all",
     "ui": "node bin/guild.mjs ui"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "oxlint": "^1.0.0",
+    "typescript": "^5.8.0"
   }
 }

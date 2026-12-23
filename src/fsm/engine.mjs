@@ -162,8 +162,14 @@ function createVerbosePrinter(verbose, onVerboseLine) {
   };
 }
 
+/**
+ * @param {string} message
+ * @param {string} code
+ * @param {Record<string, any>} [extra]
+ * @returns {import("../core/types.mjs").GuildError}
+ */
 function createCodeError(message, code, extra = {}) {
-  const err = new Error(message);
+  const err = /** @type {import("../core/types.mjs").GuildError} */ (new Error(message));
   err.code = code;
   Object.assign(err, extra);
   return err;
@@ -188,6 +194,21 @@ function formatPersonaDisplayName(personaId) {
   return key ? key.charAt(0).toUpperCase() + key.slice(1) : "Guild";
 }
 
+/**
+ * Builds CLI animator and progress metadata from a quest state snapshot.
+ * @param {import("../core/types.mjs").QuestState | null | undefined} state
+ * @returns {{
+ *   questId: string | null,
+ *   issueNumber: number | null,
+ *   issueTitle: string,
+ *   isBoss: boolean,
+ *   illusionistEnabled: boolean,
+ *   paladinEnabled: boolean,
+ *   lenses: string[],
+ *   initialGold: number,
+ *   goldEstimated: boolean,
+ * }}
+ */
 export function buildQuestMeta(state) {
   const labels = Array.isArray(state?.issueSnapshot?.labels) ? state.issueSnapshot.labels : [];
   const isBoss = labels.some((l) => String(l).toLowerCase() === "boss");
@@ -217,6 +238,9 @@ export function buildQuestMeta(state) {
  * Concurrency-safe disk-first usage recorder backed by serialized state writes.
  * Mutates `latest` inside `persistState`'s FIFO lock and mirrors `saved.tokenUsage`
  * back onto in-memory `state` only after disk persistence succeeds.
+ * @param {import("../core/types.mjs").QuestState} state
+ * @param {import("../core/types.mjs").StatePersister} persistState
+ * @returns {(entry: Record<string, any>) => Promise<void>}
  */
 export function createUsageRecorder(state, persistState) {
   return async function onUsageRecorded(entry) {
@@ -233,6 +257,9 @@ export function createUsageRecorder(state, persistState) {
 /**
  * Emits an `invocation_failed` chronicle event when an intermediate `rate_limited`
  * retry burned non-zero tokens before cooling down, keeping Live and Replay 1-to-1.
+ * @param {import("../core/types.mjs").QuestState} state
+ * @param {(ev: import("../core/types.mjs").ChronicleEvent) => Promise<any>} recordEvent
+ * @returns {(entry: Record<string, any>) => Promise<void>}
  */
 export function createRateLimitEventRecorder(state, recordEvent) {
   return async function onRateLimitUsageEvent(entry) {
@@ -277,7 +304,17 @@ function getGithubApi(opts = {}) {
   return opts.github ?? defaultGithub;
 }
 
+/**
+ * @param {string} questDir
+ * @param {string[]} secretValues
+ * @param {any} signalContext
+ * @returns {{
+ *   persistState: import("../core/types.mjs").StatePersister,
+ *   recordEvent: (ev: import("../core/types.mjs").ChronicleEvent) => Promise<import("../core/types.mjs").ChronicleEvent>,
+ * }}
+ */
 function makePersister(questDir, secretValues, signalContext) {
+  /** @type {import("../core/types.mjs").StatePersister} */
   const persistState = async (stateOrUpdater) => {
     let arg;
     if (typeof stateOrUpdater === "function") {
@@ -321,6 +358,10 @@ function resolveQuestWorktreePath(guildRoot, effective, repoSlug, issueNumber, q
   return path.join(rootDir, `${repoSlug}-i${issueNumber}-${questHash8}`);
 }
 
+/**
+ * @param {{ cliWorktree?: boolean, state?: import("../core/types.mjs").QuestState | null, effective?: any }} params
+ * @returns {"in_place" | "worktree"}
+ */
 function resolveEffectiveCheckoutMode({ cliWorktree, state, effective }) {
   if (state?.baseSha) {
     const lockedMode = state.checkoutMode === "worktree" ? "worktree" : "in_place";
@@ -421,6 +462,12 @@ async function withAnalyzeWorktree(
 /**
  * Cleans up any orphaned ephemeral worktrees belonging to `questId` from both
  * `git worktree list` and `<guildRoot>/.runtime/wt/`, then runs `git worktree prune`.
+ * @param {string} guildRoot
+ * @param {string} repoPath
+ * @param {string} questId
+ * @param {Record<string, any>} [gitOpts]
+ * @param {{ excludePaths?: string[], repoSlug?: string | null }} [options]
+ * @returns {Promise<{ removed: string[] }>}
  */
 export async function cleanupQuestWorktrees(
   guildRoot,
@@ -986,6 +1033,29 @@ function buildPrBody({ questDir, state, gauntletReport, modifiedTests, secretVal
  * Wraps `adapter.run` with control-plane `exec`, allowlisted env isolation,
  * secret redaction, and bounded `rate_limited` exponential backoff with jitter
  * (up to 3 retries, <= 60000ms total).
+ * @param {{
+ *   guildRoot: string,
+ *   questDir?: string | null,
+ *   state?: import("../core/types.mjs").QuestState | null,
+ *   manifest?: Record<string, any> | null,
+ *   localConfig?: Record<string, any> | null,
+ *   adapterName?: string | null,
+ *   model?: string | null,
+ *   effort?: string | null,
+ *   cliModel?: string | null,
+ *   cliEffort?: string | null,
+ *   workerModel?: string | null,
+ *   workerEffort?: string | null,
+ *   secretValues?: string[],
+ *   verbose?: boolean,
+ *   sleepFn?: (ms: number, signal?: AbortSignal | null) => Promise<void>,
+ *   onVerboseLine?: ((line: string, stream: string) => void) | null,
+ *   onProgress?: ((ev: Record<string, any>) => void) | null,
+ *   onUsageRecorded?: ((entry: Record<string, any>) => Promise<void> | void) | null,
+ *   onRateLimitUsageEvent?: ((entry: Record<string, any>) => Promise<void> | void) | null,
+ *   signalContext?: Record<string, any> | null,
+ * }} params
+ * @returns {(request?: Record<string, any>) => Promise<Record<string, any>>}
  */
 export function createRateLimitedRunner({
   guildRoot,
@@ -3211,6 +3281,8 @@ async function runAnalyzingAndHandleOutcome({
 
 /**
  * Starts a new quest: preflight, issue snapshot, context pack, and initial Sage/Goldfish EGM analysis.
+ * @param {Record<string, any>} params
+ * @returns {Promise<import("../core/types.mjs").QuestActionResult>}
  */
 export async function startQuest({
   guildRoot,
@@ -3532,6 +3604,8 @@ export async function startQuest({
 
 /**
  * Feeds DM edits in `spec.md` (diffed against `spec.baseline.md`) back into Sage.
+ * @param {Record<string, any>} params
+ * @returns {Promise<import("../core/types.mjs").QuestActionResult>}
  */
 export async function reviseSpec({
   guildRoot,
@@ -3629,7 +3703,7 @@ export async function reviseSpec({
     const hasDesignDiff = designDiff.trim().length > 0;
     if (!hasSpecDiff && !hasDesignDiff) {
       throw createCodeError(
-        Boolean(state.illusionistEnabled)
+        state.illusionistEnabled
           ? "No changes detected in spec.md or design.md; edit spec.md and/or design.md before running revise."
           : "No changes detected between spec.baseline.md and spec.md; edit spec.md before running revise.",
         "ZERO_SPEC_DIFF"
@@ -3881,6 +3955,8 @@ export async function reviseSpec({
 /**
  * Approves Checkpoint 1 (`spec.md`), checks drift/checkpoints, acquires checkout lease,
  * creates the feature branch, and drives `IMPLEMENTING -> GAUNTLET -> [PALADIN] -> PR_PUBLISHING`.
+ * @param {Record<string, any>} params
+ * @returns {Promise<import("../core/types.mjs").QuestActionResult>}
  */
 export async function approveSpec({
   guildRoot,
@@ -5088,6 +5164,8 @@ async function handleAwaitingPrApproval({
 
 /**
  * Resumes an interrupted, quota-paused, blocked, or PR-awaiting quest.
+ * @param {Record<string, any>} params
+ * @returns {Promise<import("../core/types.mjs").QuestActionResult>}
  */
 export async function resumeQuest({
   guildRoot,
@@ -5971,6 +6049,8 @@ export async function resumeQuest({
 /**
  * Aborts a quest, archiving and rolling back active checkout edits only if this quest
  * holds `active-checkout.json` (skipping repo Git mutations in pre-branch/post-PR states).
+ * @param {Record<string, any>} params
+ * @returns {Promise<import("../core/types.mjs").QuestActionResult>}
  */
 export async function abortQuest({
   guildRoot,

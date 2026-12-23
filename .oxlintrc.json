@@ -1,0 +1,48 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["eslint", "import", "node", "promise"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "warn"
+  },
+  "env": {
+    "es2024": true,
+    "node": true
+  },
+  "ignorePatterns": [
+    "node_modules/**",
+    "quests/**",
+    ".runtime/**",
+    "docs/**"
+  ],
+  "rules": {
+    "no-undef": "error",
+    "no-unused-vars": [
+      "error",
+      {
+        "argsIgnorePattern": "^_",
+        "varsIgnorePattern": "^_",
+        "caughtErrorsIgnorePattern": "^_"
+      }
+    ],
+    "no-dupe-keys": "error",
+    "no-unreachable": "error",
+    "no-constant-condition": ["error", { "checkLoops": false }],
+    "no-async-promise-executor": "error",
+    "no-promise-executor-return": "error",
+    "promise/valid-params": "error",
+    "no-unsafe-finally": "error",
+    "require-await": "off",
+    "no-control-regex": "off"
+  },
+  "overrides": [
+    {
+      "files": ["src/observer/public/*.js"],
+      "env": {
+        "browser": true,
+        "es2024": true,
+        "node": false
+      }
+    }
+  ]
+}

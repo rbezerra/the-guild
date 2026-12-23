@@ -148,3 +148,36 @@ When `stderr` is an interactive TTY, active CLI commands (`guild doctor`, `guild
 * **Strictly Read-Only & Decoupled:** Tails `quests/<repo-slug>/issue-<N>/<quest-id>/events.jsonl` and reads `state.json`, allowlisted artifacts, Bard drafts (`drafts/article-*.md`), and `.proc.lock`/`active-checkout.json` status badges without modifying quest files, acquiring locks, or coupling visual logic into the core CLI orchestrator.
 * **Live 16-Bit RPG Arena & Replay Battle:** Animates all 7 party roles (**Sage**, **Goldfish**, **Illusionist**, **Artificer**, **Gauntlet**, **Paladin**, **Bard**) and the **Monster / Boss** encounter across all 14 FSM states via Server-Sent Events (SSE), and supports stepping through historical `events.jsonl` logs in **Replay Battle** mode.
 * **Loopback-First Security Model:** Binds to `127.0.0.1:4173` by default, validates HTTP `Host` headers against DNS rebinding, enforces `GET`/`HEAD`-only routes with strict CSP headers, applies defense-in-depth secret redaction across API responses and artifact previews, and path-jails artifact previews to an explicit read-only allowlist (blocking `state.json`, baseline snapshots, and `artifacts/aborted-*/**` rollback archives). Pass `--open` to launch your browser automatically.
+
+## Development & Fail-Fast Gauntlet Checks
+
+**The Guild** keeps **zero third-party runtime npm dependencies** (`bin/`, `src/`, and `tools/` import only Node.js built-ins and relative modules) while using a minimal, offline-capable `devDependencies` toolchain (`oxlint`, `typescript`, `@types/node`) for fast local and Gauntlet static verification.
+
+### One-Time Dev Tooling Setup
+
+Install dev dependencies once in the repository root:
+
+```bash
+npm install
+```
+
+### Verification Scripts
+
+| Script | Command | Purpose |
+| :--- | :--- | :--- |
+| `npm run lint` | `node tools/check.mjs lint` | Fast AST lint across `bin/`, `src/`, `test/`, and `tools/` via `oxlint` (`.oxlintrc.json`) |
+| `npm run typecheck` | `node tools/check.mjs typecheck` | Zero-build JSDoc static typechecking via `tsc --noEmit` (`tsconfig.json`, `checkJs: false` + `// @ts-check` opt-in on core contracts) |
+| `npm run test:unit` | `node tools/check.mjs test:unit` | Fast unit-test slice excluding slow FSM/worktree integration suites |
+| `npm test` | `node --test` | Full unit + integration test suite |
+| `npm run check` | `node tools/check.mjs all` | Runs `lint` → `typecheck` → `test:unit` → `test` fail-fast |
+
+### Fail-Fast Gauntlet Pipeline & `tools/check.mjs`
+
+`repos/the-guild.json` runs the 4-stage fail-fast Gauntlet pipeline in order (`required: true`, `continueOnFail: false`):
+
+1. **`lint`** (`node tools/check.mjs lint`) — catches syntax errors, undefined identifiers, unused variables, and structural async/Promise bugs in milliseconds.
+2. **`typecheck`** (`node tools/check.mjs typecheck`) — validates JSDoc contracts on opted-in `// @ts-check` core modules (`src/core/types.mjs`, `src/core/store.mjs`, `src/core/github.mjs`, `src/core/usage.mjs`, `src/core/validators.mjs`, `tools/check.mjs`) without emitting JS or requiring a build step.
+3. **`test:unit`** (`node tools/check.mjs test:unit`) — deterministically discovers fast unit tests under `test/`, excluding heavy integration suites (`test/fsm*.test.mjs`, `test/artificer-parallel.test.mjs`, `test/worktree-parallel.test.mjs`).
+4. **`test`** (`node --test`) — runs the full test suite only after all fast pre-checks pass.
+
+`tools/check.mjs` is intentionally self-contained (zero imports from `src/`), spawns Node entrypoints directly with `shell: false` (avoiding Windows `.cmd` shim rejection in `spawnProcess`), injects `--use-system-ca` into `NODE_OPTIONS` when supported by Node (matching `buildAgentEnv` and Gauntlet), and resolves `node_modules` from the linked main repository checkout automatically when running inside isolated `git worktree` quests (forwarding `--typeRoots` to `tsc` when needed).

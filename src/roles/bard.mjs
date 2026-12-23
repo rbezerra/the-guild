@@ -8,6 +8,10 @@ import { DEFAULT_TIMEOUTS_SEC, validateMarkdownArtifact } from "../core/validato
 const ALLOWED_BARD_STATES = new Set(["AWAITING_PR_APPROVAL", "COMPLETED", "ABORTED"]);
 const MAX_BARD_PATCH_BYTES = 32768;
 
+/**
+ * @param {string} status
+ * @returns {"PAUSED_QUOTA" | "BLOCKED_DM"}
+ */
 function mapAdapterFailureToPauseOrBlock(status) {
   if (status === "quota_exhausted" || status === "rate_limited") {
     return "PAUSED_QUOTA";

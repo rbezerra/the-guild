@@ -179,6 +179,19 @@ function resolveFromRepoArg(guildRoot, repoArg, localConfig) {
 }
 
 /**
+ * @param {string} message
+ * @param {string} code
+ * @param {Record<string, any>} [extra]
+ * @returns {import("../core/types.mjs").GuildError}
+ */
+function createManifestError(message, code, extra = {}) {
+  const err = /** @type {import("../core/types.mjs").GuildError} */ (new Error(message));
+  err.code = code;
+  Object.assign(err, extra);
+  return err;
+}
+
+/**
  * Load and validate `guild.local.json` and the target repo manifest, merging effective settings
  * with precedence: non-undefined CLI > non-null guild.local.json > non-undefined manifest > defaults.
  */
@@ -192,10 +205,11 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
   const rawLocal = hasLocalFile ? readJsonFile(localConfigPath, "guild.local.json") : {};
   const localResult = validateLocalConfig(rawLocal, { fromFile: hasLocalFile });
   if (!localResult.ok) {
-    const err = new Error(`Invalid guild.local.json: ${formatSchemaErrors(localResult.errors)}`);
-    err.code = localResult.code;
-    err.errors = localResult.errors;
-    throw err;
+    throw createManifestError(
+      `Invalid guild.local.json: ${formatSchemaErrors(localResult.errors)}`,
+      localResult.code,
+      { errors: localResult.errors }
+    );
   }
   const localConfig = localResult.value;
 
@@ -217,10 +231,11 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
   const rawManifest = readJsonFile(manifestPath, "repository manifest");
   const manifestResult = validateManifest(rawManifest);
   if (!manifestResult.ok) {
-    const err = new Error(`Invalid repository manifest (${manifestPath}): ${formatSchemaErrors(manifestResult.errors)}`);
-    err.code = manifestResult.code;
-    err.errors = manifestResult.errors;
-    throw err;
+    throw createManifestError(
+      `Invalid repository manifest (${manifestPath}): ${formatSchemaErrors(manifestResult.errors)}`,
+      manifestResult.code,
+      { errors: manifestResult.errors }
+    );
   }
   const manifest = manifestResult.value;
 
@@ -377,11 +392,10 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     const canonRepo = canonicalizeForContainment(repoPath);
     const canonRoot = canonicalizeForContainment(resolvedWorktreeRootDir);
     if (canonRoot === canonRepo || canonRoot.startsWith(`${canonRepo}/`)) {
-      const err = new Error(
-        `Invalid worktree.rootDir "${resolvedWorktreeRootDir}": must not equal or reside inside target repository "${repoPath}".`
+      throw createManifestError(
+        `Invalid worktree.rootDir "${resolvedWorktreeRootDir}": must not equal or reside inside target repository "${repoPath}".`,
+        "INVALID_WORKTREE_ROOT"
       );
-      err.code = "INVALID_WORKTREE_ROOT";
-      throw err;
     }
   }
 

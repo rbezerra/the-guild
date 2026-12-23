@@ -35,8 +35,14 @@ function resolveEmptyHooksDir(opts) {
   return ensureRuntimeDirs(guildRoot).emptyHooksDir;
 }
 
+/**
+ * @param {string} message
+ * @param {string} code
+ * @param {Record<string, any>} [extra]
+ * @returns {import("./types.mjs").GuildError}
+ */
 function createGitError(message, code, extra = {}) {
-  const err = new Error(message);
+  const err = /** @type {import("./types.mjs").GuildError} */ (new Error(message));
   err.code = code;
   Object.assign(err, extra);
   return err;
@@ -1119,7 +1125,9 @@ function canonicalizeForContainment(targetPath) {
 }
 
 function defaultSleepAsync(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 /**

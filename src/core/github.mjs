@@ -1,3 +1,4 @@
+// @ts-check
 import { spawnProcess } from "./process.mjs";
 import { collectSecretValues, redact } from "./redactor.mjs";
 
@@ -100,6 +101,13 @@ function normalizeLabels(labels) {
     .filter((name) => typeof name === "string" && name.trim().length > 0);
 }
 
+/**
+ * Formats a redacted `Error` for a failed or timed-out `gh` invocation.
+ * @param {string} action
+ * @param {{ exitCode?: number | null, timedOut?: boolean, stdoutText?: string, stderrText?: string } | null | undefined} result
+ * @param {string[]} secretValues
+ * @returns {Error}
+ */
 function formatGhError(action, result, secretValues) {
   if (result?.timedOut) {
     return new Error(`gh ${action} timed out`);
@@ -112,6 +120,15 @@ function formatGhError(action, result, secretValues) {
   return new Error(`gh ${action} failed (exit ${code})${detail ? `: ${detail}` : ""}`);
 }
 
+/**
+ * Executes a GitHub CLI (`gh`) subcommand via `opts.exec` or `spawnProcess` with secret redaction.
+ * @param {string[]} args
+ * @param {{ cwd?: string, timeoutMs?: number, opts?: import("./types.mjs").GhExecOptions }} [params]
+ * @returns {Promise<{
+ *   result: { exitCode: number | null, timedOut: boolean, stdoutText: string, stderrText: string },
+ *   secretValues: string[],
+ * }>}
+ */
 async function runGh(args, { cwd = process.cwd(), timeoutMs = DEFAULT_GH_TIMEOUT_MS, opts = {} } = {}) {
   const env = opts?.env ?? process.env;
   const secretValues = getSecretValues(opts);
@@ -159,6 +176,8 @@ function assertRepoPath(repoPath) {
 
 /**
  * Checks GitHub CLI authentication status (`gh auth status`).
+ * @param {import("./types.mjs").GhExecOptions} [opts]
+ * @returns {Promise<import("./types.mjs").AuthStatus>}
  */
 export async function checkAuth(opts = {}) {
   const secretValues = getSecretValues(opts);
@@ -204,6 +223,9 @@ export async function checkAuth(opts = {}) {
 
 /**
  * Lists up to 50 open GitHub Issues for `repoPath`.
+ * @param {string} repoPath
+ * @param {import("./types.mjs").GhExecOptions} [opts]
+ * @returns {Promise<import("./types.mjs").GitHubIssueSummary[]>}
  */
 export async function listOpenIssues(repoPath, opts = {}) {
   assertRepoPath(repoPath);
@@ -242,6 +264,10 @@ export async function listOpenIssues(repoPath, opts = {}) {
 
 /**
  * Fetches full details for a single GitHub Issue.
+ * @param {string} repoPath
+ * @param {number | string} issueNumber
+ * @param {import("./types.mjs").GhExecOptions} [opts]
+ * @returns {Promise<import("./types.mjs").IssueSnapshot>}
  */
 export async function viewIssue(repoPath, issueNumber, opts = {}) {
   assertRepoPath(repoPath);
@@ -278,6 +304,10 @@ export async function viewIssue(repoPath, issueNumber, opts = {}) {
 
 /**
  * Finds an open Pull Request whose head branch matches `headBranch`, or returns null.
+ * @param {string} repoPath
+ * @param {string} headBranch
+ * @param {import("./types.mjs").GhExecOptions} [opts]
+ * @returns {Promise<import("./types.mjs").PullRequestRef | null>}
  */
 export async function findOpenPullRequest(repoPath, headBranch, opts = {}) {
   assertRepoPath(repoPath);
@@ -321,6 +351,9 @@ export async function findOpenPullRequest(repoPath, headBranch, opts = {}) {
 
 /**
  * Creates a GitHub Pull Request via `gh pr create` and returns `{ number, url }`.
+ * @param {{ repoPath: string, base: string, head: string, title: string, bodyFile: string }} params
+ * @param {import("./types.mjs").GhExecOptions} [opts]
+ * @returns {Promise<import("./types.mjs").PullRequestRef>}
  */
 export async function createPullRequest({ repoPath, base, head, title, bodyFile }, opts = {}) {
   assertRepoPath(repoPath);
@@ -388,6 +421,10 @@ export async function createPullRequest({ repoPath, base, head, title, bodyFile 
 
 /**
  * Retrieves the current state (`OPEN`, `MERGED`, `CLOSED`) of a Pull Request.
+ * @param {string} repoPath
+ * @param {number | string} prNumber
+ * @param {import("./types.mjs").GhExecOptions} [opts]
+ * @returns {Promise<import("./types.mjs").PullRequestStateInfo>}
  */
 export async function viewPullRequestState(repoPath, prNumber, opts = {}) {
   assertRepoPath(repoPath);
@@ -415,6 +452,11 @@ export async function viewPullRequestState(repoPath, prNumber, opts = {}) {
 
 /**
  * Fetches inline review thread comments for a Pull Request via GitHub GraphQL API.
+ * @param {string} repoPath
+ * @param {number | string} prNumber
+ * @param {{ owner?: string, repo?: string, prUrl?: string }} [repoInfo]
+ * @param {import("./types.mjs").GhExecOptions} [opts]
+ * @returns {Promise<import("./types.mjs").PullRequestReviewComment[]>}
  */
 export async function fetchPullRequestReviewComments(
   repoPath,
@@ -527,6 +569,10 @@ export async function fetchPullRequestReviewComments(
 /**
  * Retrieves PR state, `reviewDecision`, `remoteHeadSha` (`headRefOid`), normalized reviews,
  * and (when open with `CHANGES_REQUESTED`) inline review comments.
+ * @param {string} repoPath
+ * @param {number | string} prNumber
+ * @param {import("./types.mjs").GhExecOptions} [opts]
+ * @returns {Promise<import("./types.mjs").PullRequestReviewSnapshot>}
  */
 export async function viewPullRequestReview(repoPath, prNumber, opts = {}) {
   assertRepoPath(repoPath);
@@ -594,6 +640,9 @@ export async function viewPullRequestReview(repoPath, prNumber, opts = {}) {
 
 /**
  * Posts a Markdown comment on a GitHub Issue via `gh issue comment <N> --body-file <path>`.
+ * @param {{ repoPath?: string, issueNumber?: number | string, bodyFile?: string }} [params]
+ * @param {import("./types.mjs").GhExecOptions} [opts]
+ * @returns {Promise<import("./types.mjs").GitHubCommentResult>}
  */
 export async function commentOnIssue({ repoPath, issueNumber, bodyFile } = {}, opts = {}) {
   assertRepoPath(repoPath);
@@ -624,6 +673,9 @@ export async function commentOnIssue({ repoPath, issueNumber, bodyFile } = {}, o
 
 /**
  * Posts a Markdown comment on a GitHub Pull Request via `gh pr comment <N> --body-file <path>`.
+ * @param {{ repoPath?: string, prNumber?: number | string, bodyFile?: string }} [params]
+ * @param {import("./types.mjs").GhExecOptions} [opts]
+ * @returns {Promise<import("./types.mjs").GitHubCommentResult>}
  */
 export async function commentOnPullRequest({ repoPath, prNumber, bodyFile } = {}, opts = {}) {
   assertRepoPath(repoPath);

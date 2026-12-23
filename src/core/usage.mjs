@@ -1,3 +1,4 @@
+// @ts-check
 import { normalizePersona } from "./progress.mjs";
 
 export const CANONICAL_PERSONA_ORDER = Object.freeze([
@@ -189,6 +190,7 @@ export function addUsage(acc, usage) {
 
 /**
  * Creates an empty token-usage ledger for a quest state.
+ * @returns {import("./types.mjs").TokenUsageLedger}
  */
 export function createEmptyTokenUsage() {
   return {
@@ -207,6 +209,10 @@ export function createEmptyTokenUsage() {
   };
 }
 
+/**
+ * @param {{ includeTasks?: boolean }} [options]
+ * @returns {import("./types.mjs").TokenUsageBucket}
+ */
 function createEmptyBucket({ includeTasks = false } = {}) {
   return {
     inputTokens: 0,
@@ -255,6 +261,12 @@ function ensureTokenUsageContainer(state) {
   return state.tokenUsage;
 }
 
+/**
+ * @param {import("./types.mjs").TokenUsageBucket} bucket
+ * @param {import("./types.mjs").NormalizedUsage | null} usage
+ * @param {number} durationMs
+ * @param {{ trackDuration?: boolean }} [options]
+ */
 function applyEntryToBucket(bucket, usage, durationMs, { trackDuration = true } = {}) {
   bucket.calls = (typeof bucket.calls === "number" && Number.isFinite(bucket.calls) ? bucket.calls : 0) + 1;
 
@@ -508,6 +520,8 @@ export function summarizeTokenUsage(tokenUsage) {
  * Aggregates usage across `tokenUsage.invocations` filtered by any combination
  * of `{ persona, revision, attempt, task }`.
  * Callers needing a `NormalizedUsage` must unwrap `.usage` (and `.byTask`).
+ * @param {any} tokenUsage
+ * @param {{ persona?: string, revision?: number, attempt?: number, task?: string }} [filter]
  */
 export function summarizeUsageForScope(
   tokenUsage,
