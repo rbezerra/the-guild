@@ -16,6 +16,13 @@
     "maxWorkers": 2,
     "minFilesForWaves": 4
   },
+  "artificerSandbox": {
+    "enabled": false,
+    "image": null,
+    "user": "auto",
+    "passthroughEnv": [],
+    "mounts": []
+  },
   "roleOverrides": {
     "sage": { "model": null, "effort": "high" },
     "goldfish": { "model": null, "effort": "high" },
@@ -28,16 +35,20 @@
   },
   "adapters": {
     "agy": {
-      "binaryPath": null
+      "binaryPath": null,
+      "containerBinaryPath": null
     },
     "claude": {
-      "binaryPath": null
+      "binaryPath": null,
+      "containerBinaryPath": null
     },
     "codex": {
-      "binaryPath": null
+      "binaryPath": null,
+      "containerBinaryPath": null
     },
     "gemini": {
-      "binaryPath": null
+      "binaryPath": null,
+      "containerBinaryPath": null
     }
   },
   "repos": {

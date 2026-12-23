@@ -77,6 +77,52 @@ export const DEFAULT_ARTIFICER_PARALLEL = Object.freeze({
   minFilesForWaves: null,
 });
 
+export const DEFAULT_ARTIFICER_SANDBOX = Object.freeze({
+  enabled: false,
+  image: null,
+  containerRepoPath: "/workspace",
+  containerPromptDir: "/guild-prompt",
+  network: null,
+  user: "auto",
+  cpus: null,
+  memory: null,
+  pidsLimit: 256,
+  readOnlyRootfs: false,
+  dropCapabilities: true,
+  disableAdapterInnerSandbox: false,
+  env: Object.freeze({}),
+  passthroughEnv: Object.freeze([]),
+  mounts: Object.freeze([]),
+});
+
+export const RESERVED_SANDBOX_ENV_KEYS = Object.freeze([
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "GH_CONFIG_DIR",
+  "GIT_CONFIG_NOSYSTEM",
+  "XDG_CONFIG_HOME",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_TERMINAL_PROMPT",
+  "GIT_ASKPASS",
+  "SSH_AUTH_SOCK",
+  "GIT_SSH_COMMAND",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_KEY_0",
+  "GIT_CONFIG_VALUE_0",
+  "GIT_CONFIG_KEY_1",
+  "GIT_CONFIG_VALUE_1",
+  "PATH",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "DOCKER_HOST",
+  "DOCKER_CONFIG",
+  "DOCKER_CONTEXT",
+  "DOCKER_TLS_VERIFY",
+  "DOCKER_CERT_PATH",
+  "DOCKER_API_VERSION",
+]);
+
 export const ALLOWED_ROLE_OVERRIDE_KEYS = Object.freeze([
   "sage",
   "goldfish",
@@ -178,6 +224,30 @@ const ALLOWED_GIT_WORKTREE_MOUNT_MODE_SET = new Set(ALLOWED_GIT_WORKTREE_MOUNT_M
 const ALLOWED_COMPOSE_PROJECT_PLACEHOLDER_SET = new Set(ALLOWED_COMPOSE_PROJECT_PLACEHOLDERS);
 const ALLOWED_COMPOSE_ENV_PLACEHOLDER_SET = new Set(ALLOWED_COMPOSE_ENV_PLACEHOLDERS);
 const RESERVED_COMPOSE_ENV_KEY_SET = new Set(RESERVED_COMPOSE_ENV_KEYS);
+const RESERVED_SANDBOX_ENV_KEY_SET = new Set(
+  RESERVED_SANDBOX_ENV_KEYS.map((key) => key.toUpperCase())
+);
+const SANDBOX_PORTABLE_KEYS = new Set([
+  "enabled",
+  "image",
+  "containerRepoPath",
+  "containerPromptDir",
+  "network",
+  "user",
+  "cpus",
+  "memory",
+  "pidsLimit",
+  "readOnlyRootfs",
+  "dropCapabilities",
+  "disableAdapterInnerSandbox",
+  "env",
+]);
+const SANDBOX_LOCAL_ONLY_KEYS = new Set(["passthroughEnv", "mounts"]);
+const SANDBOX_MOUNT_ENTRY_KEYS = new Set(["source", "target", "readonly"]);
+const SANDBOX_IMAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]*$/;
+const SANDBOX_NETWORK_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const SANDBOX_USER_RE = /^[a-zA-Z0-9_.-]+(?::[a-zA-Z0-9_.-]+)?$/;
+const SANDBOX_MEMORY_RE = /^[1-9]\d*[bBkKmMgG]?$/;
 const WORKTREE_MANIFEST_KEYS = new Set(["enabled", "cleanupOn", "maxSlots", "dockerCompose"]);
 const WORKTREE_LOCAL_KEYS = new Set(["enabled", "rootDir", "cleanupOn", "maxSlots"]);
 const DOCKER_COMPOSE_KEYS = new Set([
@@ -333,7 +403,7 @@ function isValidHostIp(ip) {
   return isValidIpv4(ip) || isValidIpv6(ip);
 }
 
-function isValidContainerPosixPath(value) {
+export function isValidContainerPosixPath(value) {
   if (typeof value !== "string" || value.length === 0) {
     return false;
   }
@@ -364,6 +434,355 @@ function normalizeContainerPosixPath(value) {
     return "/";
   }
   return value.replace(/\/+$/, "");
+}
+
+/**
+ * Returns true if two absolute POSIX container paths are equal or one is an ancestor of the other.
+ * @param {string} pathA
+ * @param {string} pathB
+ * @returns {boolean}
+ */
+export function hasPosixPathOverlap(pathA, pathB) {
+  if (typeof pathA !== "string" || typeof pathB !== "string") {
+    return false;
+  }
+  const normA = normalizeContainerPosixPath(pathA);
+  const normB = normalizeContainerPosixPath(pathB);
+  if (normA === normB || normA === "/" || normB === "/") {
+    return true;
+  }
+  return normA.startsWith(`${normB}/`) || normB.startsWith(`${normA}/`);
+}
+
+function isValidSandboxContainerPath(value) {
+  if (!isValidContainerPosixPath(value)) {
+    return false;
+  }
+  if (value === "/" || value.includes(",") || value.includes('"')) {
+    return false;
+  }
+  return true;
+}
+
+function cloneDefaultArtificerSandbox() {
+  return {
+    enabled: DEFAULT_ARTIFICER_SANDBOX.enabled,
+    image: DEFAULT_ARTIFICER_SANDBOX.image,
+    containerRepoPath: DEFAULT_ARTIFICER_SANDBOX.containerRepoPath,
+    containerPromptDir: DEFAULT_ARTIFICER_SANDBOX.containerPromptDir,
+    network: DEFAULT_ARTIFICER_SANDBOX.network,
+    user: DEFAULT_ARTIFICER_SANDBOX.user,
+    cpus: DEFAULT_ARTIFICER_SANDBOX.cpus,
+    memory: DEFAULT_ARTIFICER_SANDBOX.memory,
+    pidsLimit: DEFAULT_ARTIFICER_SANDBOX.pidsLimit,
+    readOnlyRootfs: DEFAULT_ARTIFICER_SANDBOX.readOnlyRootfs,
+    dropCapabilities: DEFAULT_ARTIFICER_SANDBOX.dropCapabilities,
+    disableAdapterInnerSandbox: DEFAULT_ARTIFICER_SANDBOX.disableAdapterInnerSandbox,
+    env: {},
+    passthroughEnv: [],
+    mounts: [],
+  };
+}
+
+function validateArtificerSandboxObject(raw, basePath, errors, { allowLocalFields = false } = {}) {
+  /** @type {Record<string, any>} */
+  const normalized = allowLocalFields ? {} : cloneDefaultArtificerSandbox();
+  if (raw === undefined) {
+    return normalized;
+  }
+  if (!isPlainObject(raw)) {
+    errors.push({ path: basePath, message: "must be an object" });
+    return normalized;
+  }
+
+  for (const key of Object.keys(raw)) {
+    if (SANDBOX_PORTABLE_KEYS.has(key)) {
+      continue;
+    }
+    if (SANDBOX_LOCAL_ONLY_KEYS.has(key)) {
+      if (!allowLocalFields) {
+        errors.push({
+          path: `${basePath}.${key}`,
+          message: `'${key}' is only allowed in workstation-local guild.local.json, not portable repository manifests`,
+        });
+      }
+      continue;
+    }
+    errors.push({ path: `${basePath}.${key}`, message: `unknown property '${key}'` });
+  }
+
+  for (const boolKey of [
+    "enabled",
+    "readOnlyRootfs",
+    "dropCapabilities",
+    "disableAdapterInnerSandbox",
+  ]) {
+    if (raw[boolKey] !== undefined) {
+      if (typeof raw[boolKey] !== "boolean") {
+        errors.push({ path: `${basePath}.${boolKey}`, message: "must be a boolean" });
+      } else {
+        normalized[boolKey] = raw[boolKey];
+      }
+    }
+  }
+
+  if (raw.image !== undefined) {
+    if (raw.image === null) {
+      normalized.image = null;
+    } else if (typeof raw.image !== "string") {
+      errors.push({ path: `${basePath}.image`, message: "must be a valid Docker image reference string or null" });
+    } else {
+      const trimmed = raw.image.trim();
+      if (
+        trimmed.length === 0 ||
+        trimmed.includes("\0") ||
+        /\s/.test(trimmed) ||
+        trimmed.startsWith("-") ||
+        !SANDBOX_IMAGE_RE.test(trimmed)
+      ) {
+        errors.push({
+          path: `${basePath}.image`,
+          message: "must be a non-empty Docker image reference without whitespace, NUL, or leading '-'",
+        });
+      } else {
+        normalized.image = trimmed;
+      }
+    }
+  }
+
+  if (raw.containerRepoPath !== undefined) {
+    if (!isValidSandboxContainerPath(raw.containerRepoPath)) {
+      errors.push({
+        path: `${basePath}.containerRepoPath`,
+        message: "must be a non-root absolute POSIX path without '..', backslashes, whitespace, ',', or '\"'",
+      });
+    } else {
+      normalized.containerRepoPath = normalizeContainerPosixPath(raw.containerRepoPath);
+    }
+  }
+
+  if (raw.containerPromptDir !== undefined) {
+    if (!isValidSandboxContainerPath(raw.containerPromptDir)) {
+      errors.push({
+        path: `${basePath}.containerPromptDir`,
+        message: "must be a non-root absolute POSIX path without '..', backslashes, whitespace, ',', or '\"'",
+      });
+    } else {
+      normalized.containerPromptDir = normalizeContainerPosixPath(raw.containerPromptDir);
+    }
+  }
+
+  if (
+    typeof normalized.containerRepoPath === "string" &&
+    typeof normalized.containerPromptDir === "string" &&
+    hasPosixPathOverlap(normalized.containerRepoPath, normalized.containerPromptDir)
+  ) {
+    errors.push({
+      path: `${basePath}.containerPromptDir`,
+      message: `must not equal or overlap containerRepoPath ('${normalized.containerRepoPath}')`,
+    });
+  }
+
+  if (raw.network !== undefined) {
+    if (raw.network === null) {
+      normalized.network = null;
+    } else if (typeof raw.network !== "string" || !SANDBOX_NETWORK_RE.test(raw.network)) {
+      errors.push({
+        path: `${basePath}.network`,
+        message: "must be null or match /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/",
+      });
+    } else {
+      normalized.network = raw.network;
+    }
+  }
+
+  if (raw.user !== undefined) {
+    if (raw.user === null) {
+      normalized.user = null;
+    } else if (
+      typeof raw.user !== "string" ||
+      raw.user.startsWith("-") ||
+      !SANDBOX_USER_RE.test(raw.user)
+    ) {
+      errors.push({
+        path: `${basePath}.user`,
+        message: "must be null, 'auto', or a valid Docker user spec matching /^[a-zA-Z0-9_.-]+(?::[a-zA-Z0-9_.-]+)?$/",
+      });
+    } else {
+      normalized.user = raw.user;
+    }
+  }
+
+  if (raw.cpus !== undefined) {
+    if (raw.cpus === null) {
+      normalized.cpus = null;
+    } else if (typeof raw.cpus !== "number" || !Number.isFinite(raw.cpus) || raw.cpus <= 0 || raw.cpus > 128) {
+      errors.push({
+        path: `${basePath}.cpus`,
+        message: "must be null or a finite number > 0 and <= 128",
+      });
+    } else {
+      normalized.cpus = raw.cpus;
+    }
+  }
+
+  if (raw.memory !== undefined) {
+    if (raw.memory === null) {
+      normalized.memory = null;
+    } else if (typeof raw.memory !== "string" || !SANDBOX_MEMORY_RE.test(raw.memory)) {
+      errors.push({
+        path: `${basePath}.memory`,
+        message: "must be null or a Docker memory limit matching /^[1-9]\\d*[bBkKmMgG]?$/",
+      });
+    } else {
+      normalized.memory = raw.memory;
+    }
+  }
+
+  if (raw.pidsLimit !== undefined) {
+    if (raw.pidsLimit === null) {
+      normalized.pidsLimit = null;
+    } else if (!Number.isInteger(raw.pidsLimit) || raw.pidsLimit < 16 || raw.pidsLimit > 32768) {
+      errors.push({
+        path: `${basePath}.pidsLimit`,
+        message: "must be null or an integer between 16 and 32768",
+      });
+    } else {
+      normalized.pidsLimit = raw.pidsLimit;
+    }
+  }
+
+  if (raw.env !== undefined) {
+    if (!isPlainObject(raw.env)) {
+      errors.push({ path: `${basePath}.env`, message: "must be an object" });
+    } else {
+      /** @type {Record<string, string>} */
+      const envMap = {};
+      for (const [envKey, envVal] of Object.entries(raw.env)) {
+        const ePath = `${basePath}.env.${envKey}`;
+        if (!ENV_VAR_NAME_RE.test(envKey) || envKey.includes("=") || envKey.includes("\0")) {
+          errors.push({ path: ePath, message: "env var name must match /^[A-Za-z_][A-Za-z0-9_]*$/" });
+          continue;
+        }
+        if (RESERVED_SANDBOX_ENV_KEY_SET.has(envKey.toUpperCase())) {
+          errors.push({
+            path: ePath,
+            message: `reserved sandbox env key '${envKey}' cannot be configured`,
+          });
+          continue;
+        }
+        if (typeof envVal !== "string" || envVal.includes("\0")) {
+          errors.push({ path: ePath, message: "must be a string without NUL bytes" });
+          continue;
+        }
+        envMap[envKey] = envVal;
+      }
+      normalized.env = envMap;
+    }
+  }
+
+  if (allowLocalFields && raw.passthroughEnv !== undefined) {
+    if (!Array.isArray(raw.passthroughEnv)) {
+      errors.push({ path: `${basePath}.passthroughEnv`, message: "must be an array of env var names" });
+    } else {
+      /** @type {string[]} */
+      const passthrough = [];
+      for (let i = 0; i < raw.passthroughEnv.length; i += 1) {
+        const key = raw.passthroughEnv[i];
+        const itemPath = `${basePath}.passthroughEnv[${i}]`;
+        if (typeof key !== "string" || !ENV_VAR_NAME_RE.test(key)) {
+          errors.push({ path: itemPath, message: "env var name must match /^[A-Za-z_][A-Za-z0-9_]*$/" });
+          continue;
+        }
+        if (RESERVED_SANDBOX_ENV_KEY_SET.has(key.toUpperCase())) {
+          errors.push({
+            path: itemPath,
+            message: `reserved sandbox env key '${key}' cannot be passed through`,
+          });
+          continue;
+        }
+        passthrough.push(key);
+      }
+      normalized.passthroughEnv = passthrough;
+    }
+  }
+
+  if (allowLocalFields && raw.mounts !== undefined) {
+    if (!Array.isArray(raw.mounts)) {
+      errors.push({ path: `${basePath}.mounts`, message: "must be an array of mount objects" });
+    } else {
+      /** @type {Array<{ source: string, target: string, readonly: boolean }>} */
+      const mounts = [];
+      /** @type {string[]} */
+      const seenTargets = [];
+      for (let i = 0; i < raw.mounts.length; i += 1) {
+        const entry = raw.mounts[i];
+        const entryPath = `${basePath}.mounts[${i}]`;
+        if (!isPlainObject(entry)) {
+          errors.push({ path: entryPath, message: "must be an object" });
+          continue;
+        }
+        for (const k of Object.keys(entry)) {
+          if (!SANDBOX_MOUNT_ENTRY_KEYS.has(k)) {
+            errors.push({ path: `${entryPath}.${k}`, message: `unknown property '${k}'` });
+          }
+        }
+        let validSource = false;
+        if (
+          !isNonEmptyString(entry.source) ||
+          entry.source.includes("\0") ||
+          entry.source.includes(",") ||
+          entry.source.includes('"')
+        ) {
+          errors.push({
+            path: `${entryPath}.source`,
+            message: "must be a non-empty path string without NUL, ',', or '\"'",
+          });
+        } else {
+          validSource = true;
+        }
+
+        let normTarget = "";
+        if (!isValidSandboxContainerPath(entry.target)) {
+          errors.push({
+            path: `${entryPath}.target`,
+            message: "must be a non-root absolute POSIX path without '..', backslashes, whitespace, ',', or '\"'",
+          });
+        } else {
+          normTarget = normalizeContainerPosixPath(entry.target);
+          const overlapping = seenTargets.find((existing) => hasPosixPathOverlap(existing, normTarget));
+          if (overlapping) {
+            errors.push({
+              path: `${entryPath}.target`,
+              message: `mount target '${normTarget}' duplicates or overlaps '${overlapping}'`,
+            });
+          } else {
+            seenTargets.push(normTarget);
+          }
+        }
+
+        let readonly = true;
+        if (entry.readonly !== undefined) {
+          if (typeof entry.readonly !== "boolean") {
+            errors.push({ path: `${entryPath}.readonly`, message: "must be a boolean" });
+          } else {
+            readonly = entry.readonly;
+          }
+        }
+
+        if (validSource && normTarget) {
+          mounts.push({
+            source: entry.source.trim(),
+            target: normTarget,
+            readonly,
+          });
+        }
+      }
+      normalized.mounts = mounts;
+    }
+  }
+
+  return normalized;
 }
 
 function validateStrictTemplatePlaceholders(template, allowedSet, allowedList) {
@@ -1266,6 +1685,13 @@ export function validateManifest(obj) {
     }
   }
 
+  const artificerSandbox = validateArtificerSandboxObject(
+    obj.artificerSandbox,
+    "$.artificerSandbox",
+    errors,
+    { allowLocalFields: false }
+  );
+
   const worktree = validateManifestWorktree(obj.worktree, errors);
 
   /** @type {{ commands: any[], preflightCmd?: string[] }} */
@@ -1350,6 +1776,7 @@ export function validateManifest(obj) {
       retryLimits,
       timeoutsSec,
       artificerParallel,
+      artificerSandbox,
       handoffHooks,
       worktree,
       gauntlet: normalizedGauntlet,
@@ -1441,9 +1868,23 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
         }
         if (adapterCfg.binaryPath !== undefined && adapterCfg.binaryPath !== null && !isNonEmptyString(adapterCfg.binaryPath)) {
           errors.push({ path: `${adapterPath}.binaryPath`, message: "must be a non-empty string or null" });
-        } else {
-          adapters[adapterName] = { ...adapterCfg };
         }
+        if (adapterCfg.containerBinaryPath !== undefined && adapterCfg.containerBinaryPath !== null) {
+          const cbp = adapterCfg.containerBinaryPath;
+          if (
+            !isNonEmptyString(cbp) ||
+            cbp.includes("\0") ||
+            /\s/.test(cbp) ||
+            cbp.includes("\\") ||
+            /^[A-Za-z]:/.test(cbp)
+          ) {
+            errors.push({
+              path: `${adapterPath}.containerBinaryPath`,
+              message: "must be null or a non-empty POSIX binary name/path without whitespace, backslashes, NUL, or Windows drive prefix",
+            });
+          }
+        }
+        adapters[adapterName] = { ...adapterCfg };
       }
     }
   }
@@ -1483,6 +1924,14 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
             errors
           );
         }
+        if (repoCfg.artificerSandbox !== undefined) {
+          normalizedRepo.artificerSandbox = validateArtificerSandboxObject(
+            repoCfg.artificerSandbox,
+            `${repoPathKey}.artificerSandbox`,
+            errors,
+            { allowLocalFields: true }
+          );
+        }
         repos[repoKey] = normalizedRepo;
       }
     }
@@ -1491,6 +1940,16 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
   let localWorktree;
   if (obj.worktree !== undefined) {
     localWorktree = validateLocalWorktreeObject(obj.worktree, "$.worktree", errors);
+  }
+
+  let localArtificerSandbox;
+  if (obj.artificerSandbox !== undefined) {
+    localArtificerSandbox = validateArtificerSandboxObject(
+      obj.artificerSandbox,
+      "$.artificerSandbox",
+      errors,
+      { allowLocalFields: true }
+    );
   }
 
   /** @type {Record<string, any> | undefined} */
@@ -1582,6 +2041,7 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
       repos,
       ...(obj.goldfishConcurrency !== undefined ? { goldfishConcurrency: localGoldfishConcurrency } : {}),
       ...(obj.worktree !== undefined ? { worktree: localWorktree } : {}),
+      ...(obj.artificerSandbox !== undefined ? { artificerSandbox: localArtificerSandbox } : {}),
       ...(obj.artificerParallel !== undefined ? { artificerParallel: localArtificerParallel } : {}),
       ...(obj.roleOverrides !== undefined ? { roleOverrides } : {}),
     },

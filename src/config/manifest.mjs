@@ -3,10 +3,12 @@ import path from "node:path";
 import {
   ALLOWED_LENSES,
   DEFAULT_ARTIFICER_PARALLEL,
+  DEFAULT_ARTIFICER_SANDBOX,
   DEFAULT_GOLDFISH_CONCURRENCY,
   DEFAULT_LENSES,
   DEFAULT_WORKTREE_CONFIG,
   MAX_GOLDFISH_CONCURRENCY,
+  hasPosixPathOverlap,
   isValidGoldfishConcurrency,
   validateLocalConfig,
   validateManifest,
@@ -194,11 +196,36 @@ function createManifestError(message, code, extra = {}) {
   return err;
 }
 
+const SANDBOX_IMAGE_CLI_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]*$/;
+
+/**
+ * Throws `SANDBOX_IMAGE_REQUIRED` when containerized Artificer sandboxing is enabled
+ * without a configured non-empty Docker image reference.
+ * @param {Record<string, any> | null | undefined} artificerSandbox
+ */
+export function assertSandboxImageConfigured(artificerSandbox) {
+  if (
+    artificerSandbox?.enabled === true &&
+    (typeof artificerSandbox.image !== "string" || artificerSandbox.image.trim().length === 0)
+  ) {
+    throw createManifestError(
+      "Artificer container sandboxing is enabled, but artificerSandbox.image is not configured. Set artificerSandbox.image in repos/<slug>.json or guild.local.json, or pass --sandbox-image <image>.",
+      "SANDBOX_IMAGE_REQUIRED"
+    );
+  }
+}
+
 /**
  * Load and validate `guild.local.json` and the target repo manifest, merging effective settings
  * with precedence: non-undefined CLI > non-null guild.local.json > non-undefined manifest > defaults.
  */
-export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {} }) {
+export function resolveConfig({
+  guildRoot,
+  repoArg,
+  configArg,
+  cliOverrides = {},
+  requireSandboxImage = false,
+}) {
   if (!guildRoot) {
     throw new Error("resolveConfig requires guildRoot.");
   }
@@ -460,6 +487,214 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     ),
   };
 
+  const manifestSandbox = manifest.artificerSandbox ?? DEFAULT_ARTIFICER_SANDBOX;
+  const localGlobalSandbox = localConfig.artificerSandbox ?? {};
+  const localRepoSandbox = localConfig.repos[repoSlug]?.artificerSandbox ?? {};
+
+  const cliSandboxEnabled =
+    cliOverrides.sandbox !== undefined ? Boolean(cliOverrides.sandbox) : undefined;
+  let cliSandboxImage;
+  if (cliOverrides.sandboxImage !== undefined && cliOverrides.sandboxImage !== null) {
+    if (typeof cliOverrides.sandboxImage !== "string") {
+      throw createManifestError(
+        `Invalid --sandbox-image override: expected a non-empty Docker image string.`,
+        "SCHEMA_VIOLATION",
+        { errors: [{ path: "$.artificerSandbox.image", message: "must be a non-empty Docker image string" }] }
+      );
+    }
+    const trimmedImg = cliOverrides.sandboxImage.trim();
+    if (
+      trimmedImg.length === 0 ||
+      trimmedImg.includes("\0") ||
+      /\s/.test(trimmedImg) ||
+      trimmedImg.startsWith("-") ||
+      !SANDBOX_IMAGE_CLI_RE.test(trimmedImg)
+    ) {
+      throw createManifestError(
+        `Invalid --sandbox-image "${cliOverrides.sandboxImage}": must be a valid Docker image reference without whitespace, NUL, or leading '-'.`,
+        "SCHEMA_VIOLATION",
+        {
+          errors: [
+            {
+              path: "$.artificerSandbox.image",
+              message: "must be a non-empty Docker image reference without whitespace, NUL, or leading '-'",
+            },
+          ],
+        }
+      );
+    }
+    cliSandboxImage = trimmedImg;
+  }
+
+  const pickFirstNotUndefined = (...vals) => {
+    for (const v of vals) {
+      if (v !== undefined) {
+        return v;
+      }
+    }
+    return undefined;
+  };
+
+  const sandboxEnv = {
+    ...(manifestSandbox.env ?? {}),
+    ...(localGlobalSandbox.env ?? {}),
+    ...(localRepoSandbox.env ?? {}),
+  };
+  const sandboxPassthroughEnv = [
+    ...new Set([
+      ...(Array.isArray(localGlobalSandbox.passthroughEnv) ? localGlobalSandbox.passthroughEnv : []),
+      ...(Array.isArray(localRepoSandbox.passthroughEnv) ? localRepoSandbox.passthroughEnv : []),
+    ]),
+  ];
+  const rawSandboxMounts =
+    localRepoSandbox.mounts !== undefined
+      ? localRepoSandbox.mounts
+      : localGlobalSandbox.mounts !== undefined
+        ? localGlobalSandbox.mounts
+        : [];
+  const sandboxMounts = rawSandboxMounts.map((m) => ({
+    source: path.resolve(guildRoot, m.source),
+    target: m.target,
+    readonly: m.readonly !== false,
+  }));
+
+  const artificerSandbox = {
+    enabled: Boolean(
+      pickFirstDefined(
+        cliSandboxEnabled,
+        localRepoSandbox.enabled,
+        localGlobalSandbox.enabled,
+        manifestSandbox.enabled,
+        DEFAULT_ARTIFICER_SANDBOX.enabled
+      )
+    ),
+    image:
+      pickFirstDefined(
+        cliSandboxImage,
+        localRepoSandbox.image,
+        localGlobalSandbox.image,
+        manifestSandbox.image,
+        DEFAULT_ARTIFICER_SANDBOX.image
+      ) ?? null,
+    containerRepoPath: pickFirstNotUndefined(
+      localRepoSandbox.containerRepoPath,
+      localGlobalSandbox.containerRepoPath,
+      manifestSandbox.containerRepoPath,
+      DEFAULT_ARTIFICER_SANDBOX.containerRepoPath
+    ),
+    containerPromptDir: pickFirstNotUndefined(
+      localRepoSandbox.containerPromptDir,
+      localGlobalSandbox.containerPromptDir,
+      manifestSandbox.containerPromptDir,
+      DEFAULT_ARTIFICER_SANDBOX.containerPromptDir
+    ),
+    network: pickFirstNotUndefined(
+      localRepoSandbox.network,
+      localGlobalSandbox.network,
+      manifestSandbox.network,
+      DEFAULT_ARTIFICER_SANDBOX.network
+    ),
+    user: pickFirstNotUndefined(
+      localRepoSandbox.user,
+      localGlobalSandbox.user,
+      manifestSandbox.user,
+      DEFAULT_ARTIFICER_SANDBOX.user
+    ),
+    cpus: pickFirstNotUndefined(
+      localRepoSandbox.cpus,
+      localGlobalSandbox.cpus,
+      manifestSandbox.cpus,
+      DEFAULT_ARTIFICER_SANDBOX.cpus
+    ),
+    memory: pickFirstNotUndefined(
+      localRepoSandbox.memory,
+      localGlobalSandbox.memory,
+      manifestSandbox.memory,
+      DEFAULT_ARTIFICER_SANDBOX.memory
+    ),
+    pidsLimit: pickFirstNotUndefined(
+      localRepoSandbox.pidsLimit,
+      localGlobalSandbox.pidsLimit,
+      manifestSandbox.pidsLimit,
+      DEFAULT_ARTIFICER_SANDBOX.pidsLimit
+    ),
+    readOnlyRootfs: Boolean(
+      pickFirstNotUndefined(
+        localRepoSandbox.readOnlyRootfs,
+        localGlobalSandbox.readOnlyRootfs,
+        manifestSandbox.readOnlyRootfs,
+        DEFAULT_ARTIFICER_SANDBOX.readOnlyRootfs
+      )
+    ),
+    dropCapabilities: Boolean(
+      pickFirstNotUndefined(
+        localRepoSandbox.dropCapabilities,
+        localGlobalSandbox.dropCapabilities,
+        manifestSandbox.dropCapabilities,
+        DEFAULT_ARTIFICER_SANDBOX.dropCapabilities
+      )
+    ),
+    disableAdapterInnerSandbox: Boolean(
+      pickFirstNotUndefined(
+        localRepoSandbox.disableAdapterInnerSandbox,
+        localGlobalSandbox.disableAdapterInnerSandbox,
+        manifestSandbox.disableAdapterInnerSandbox,
+        DEFAULT_ARTIFICER_SANDBOX.disableAdapterInnerSandbox
+      )
+    ),
+    env: sandboxEnv,
+    passthroughEnv: sandboxPassthroughEnv,
+    mounts: sandboxMounts,
+  };
+
+  // Post-merge cross-field mount/path collision validation
+  const sandboxCrossErrors = [];
+  if (hasPosixPathOverlap(artificerSandbox.containerRepoPath, artificerSandbox.containerPromptDir)) {
+    sandboxCrossErrors.push({
+      path: "$.artificerSandbox.containerPromptDir",
+      message: `merged containerPromptDir ('${artificerSandbox.containerPromptDir}') overlaps containerRepoPath ('${artificerSandbox.containerRepoPath}')`,
+    });
+  }
+  const repoGitTarget = `${artificerSandbox.containerRepoPath}/.git`;
+  for (let i = 0; i < artificerSandbox.mounts.length; i += 1) {
+    const target = artificerSandbox.mounts[i].target;
+    if (hasPosixPathOverlap(target, artificerSandbox.containerRepoPath)) {
+      sandboxCrossErrors.push({
+        path: `$.artificerSandbox.mounts[${i}].target`,
+        message: `mount target '${target}' overlaps containerRepoPath ('${artificerSandbox.containerRepoPath}')`,
+      });
+    } else if (hasPosixPathOverlap(target, repoGitTarget)) {
+      sandboxCrossErrors.push({
+        path: `$.artificerSandbox.mounts[${i}].target`,
+        message: `mount target '${target}' overlaps protected git mount ('${repoGitTarget}')`,
+      });
+    } else if (hasPosixPathOverlap(target, artificerSandbox.containerPromptDir)) {
+      sandboxCrossErrors.push({
+        path: `$.artificerSandbox.mounts[${i}].target`,
+        message: `mount target '${target}' overlaps containerPromptDir ('${artificerSandbox.containerPromptDir}')`,
+      });
+    }
+    for (let j = 0; j < i; j += 1) {
+      if (hasPosixPathOverlap(target, artificerSandbox.mounts[j].target)) {
+        sandboxCrossErrors.push({
+          path: `$.artificerSandbox.mounts[${i}].target`,
+          message: `mount target '${target}' overlaps mounts[${j}].target ('${artificerSandbox.mounts[j].target}')`,
+        });
+      }
+    }
+  }
+  if (sandboxCrossErrors.length > 0) {
+    throw createManifestError(
+      `Invalid merged artificerSandbox configuration: ${formatSchemaErrors(sandboxCrossErrors)}`,
+      "SCHEMA_VIOLATION",
+      { errors: sandboxCrossErrors }
+    );
+  }
+
+  if (requireSandboxImage === true) {
+    assertSandboxImageConfigured(artificerSandbox);
+  }
+
   const effective = {
     ...manifest,
     repoSlug,
@@ -480,6 +715,7 @@ export function resolveConfig({ guildRoot, repoArg, configArg, cliOverrides = {}
     adapters: structuredClone(localConfig.adapters),
     gitGlobalArgs: [...gitGlobalArgs],
     artificerParallel,
+    artificerSandbox,
     worktree,
     roleOverrides,
   };

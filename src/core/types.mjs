@@ -387,6 +387,15 @@
  */
 
 /**
+ * Persisted sanitized Artificer sandbox summary stored on `state.artificerSandbox`.
+ * Never stores host mount paths or secret environment values.
+ * @typedef {{
+ *   enabled: boolean,
+ *   image: string | null,
+ * }} ArtificerSandboxState
+ */
+
+/**
  * Persisted v1 Quest state (`state.json`).
  * @typedef {{
  *   schemaVersion: number,
@@ -418,6 +427,7 @@
  *   substeps: Record<string, any>,
  *   artificer: Record<string, any> | null,
  *   artificerParallel?: Record<string, any> | null,
+ *   artificerSandbox?: ArtificerSandboxState | null,
  *   postedComments: Record<string, any>,
  *   checkpoint1: Checkpoint1State,
  *   publishing: PublishingState,

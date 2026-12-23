@@ -290,7 +290,7 @@ describe("Bounded parallel Goldfish lens execution (Issue #4)", () => {
       makeDispatcherScenario(5, async (req) => {
         if (req.role === "goldfish") {
           const lens = req.step.replace(/^goldfish-/, "");
-          return { resultText: LENS_OUTPUTS[lens], durationMs: 2000 };
+          return { resultText: LENS_OUTPUTS[lens], durationMs: 30_000 };
         }
         return {
           resultText: req.step === "sage-draft" ? DRAFT_MD : FINAL_SPEC_MD,
@@ -362,7 +362,7 @@ describe("Bounded parallel Goldfish lens execution (Issue #4)", () => {
 
           return {
             resultText: LENS_OUTPUTS[lens],
-            durationMs: 2000,
+            durationMs: 30_000,
             usage: { inputTokens: 200, outputTokens: 100, totalTokens: 300 },
           };
         }
@@ -411,11 +411,11 @@ describe("Bounded parallel Goldfish lens execution (Issue #4)", () => {
     const readinessIdx = goldfishComment.bodyText.indexOf("| readiness |");
     assert.ok(zoomIdx > 0 && designIdx > zoomIdx && readinessIdx > designIdx);
     assert.equal(
-      goldfishComment.bodyText.includes("Duration: 6.0s"),
+      goldfishComment.bodyText.includes("Duration: 1m 30s"),
       false,
       `Parallel Goldfish duration should not sum overlapping lenses: ${goldfishComment.bodyText}`
     );
-    assert.match(goldfishComment.bodyText, /Duration: 2\.\ds/);
+    assert.match(goldfishComment.bodyText, /Duration: 30\.\ds/);
 
     // Verify in-memory and on-disk state parity (substeps + tokenUsage with zero regression)
     const diskState = readState(parRes.questDir);

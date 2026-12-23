@@ -261,6 +261,7 @@ export function getQuestPaths(guildRoot, repoSlug, issueNumber, questId) {
  *   cliModel?: string | null,
  *   cliEffort?: string | null,
  *   artificerParallel?: Record<string, any> | null,
+ *   artificerSandbox?: import("./types.mjs").ArtificerSandboxState | null,
  *   checkoutMode?: string,
  *   paladinEnabled?: boolean,
  *   illusionistEnabled?: boolean,
@@ -283,6 +284,7 @@ export function createInitialState({
   cliModel = null,
   cliEffort = null,
   artificerParallel = null,
+  artificerSandbox = null,
   checkoutMode = "in_place",
   paladinEnabled = false,
   illusionistEnabled = false,
@@ -316,6 +318,15 @@ export function createInitialState({
     cliModel: cliModel ?? null,
     cliEffort: cliEffort ?? null,
     artificerParallel: artificerParallel ? { ...artificerParallel } : null,
+    artificerSandbox: artificerSandbox
+      ? {
+          enabled: Boolean(artificerSandbox.enabled),
+          image:
+            typeof artificerSandbox.image === "string" && artificerSandbox.image.trim().length > 0
+              ? artificerSandbox.image.trim()
+              : null,
+        }
+      : null,
     artificer: null,
     paladinEnabled: Boolean(paladinEnabled),
     illusionistEnabled: Boolean(illusionistEnabled),

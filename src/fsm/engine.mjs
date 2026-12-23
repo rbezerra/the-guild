@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getAdapter } from "../adapters/index.mjs";
 import {
+  assertSandboxImageConfigured,
   resolveBranchName,
   resolveConfig,
   resolveRoleModelEffort,
@@ -73,6 +74,7 @@ import {
 } from "../core/pr-feedback.mjs";
 import { normalizePersona, safeNotify } from "../core/progress.mjs";
 import { collectSecretValues, redact } from "../core/redactor.mjs";
+import { createContainerizedAdapterExec } from "../core/sandbox.mjs";
 import {
   acquireCheckoutLease,
   acquireProcessLock,
@@ -126,11 +128,49 @@ const ACTIVE_STATES = new Set([
 ]);
 
 const TERMINAL_STATES = new Set(["COMPLETED", "ABORTED", "FAILED"]);
+const EXECUTION_SANDBOX_STATES = new Set([
+  "IMPLEMENTING",
+  "GAUNTLET",
+  "PALADIN",
+  "PR_PUBLISHING",
+]);
 const NON_CAP_PR_BLOCK_CODES = new Set([
   "REMOTE_HEAD_DRIFT",
   "LOCAL_HEAD_DRIFT",
   "EMPTY_PR_FEEDBACK",
 ]);
+
+function sanitizeArtificerSandboxState(artificerSandbox) {
+  if (!artificerSandbox || typeof artificerSandbox !== "object") {
+    return { enabled: false, image: null };
+  }
+  return {
+    enabled: Boolean(artificerSandbox.enabled),
+    image:
+      typeof artificerSandbox.image === "string" && artificerSandbox.image.trim().length > 0
+        ? artificerSandbox.image.trim()
+        : null,
+  };
+}
+
+function assertSandboxReadyForAdapter(effective, adapterName, localConfig) {
+  const sandboxConfig = effective?.artificerSandbox ?? null;
+  if (sandboxConfig?.enabled !== true) {
+    return;
+  }
+  const resolvedName = adapterName ?? effective?.adapter ?? localConfig?.defaultAdapter ?? "agy";
+  const adapter = getAdapter(resolvedName, localConfig ?? {});
+  if (adapter.supportsContainerSandbox === false) {
+    return;
+  }
+  if (adapter.supportsContainerSandbox !== true) {
+    throw createCodeError(
+      `Adapter "${resolvedName}" does not support containerized Artificer sandboxing.`,
+      "SANDBOX_UNSUPPORTED_ADAPTER"
+    );
+  }
+  assertSandboxImageConfigured(sandboxConfig);
+}
 
 function defaultSleep(ms, signal = null) {
   if (signal?.aborted) {
@@ -558,11 +598,14 @@ async function teardownQuestWorktree({
   manualKeepWorktree = false,
   onWarning = null,
   dockerExec = null,
+  skipContainerCleanup = false,
 }) {
-  await cleanupDockerContainers(
-    state.questId,
-    dockerExec ? { exec: dockerExec } : {}
-  ).catch(() => {});
+  if (!skipContainerCleanup) {
+    await cleanupDockerContainers(state.questId, {
+      ...(dockerExec ? { exec: dockerExec } : {}),
+      includeStopped: true,
+    }).catch(() => {});
+  }
 
   const composeProject = state.worktree?.composeProject ?? null;
   const teardownOnCleanup = effective?.worktree?.dockerCompose?.teardownOnCleanup !== false;
@@ -1072,6 +1115,9 @@ export function createRateLimitedRunner({
   cliEffort = undefined,
   workerModel = undefined,
   workerEffort = undefined,
+  sandboxConfig = null,
+  spawnFn = undefined,
+  removeContainerFn = undefined,
   secretValues = [],
   verbose = false,
   sleepFn = defaultSleep,
@@ -1134,16 +1180,111 @@ export function createRateLimitedRunner({
       workerEffort,
       activeAdapter: resolvedAdapter,
     });
-    const exec = createAdapterExec({
-      cwd: request.cwd ?? questDir,
-      env,
-      secretValues: mergedSecrets,
-      logDir: questDir ? path.join(questDir, "logs") : null,
-      logPrefix: request.logPrefix || role,
-      onVerboseLine: verboseCb,
-      activePids: signalContext?.activePids ?? null,
-      signal,
-    });
+
+    const wantsSandbox =
+      sandboxConfig?.enabled === true && request.permissionMode === "workspace_write";
+    let exec;
+    let adapterRequest = request;
+
+    if (wantsSandbox) {
+      if (adapter.supportsContainerSandbox === false) {
+        exec = createAdapterExec({
+          cwd: request.cwd ?? questDir,
+          env,
+          secretValues: mergedSecrets,
+          logDir: questDir ? path.join(questDir, "logs") : null,
+          logPrefix: request.logPrefix || role,
+          onVerboseLine: verboseCb,
+          activePids: signalContext?.activePids ?? null,
+          signal,
+        });
+      } else if (adapter.supportsContainerSandbox !== true) {
+        throw createCodeError(
+          `Adapter "${resolvedAdapter}" does not support containerized Artificer sandboxing.`,
+          "SANDBOX_UNSUPPORTED_ADAPTER"
+        );
+      } else {
+        assertSandboxImageConfigured(sandboxConfig);
+        const normPromptDir = (sandboxConfig.containerPromptDir || "/guild-prompt").replace(
+          /\/+$/,
+          ""
+        );
+        const promptMounts = [];
+        let containerPromptFile = request.promptFile;
+        if (typeof request.promptFile === "string" && request.promptFile.length > 0) {
+          containerPromptFile = `${normPromptDir}/${path.basename(request.promptFile)}`;
+          promptMounts.push({
+            hostPath: request.promptFile,
+            containerPath: containerPromptFile,
+          });
+        }
+        if (Array.isArray(request.readOnlyRefFiles)) {
+          for (const ref of request.readOnlyRefFiles) {
+            if (!ref) continue;
+            const hostPath = typeof ref === "string" ? ref : ref.hostPath;
+            if (typeof hostPath !== "string" || hostPath.length === 0) continue;
+            const containerPath =
+              typeof ref === "object" &&
+              typeof ref.containerPath === "string" &&
+              ref.containerPath.startsWith("/")
+                ? ref.containerPath
+                : `${normPromptDir}/${path.basename(hostPath)}`;
+            promptMounts.push({ hostPath, containerPath });
+          }
+        }
+        let containerSchemaPath = request.outputSchemaPath;
+        if (typeof request.outputSchemaPath === "string" && request.outputSchemaPath.length > 0) {
+          containerSchemaPath = `${normPromptDir}/${path.basename(request.outputSchemaPath)}`;
+          promptMounts.push({
+            hostPath: request.outputSchemaPath,
+            containerPath: containerSchemaPath,
+          });
+        }
+
+        exec = createContainerizedAdapterExec({
+          questId: state?.questId || "quest",
+          step: request.step || role,
+          workspacePath: request.cwd ?? questDir,
+          runtimeDirs,
+          promptMounts,
+          sandboxConfig,
+          baseEnv: process.env,
+          requiredEnvVars: adapter.requiredEnvVars(),
+          secretEnvNames: localConfig?.secretEnvVars ?? [],
+          extraSecretValues: mergedSecrets,
+          logDir: questDir ? path.join(questDir, "logs") : null,
+          logPrefix: request.logPrefix || role,
+          onVerboseLine: verboseCb,
+          activePids: signalContext?.activePids ?? null,
+          activeContainers: signalContext?.activeContainers ?? null,
+          signal,
+          ...(spawnFn ? { spawnFn } : {}),
+          ...(removeContainerFn ? { removeContainerFn } : {}),
+        });
+
+        adapterRequest = {
+          ...request,
+          promptFile: containerPromptFile,
+          ...(containerSchemaPath !== undefined ? { outputSchemaPath: containerSchemaPath } : {}),
+          cwd: sandboxConfig.containerRepoPath || "/workspace",
+          sandboxed: true,
+          disableInnerSandbox: Boolean(sandboxConfig.disableAdapterInnerSandbox),
+          containerBinaryPath:
+            localConfig?.adapters?.[resolvedAdapter]?.containerBinaryPath ?? null,
+        };
+      }
+    } else {
+      exec = createAdapterExec({
+        cwd: request.cwd ?? questDir,
+        env,
+        secretValues: mergedSecrets,
+        logDir: questDir ? path.join(questDir, "logs") : null,
+        logPrefix: request.logPrefix || role,
+        onVerboseLine: verboseCb,
+        activePids: signalContext?.activePids ?? null,
+        signal,
+      });
+    }
 
     let remainingBudgetMs = RATE_LIMIT_MAX_TOTAL_MS;
 
@@ -1162,7 +1303,7 @@ export function createRateLimitedRunner({
       const effectiveEffort = request.effort ?? roleResolved.effort ?? null;
 
       const result = await adapter.run({
-        ...request,
+        ...adapterRequest,
         model: effectiveModel ?? undefined,
         effort: effectiveEffort ?? undefined,
         timeoutMs,
@@ -3310,6 +3451,8 @@ export async function startQuest({
   workerModel,
   workerEffort,
   worktree,
+  sandbox,
+  sandboxImage,
   comments,
   adapter,
   model,
@@ -3341,6 +3484,8 @@ export async function startQuest({
     ...(workerModel !== undefined ? { workerModel } : {}),
     ...(workerEffort !== undefined ? { workerEffort } : {}),
     ...(worktree !== undefined ? { worktree } : {}),
+    ...(sandbox !== undefined ? { sandbox } : {}),
+    ...(sandboxImage !== undefined ? { sandboxImage } : {}),
     ...(comments !== undefined ? { issueComments: comments } : {}),
     ...(lenses !== undefined ? { lenses } : {}),
     ...(goldfishConcurrency !== undefined ? { goldfishConcurrency } : {}),
@@ -3448,6 +3593,7 @@ export async function startQuest({
       cliModel: effective.cliModel,
       cliEffort: effective.cliEffort,
       artificerParallel: effective.artificerParallel,
+      artificerSandbox: sanitizeArtificerSandboxState(effective.artificerSandbox),
       checkoutMode,
       paladinEnabled: effective.paladinEnabled,
       illusionistEnabled: effective.illusionistEnabled,
@@ -3996,6 +4142,8 @@ export async function approveSpec({
   workerModel,
   workerEffort,
   worktree,
+  sandbox,
+  sandboxImage,
   comments,
   allowOpenCheckpoints = false,
   force = false,
@@ -4019,6 +4167,7 @@ export async function approveSpec({
   }
 
   const persistedParallel = state.artificerParallel ?? null;
+  const persistedSandbox = state.artificerSandbox ?? null;
   const resolved = resolveConfig({
     guildRoot,
     repoArg: repoArg ?? repoSlug,
@@ -4050,6 +4199,16 @@ export async function approveSpec({
           ? { workerEffort: persistedParallel.workerEffort }
           : {}),
       ...(worktree !== undefined ? { worktree } : {}),
+      ...(sandbox !== undefined
+        ? { sandbox }
+        : persistedSandbox?.enabled !== undefined
+          ? { sandbox: persistedSandbox.enabled }
+          : {}),
+      ...(sandboxImage !== undefined
+        ? { sandboxImage }
+        : persistedSandbox?.image
+          ? { sandboxImage: persistedSandbox.image }
+          : {}),
       ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
     },
@@ -4082,6 +4241,8 @@ export async function approveSpec({
         "INVALID_STATE"
       );
     }
+
+    assertSandboxReadyForAdapter(effective, state.adapter, localConfig);
 
     const specPath = path.join(questDir, "spec.md");
     const baselinePath = path.join(questDir, "spec.baseline.md");
@@ -4409,6 +4570,7 @@ export async function approveSpec({
     state.baseSha = baseSha;
     state.lastCheckpointSha = baseSha;
     state.artificerParallel = { ...effective.artificerParallel };
+    state.artificerSandbox = sanitizeArtificerSandboxState(effective.artificerSandbox);
     state.checkpoint1 = {
       specSha256: specWritten.sha256,
       manualDiffPath,
@@ -4446,6 +4608,7 @@ export async function approveSpec({
       cliEffort: effective.cliEffort,
       workerModel: effective.artificerParallel?.workerModel,
       workerEffort: effective.artificerParallel?.workerEffort,
+      sandboxConfig: effective.artificerSandbox,
       secretValues,
       verbose,
       sleepFn,
@@ -4787,6 +4950,7 @@ async function handleAwaitingPrApproval({
   }
 
   // Gate 4: Checkout lease / worktree re-attach + clean tree + local branch integrity + atomic transition
+  assertSandboxReadyForAdapter(effective, state.adapter, localConfig);
   let executionRepoPath = mainRepoPath;
   let composeContext = null;
   let feedbackMarkdown = "";
@@ -5153,6 +5317,7 @@ async function handleAwaitingPrApproval({
     cliEffort: effective.cliEffort,
     workerModel: effective.artificerParallel?.workerModel,
     workerEffort: effective.artificerParallel?.workerEffort,
+    sandboxConfig: effective.artificerSandbox,
     secretValues,
     verbose,
     sleepFn,
@@ -5207,6 +5372,8 @@ export async function resumeQuest({
   maxWorkers,
   workerModel,
   workerEffort,
+  sandbox,
+  sandboxImage,
   grantRetries,
   comments,
   verbose = false,
@@ -5226,6 +5393,7 @@ export async function resumeQuest({
   const state = readState(questDir);
   const persistedParallel = state.artificerParallel ?? null;
   const adapterChanged = adapter !== undefined && adapter !== state.adapter;
+  const persistedSandbox = state.artificerSandbox ?? null;
 
   const resolved = resolveConfig({
     guildRoot,
@@ -5260,6 +5428,16 @@ export async function resumeQuest({
         ? { workerEffort }
         : persistedParallel?.workerEffort
           ? { workerEffort: persistedParallel.workerEffort }
+          : {}),
+      ...(sandbox !== undefined
+        ? { sandbox }
+        : persistedSandbox?.enabled !== undefined
+          ? { sandbox: persistedSandbox.enabled }
+          : {}),
+      ...(sandboxImage !== undefined
+        ? { sandboxImage }
+        : persistedSandbox?.image
+          ? { sandboxImage: persistedSandbox.image }
           : {}),
       ...(comments !== undefined ? { issueComments: comments } : {}),
       lenses: state.lenses,
@@ -5337,6 +5515,9 @@ export async function resumeQuest({
       !state.artificerParallel
     ) {
       state.artificerParallel = { ...effective.artificerParallel };
+    }
+    if (sandbox !== undefined || sandboxImage !== undefined || !state.artificerSandbox) {
+      state.artificerSandbox = sanitizeArtificerSandboxState(effective.artificerSandbox);
     }
     if (
       goldfishConcurrency !== undefined ||
@@ -5482,6 +5663,10 @@ export async function resumeQuest({
       }
     } else if (!ACTIVE_STATES.has(state.state)) {
       throw createCodeError(`Cannot resume quest in state "${state.state}".`, "INVALID_STATE");
+    }
+
+    if (EXECUTION_SANDBOX_STATES.has(resumeTarget)) {
+      assertSandboxReadyForAdapter(effective, state.adapter, localConfig);
     }
 
     const prevStateBeforeResume = state.state;
@@ -6067,6 +6252,7 @@ export async function resumeQuest({
       cliEffort: effective.cliEffort,
       workerModel: effective.artificerParallel?.workerModel,
       workerEffort: effective.artificerParallel?.workerEffort,
+      sandboxConfig: effective.artificerSandbox,
       secretValues,
       verbose,
       sleepFn,
@@ -6124,6 +6310,7 @@ export async function abortQuest({
   repoPath: repoPathOverride,
   onVerboseLine = null,
   signalContext = null,
+  dockerExec = null,
 }) {
   const { questDir, repoSlug } = findQuestDir(guildRoot, questId);
   const state = readState(questDir);
@@ -6190,6 +6377,11 @@ export async function abortQuest({
     let gitShaAfter = state.lastCheckpointSha || state.baseSha || null;
 
     if (checkoutMode === "worktree") {
+      await cleanupDockerContainers(questId, {
+        ...(dockerExec ? { exec: dockerExec } : {}),
+        includeStopped: true,
+      }).catch(() => {});
+
       if (mainRepoPath && fs.existsSync(mainRepoPath)) {
         await cleanupQuestWorktrees(guildRoot, mainRepoPath, questId, gitOpts, {
           excludePaths: [state.worktree?.path].filter(Boolean),
@@ -6231,16 +6423,25 @@ export async function abortQuest({
           gitOpts,
           manualKeepWorktree: effective?.worktree?.cleanupOn === "manual",
           onWarning: verboseCb,
+          dockerExec,
+          skipContainerCleanup: true,
         });
-      } else if (
-        effective?.worktree?.cleanupOn !== "manual" ||
-        effective?.worktree?.dockerCompose?.teardownOnCleanup !== false ||
-        !state.worktree?.composeProject
-      ) {
-        await releaseWorktreeLease(guildRoot, repoSlug, questId);
+      } else {
+        if (
+          effective?.worktree?.cleanupOn !== "manual" ||
+          effective?.worktree?.dockerCompose?.teardownOnCleanup !== false ||
+          !state.worktree?.composeProject
+        ) {
+          await releaseWorktreeLease(guildRoot, repoSlug, questId);
+        }
       }
     } else {
       const activeCheckout = readCheckoutLease(guildRoot, repoSlug);
+
+      await cleanupDockerContainers(questId, {
+        ...(dockerExec ? { exec: dockerExec } : {}),
+        includeStopped: true,
+      }).catch(() => {});
 
       if (mainRepoPath && fs.existsSync(mainRepoPath)) {
         await cleanupQuestWorktrees(guildRoot, mainRepoPath, questId, gitOpts);
