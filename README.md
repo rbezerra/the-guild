@@ -9,8 +9,8 @@
 * **Node.js** `>= 22.0.0`
 * **Git** `>= 2.24`
 * **GitHub CLI (`gh`)** authenticated (`gh auth status`)
-* **Docker** (when any configured Gauntlet command invokes `docker`)
-* **Antigravity CLI (`agy.exe` `v1.5.22`)** on `PATH`, `%LOCALAPPDATA%\agy\bin\agy.exe`, or configured in `guild.local.json`
+* **Docker** (when any configured Gauntlet command invokes `docker`, `worktree.dockerCompose.enabled` is true, or `artificerSandbox.enabled` is true)
+* **Antigravity CLI (`agy.exe` `v1.5.22`)** on `PATH`, `%LOCALAPPDATA%\agy\bin\agy.exe`, or configured in `guild.local.json` (plus a Linux container image containing the target adapter CLI when `artificerSandbox.enabled` is true)
 
 ## Party Roles & Engineering Mapping
 
@@ -29,8 +29,8 @@
 
 ## Configuration
 
-* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `goldfishConcurrency` (integer `1..4`, default `1` to run Goldfish lenses sequentially unless opted into bounded parallelism), `illusionistEnabled`, `paladinEnabled`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits` (including `retryLimits.illusionist`, default `3`), `timeoutsSec` (including `timeoutsSec.illusionist`, default `300`), optional `handoffHooks`, optional `worktree` (including `dockerCompose` overrides), and `gauntlet` commands without machine-local paths.
-* **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, `goldfishConcurrency` (integer `1..4` or `null`), `roleOverrides`, `artificerParallel` overrides, `worktree` overrides (global and per-repo `repos.<slug>.worktree`), adapter binary overrides, and `secretEnvVars`.
+* **Portable Repository Manifest (`repos/<repo-slug>.json`):** Defines `baseBranch`, `branchTemplate`, `defaultLenses`, `goldfishConcurrency` (integer `1..4`, default `1` to run Goldfish lenses sequentially unless opted into bounded parallelism), `illusionistEnabled`, `paladinEnabled`, `contextExcludeDirs`, `protectedPaths`, `testFilePatterns`, `retryLimits` (including `retryLimits.illusionist`, default `3`), `timeoutsSec` (including `timeoutsSec.illusionist`, default `300`), optional `handoffHooks`, optional `worktree` (including `dockerCompose` overrides), optional portable `artificerSandbox` settings (excluding host-access `mounts`/`passthroughEnv`), and `gauntlet` commands without machine-local paths.
+* **Workstation-Local Configuration (`guild.local.json`, gitignored):** Copy `guild.local.example.json` to `guild.local.json` to bind local `repoPath` values, host `gitGlobalArgs` (such as `["-c", "http.sslBackend=schannel"]` on Windows), `defaultAdapter`, `model`/`effort`, `goldfishConcurrency` (integer `1..4` or `null`), `roleOverrides`, `artificerParallel` overrides, `worktree` overrides (global and per-repo `repos.<slug>.worktree`), `artificerSandbox` overrides (global and per-repo, including workstation-only `mounts` and `passthroughEnv`), adapter binary overrides (`binaryPath` and `containerBinaryPath`), and `secretEnvVars`.
 
 ### Cost-Tiered Role Overrides, Wave Tuning & Gauntlet Timeouts
 
@@ -109,13 +109,42 @@ Multiple quests can run concurrently against the same target repository by enabl
 * **Docker Compose & Windows `.git` handling:** Sibling worktrees receive unique Compose project names (`-p`), slot-offset host ports (`portEnvVars` and generated `ports: !override` YAML requiring Docker Compose `>= 2.24.0`), isolated project-scoped volumes, optional `startupCmd`, and deterministic `docker compose down -v --remove-orphans` teardown. On Windows, linked worktree `.git` pointer files are resolved inside Linux containers via ephemeral read-only long-syntax bind mounts (`/guild-git` and `container-gitfile`) without mutating the host `.git` file.
 * **Safe disk pruning (`guild gc`):** Prunes terminal quests (`COMPLETED`, `ABORTED`, `FAILED`) beyond `--keep-last` (default `10`) and `--max-age` (default `30` days), old rollback archives (`--archive-max-age`, default `7` days) and logs (`--logs-max-age`, default `14` days) inside retained terminal quests, orphaned `.runtime/` worktrees/Compose override directories, and empty `issue-<N>/` folders while strictly protecting non-terminal, live-locked, active-leased, and corrupt-state quests. Always preview with `guild gc --dry-run`.
 
+### Containerized Artificer Sandboxing (`artificerSandbox`)
+
+`workspace_write` Artificer turns (single-Artificer, surgical fixes, continuation mode, and bounded parallel wave workers) can run inside ephemeral Linux Docker containers (`docker run --rm --init`) for kernel-enforced host-filesystem isolation and `.git/` tamper immunity while `read_only` roles (`sage`, `goldfish`, `illusionist`, `paladin`, `bard`, and the wave planner) continue running on the host:
+
+```json
+"artificerSandbox": {
+  "enabled": true,
+  "image": "my-org/guild-artificer-agy:latest",
+  "containerRepoPath": "/workspace",
+  "containerPromptDir": "/guild-prompt",
+  "user": "auto",
+  "pidsLimit": 256,
+  "dropCapabilities": true,
+  "readOnlyRootfs": false,
+  "disableAdapterInnerSandbox": false,
+  "env": {},
+  "passthroughEnv": [],
+  "mounts": [
+    { "source": "/path/to/host/auth-dir", "target": "/tmp/.agy-auth", "readonly": true }
+  ]
+}
+```
+
+* **Prerequisites & image contract:** Requires a running Docker daemon (Docker Desktop/WSL2 on Windows, Docker Desktop on macOS, or Docker Engine on Linux) and a user-supplied Linux image containing the target coding-agent CLI (e.g., `agy` on `PATH` inside the image, or overridden via `adapters.<name>.containerBinaryPath` in `guild.local.json`). Verify readiness with `guild doctor --repo <slug> --sandbox [--sandbox-image <image>]`.
+* **Filesystem & `.git/` isolation:** Mounts **only** the active target working tree (`repoPath` or worker `worktreePath`) at `containerRepoPath` (default `/workspace`) and read-only prompt/reference/schema files at `containerPromptDir` (default `/guild-prompt`). Shadows `<containerRepoPath>/.git` read-only using persistent empty mask assets in `.runtime/` (`empty-git-mask-dir` for standard checkouts, 0-byte `empty-git-mask-file` for linked `git worktree` checkouts), failing closed if `.git` is a symlink or mask assets are tampered with.
+* **Security split (`repos/<slug>.json` vs. `guild.local.json`):** Portable manifests may configure `enabled`, `image`, `containerRepoPath`, `containerPromptDir`, `network`, `user`, `cpus`, `memory`, `pidsLimit`, `readOnlyRootfs`, `dropCapabilities`, `disableAdapterInnerSandbox`, and static `env`, but **cannot** declare host `mounts` or `passthroughEnv` (rejected with `SCHEMA_VIOLATION`). Workstation auth/credential `mounts` and API-key `passthroughEnv` are allowed solely in trusted `guild.local.json` (global or per-repo).
+* **Environment, `HOME=/tmp`, & auth mounts:** Forwarded secrets and `passthroughEnv` vars are passed as `-e KEY` (never in Docker `argv`) and automatically registered for streaming secret redaction; Linux Git/GH/SSH neutralizers (`GIT_SSH_COMMAND=false`, `GIT_CONFIG_GLOBAL=/dev/null`, `XDG_CONFIG_HOME=/guild-empty/xdg`, etc.) are appended last. On Linux hosts, `user: "auto"` maps `--user <uid>:<gid>` and injects `HOME=/tmp` (unless `env.HOME` is explicitly set) so numeric UIDs absent from container `/etc/passwd` stay writable; because `XDG_CONFIG_HOME` is neutralized, mount workstation auth directories into `$HOME`-relative or CLI-specific paths alongside matching `env` settings. On Windows/macOS Docker Desktop, `user: "auto"` omits `--user`.
+* **Hardening & cleanup:** Applies `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, and `--pids-limit 256` by default, labels every container with `guild.quest=<questId>`, `guild.role=artificer`, and `guild.sandbox=artificer`, and force-removes containers immediately on timeout, `AbortSignal`, `SIGINT`/`SIGTERM`, or `guild quest abort` (always before removing ephemeral worktrees). Toggle per-command with `--sandbox` / `--no-sandbox` and `--sandbox-image <image>`.
+
 ## CLI Subcommands
 
-* `guild doctor [--repo <path-or-name> | --config <path>] [--no-anim] [--verbose]`
-* `guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--goldfish-concurrency <N>] [--branch <name>] [--with-illusionist] [--with-paladin] [--worktree | --no-worktree] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]`
+* `guild doctor [--repo <path-or-name> | --config <path>] [--sandbox | --no-sandbox] [--sandbox-image <image>] [--no-anim] [--verbose]`
+* `guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--goldfish-concurrency <N>] [--branch <name>] [--with-illusionist] [--with-paladin] [--worktree | --no-worktree] [--sandbox | --no-sandbox] [--sandbox-image <image>] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]`
 * `guild quest revise <quest-id> [--re-audit] [--goldfish-concurrency <N>] [--no-comments] [--no-anim] [--verbose]`
-* `guild quest approve <quest-id> [--with-paladin] [--worktree | --no-worktree] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]`
-* `guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--goldfish-concurrency <N>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]`
+* `guild quest approve <quest-id> [--with-paladin] [--worktree | --no-worktree] [--sandbox | --no-sandbox] [--sandbox-image <image>] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]`
+* `guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--goldfish-concurrency <N>] [--sandbox | --no-sandbox] [--sandbox-image <image>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]`
 * `guild quest status [<quest-id>]`
 * `guild quest abort <quest-id> [--to-base]`
 * `guild gc [--repo <slug>] [--dry-run] [--keep-last <N>] [--max-age <days>] [--logs-max-age <days>] [--archive-max-age <days>] [--no-worktrees] [--json]`

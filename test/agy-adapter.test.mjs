@@ -863,3 +863,79 @@ test("mock adapter normalizes ok default usage, omits usage on non-ok steps by d
     resetMockScenario();
   }
 });
+
+test("adapter container sandbox capability, POSIX --add-dir, containerBinaryPath resolution, and disableInnerSandbox", async () => {
+  const agy = createAgyAdapter({
+    adapters: {
+      agy: {
+        binaryPath: "C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe",
+        containerBinaryPath: "/opt/bin/agy-linux",
+      },
+    },
+  });
+  const mock = getAdapter("mock");
+
+  assert.equal(agy.supportsContainerSandbox, true);
+  assert.equal(mock.supportsContainerSandbox, false);
+
+  const captured = [];
+  const okExec = async (req) => {
+    captured.push(req);
+    return {
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 50,
+      stdoutText: fixtures.successText.stdout,
+      stderrText: "",
+    };
+  };
+
+  // 1. Sandboxed run uses containerBinaryPath (never Windows host binaryPath) and POSIX --add-dir
+  const res1 = await agy.run({
+    role: "artificer",
+    promptFile: "/guild-prompt/prompt-artificer-1.md",
+    cwd: "/workspace",
+    permissionMode: "workspace_write",
+    sandboxed: true,
+    timeoutMs: 60_000,
+    exec: okExec,
+  });
+  assert.equal(res1.status, "ok");
+  assert.equal(captured[0].command, "/opt/bin/agy-linux");
+  assert.equal(captured[0].args[0], "--add-dir");
+  assert.equal(captured[0].args[1], "/guild-prompt");
+  assert.ok(captured[0].args.includes("--sandbox"));
+  assert.ok(captured[0].args.includes("--disable-slash-commands"));
+
+  // 2. request.containerBinaryPath overrides localConfig, and disableInnerSandbox omits --sandbox
+  await agy.run({
+    role: "artificer",
+    promptFile: "/guild-prompt/prompt-artificer-2.md",
+    cwd: "/workspace",
+    permissionMode: "workspace_write",
+    sandboxed: true,
+    containerBinaryPath: "/usr/bin/agy-custom",
+    disableInnerSandbox: true,
+    timeoutMs: 60_000,
+    exec: okExec,
+  });
+  assert.equal(captured[1].command, "/usr/bin/agy-custom");
+  assert.equal(captured[1].args.includes("--sandbox"), false);
+  assert.ok(captured[1].args.includes("--mode") && captured[1].args.includes("accept-edits"));
+  assert.ok(captured[1].args.includes("--disable-slash-commands"));
+
+  // 3. Without containerBinaryPath configured, sandboxed run defaults to "agy" (never Windows host binaryPath)
+  const agyHostOnly = createAgyAdapter({
+    adapters: { agy: { binaryPath: "C:\\Windows\\agy.exe" } },
+  });
+  await agyHostOnly.run({
+    role: "artificer",
+    promptFile: "/guild-prompt/prompt-artificer-3.md",
+    cwd: "/workspace",
+    permissionMode: "workspace_write",
+    sandboxed: true,
+    timeoutMs: 60_000,
+    exec: okExec,
+  });
+  assert.equal(captured[2].command, "agy");
+});

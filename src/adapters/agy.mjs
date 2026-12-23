@@ -404,7 +404,21 @@ export function createAgyAdapter(localConfig = {}) {
     return null;
   }
 
-  function resolveBinaryForRun() {
+  function resolveBinaryForRun(request) {
+    if (request?.sandboxed === true) {
+      const fromRequest =
+        typeof request.containerBinaryPath === "string" && request.containerBinaryPath.trim().length > 0
+          ? request.containerBinaryPath.trim()
+          : null;
+      if (fromRequest) {
+        return fromRequest;
+      }
+      const fromLocal = localConfig?.adapters?.agy?.containerBinaryPath;
+      if (typeof fromLocal === "string" && fromLocal.trim().length > 0) {
+        return fromLocal.trim();
+      }
+      return "agy";
+    }
     const configured = configuredBinaryPath();
     if (configured) {
       return configured;
@@ -417,6 +431,7 @@ export function createAgyAdapter(localConfig = {}) {
 
   return {
     name: "agy",
+    supportsContainerSandbox: true,
 
     requiredEnvVars() {
       return { passthrough: ["AGY_ACCOUNT"], secret: [] };
@@ -531,9 +546,12 @@ export function createAgyAdapter(localConfig = {}) {
       }
 
       const printTimeoutSec = Math.max(10, Math.floor((Number(timeoutMs) || 60_000) / 1000) - 10);
+      const promptDir = promptFile.startsWith("/")
+        ? path.posix.dirname(promptFile)
+        : path.dirname(promptFile);
       const args = [
         "--add-dir",
-        path.dirname(promptFile),
+        promptDir,
         `--print=Follow every instruction in the file: ${promptFile}`,
         "--output-format",
         "json",
@@ -545,7 +563,11 @@ export function createAgyAdapter(localConfig = {}) {
         // Keep slash commands enabled in plan mode so --mode plan remains effective.
         args.push("--mode", "plan", "--sandbox");
       } else {
-        args.push("--mode", "accept-edits", "--sandbox", "--disable-slash-commands");
+        args.push("--mode", "accept-edits");
+        if (request.disableInnerSandbox !== true) {
+          args.push("--sandbox");
+        }
+        args.push("--disable-slash-commands");
       }
 
       if (typeof outputSchemaPath === "string" && outputSchemaPath.length > 0) {
@@ -558,7 +580,7 @@ export function createAgyAdapter(localConfig = {}) {
         args.push("--effort", effort.trim());
       }
 
-      const binaryPath = resolveBinaryForRun();
+      const binaryPath = resolveBinaryForRun(request);
       const startedAt = Date.now();
       let execResult;
       try {

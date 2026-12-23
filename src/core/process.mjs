@@ -37,7 +37,7 @@ const ALLOWED_TLS_VARS = [
   "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
 ];
 
-function lookupEnv(env, name) {
+export function lookupEnv(env, name) {
   if (!env || typeof env !== "object") {
     return undefined;
   }
@@ -144,6 +144,12 @@ function resolveCommand(command, env) {
   return command;
 }
 
+function createProcessError(message, code) {
+  const err = /** @type {Error & { code?: string }} */ (new Error(message));
+  err.code = code;
+  return err;
+}
+
 /**
  * Ensures gitignored runtime isolation directories and empty gitconfig file exist under `<guildRoot>/.runtime/`.
  */
@@ -156,6 +162,8 @@ export function ensureRuntimeDirs(guildRoot) {
   const emptyGitConfigDir = path.join(runtimeRoot, "empty-gitconfig-dir");
   const emptyHooksDir = path.join(runtimeRoot, "empty-hooks");
   const emptyGitConfigFile = path.join(runtimeRoot, "empty-gitconfig");
+  const emptyGitMaskDir = path.join(runtimeRoot, "empty-git-mask-dir");
+  const emptyGitMaskFile = path.join(runtimeRoot, "empty-git-mask-file");
   const worktreesRoot = path.join(runtimeRoot, "wt");
   const questWorktreesRoot = path.join(runtimeRoot, "quest-wt");
   const composeRoot = path.join(runtimeRoot, "compose");
@@ -166,6 +174,55 @@ export function ensureRuntimeDirs(guildRoot) {
   fs.mkdirSync(worktreesRoot, { recursive: true });
   fs.mkdirSync(questWorktreesRoot, { recursive: true });
   fs.mkdirSync(composeRoot, { recursive: true });
+
+  // Provision and verify persistent empty directory mask for standard .git dirs.
+  // Never delete and recreate an existing directory to avoid invalidating active bind mounts.
+  let maskDirStat;
+  try {
+    maskDirStat = fs.lstatSync(emptyGitMaskDir);
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
+    }
+    fs.mkdirSync(emptyGitMaskDir, { recursive: true });
+    maskDirStat = fs.lstatSync(emptyGitMaskDir);
+  }
+  if (maskDirStat.isSymbolicLink() || !maskDirStat.isDirectory()) {
+    throw createProcessError(
+      `Invalid sandbox mask asset "${emptyGitMaskDir}": must be an empty real directory (not a symlink or file).`,
+      "SANDBOX_INVALID_MASK_ASSET"
+    );
+  }
+  if (fs.readdirSync(emptyGitMaskDir).length > 0) {
+    throw createProcessError(
+      `Invalid sandbox mask asset "${emptyGitMaskDir}": directory must be empty.`,
+      "SANDBOX_INVALID_MASK_ASSET"
+    );
+  }
+
+  // Provision and verify persistent 0-byte regular file mask for linked git worktree .git pointer files.
+  let maskFileStat;
+  try {
+    maskFileStat = fs.lstatSync(emptyGitMaskFile);
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
+    }
+    try {
+      fs.writeFileSync(emptyGitMaskFile, "", { flag: "wx", encoding: "utf8" });
+    } catch (writeErr) {
+      if (writeErr?.code !== "EEXIST") {
+        throw writeErr;
+      }
+    }
+    maskFileStat = fs.lstatSync(emptyGitMaskFile);
+  }
+  if (maskFileStat.isSymbolicLink() || !maskFileStat.isFile() || maskFileStat.size !== 0) {
+    throw createProcessError(
+      `Invalid sandbox mask asset "${emptyGitMaskFile}": must be a 0-byte regular file (not a symlink, directory, or non-empty file).`,
+      "SANDBOX_INVALID_MASK_ASSET"
+    );
+  }
 
   let needsCreateOrTruncate = true;
   try {
@@ -185,6 +242,8 @@ export function ensureRuntimeDirs(guildRoot) {
     emptyGitConfigDir,
     emptyGitConfigFile,
     emptyHooksDir,
+    emptyGitMaskDir,
+    emptyGitMaskFile,
     worktreesRoot,
     questWorktreesRoot,
     composeRoot,
@@ -609,7 +668,10 @@ export function createAdapterExec({
 /**
  * Best-effort cleanup of Docker containers labeled `guild.quest=<questId>`.
  */
-export async function cleanupDockerContainers(questId, { exec = null } = {}) {
+export async function cleanupDockerContainers(
+  questId,
+  { exec = null, includeStopped = false } = {}
+) {
   if (!questId || typeof questId !== "string") {
     return { removed: [] };
   }
@@ -624,11 +686,12 @@ export async function cleanupDockerContainers(questId, { exec = null } = {}) {
             env: process.env,
           });
 
+  const psFlag = includeStopped ? "-aq" : "-q";
   let psResult;
   try {
     psResult = await runner({
       command: "docker",
-      args: ["ps", "-q", "--filter", `label=guild.quest=${questId}`],
+      args: ["ps", psFlag, "--filter", `label=guild.quest=${questId}`],
       timeoutMs: 10000,
     });
   } catch {
@@ -668,6 +731,48 @@ export async function cleanupDockerContainers(questId, { exec = null } = {}) {
     return { removed: confirmed.length > 0 ? confirmed : ids };
   } catch {
     return { removed: [] };
+  }
+}
+
+/**
+ * Best-effort force removal of a single named or ID-referenced Docker container (`docker rm -f <name>`).
+ * Never throws when the container is already removed or the Docker daemon is unavailable.
+ */
+export async function removeDockerContainer(
+  containerName,
+  { exec = null, env = process.env, timeoutMs = 10000 } = {}
+) {
+  if (typeof containerName !== "string" || containerName.trim().length === 0) {
+    return { removed: false, detail: "Missing containerName" };
+  }
+  const trimmed = containerName.trim();
+  const runner =
+    typeof exec === "function"
+      ? exec
+      : (opts) =>
+          spawnProcess({
+            ...opts,
+            cwd: process.cwd(),
+            env,
+          });
+
+  try {
+    const res = await runner({
+      command: "docker",
+      args: ["rm", "-f", trimmed],
+      env,
+      timeoutMs,
+    });
+    const removed = Boolean(res && !res.timedOut && res.exitCode === 0);
+    const detail = removed
+      ? (res.stdoutText || trimmed).trim()
+      : (res?.stderrText || res?.stdoutText || `exit ${res?.exitCode ?? "null"}`).trim();
+    return { removed, detail };
+  } catch (err) {
+    return {
+      removed: false,
+      detail: err?.message || String(err),
+    };
   }
 }
 

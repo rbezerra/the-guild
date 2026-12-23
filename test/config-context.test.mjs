@@ -6,12 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parseGuildCliArgs } from "../bin/guild.mjs";
 import {
+  assertSandboxImageConfigured,
   canonicalizePath,
   resolveBranchName,
   resolveConfig,
   slugifyTitle,
 } from "../src/config/manifest.mjs";
+import { parseSandboxCliFlags } from "../src/core/sandbox.mjs";
 import {
   DEFAULT_EXCLUDED_TREE_DIRS,
   MAX_CONTEXT_PACK_BYTES,
@@ -956,6 +959,164 @@ describe("config/manifest worktree precedence and rootDir containment", () => {
           /Invalid --goldfish-concurrency override/
         );
       }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("merges artificerSandbox precedence (CLI > localRepo > localGlobal > manifest > defaults), defers SANDBOX_IMAGE_REQUIRED by default, and parses CLI flags", () => {
+    const tmpRoot = makeTempDir("guild-sbx-cfg-");
+    try {
+      const guildRoot = path.join(tmpRoot, "the-guild");
+      const reposDir = path.join(guildRoot, "repos");
+      const targetRepo = path.join(tmpRoot, "target-repo");
+      fs.mkdirSync(reposDir, { recursive: true });
+      fs.mkdirSync(targetRepo, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(reposDir, "demo.json"),
+        JSON.stringify(
+          makeValidManifest({
+            name: "demo",
+            artificerSandbox: {
+              enabled: true,
+              image: "manifest/img:1",
+              env: { FROM_MANIFEST: "1", SHARED: "manifest" },
+            },
+          }),
+          null,
+          2
+        ),
+        "utf8"
+      );
+
+      fs.writeFileSync(
+        path.join(guildRoot, "guild.local.json"),
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            artificerSandbox: {
+              enabled: false,
+              image: null,
+              env: { FROM_GLOBAL: "2", SHARED: "global" },
+              passthroughEnv: ["GLOBAL_KEY"],
+              mounts: [{ source: "global-auth", target: "/global-auth" }],
+            },
+            repos: {
+              demo: {
+                repoPath: targetRepo,
+                artificerSandbox: {
+                  enabled: true,
+                  image: "repo/img:2",
+                  env: { SHARED: "repo" },
+                  passthroughEnv: ["REPO_KEY", "GLOBAL_KEY"],
+                  mounts: [{ source: "repo-auth", target: "/repo-auth", readonly: false }],
+                },
+              },
+            },
+          },
+          null,
+          2
+        ),
+        "utf8"
+      );
+
+      const res1 = resolveConfig({ guildRoot, repoArg: "demo" });
+      assert.equal(res1.effective.artificerSandbox.enabled, true);
+      assert.equal(res1.effective.artificerSandbox.image, "repo/img:2");
+      assert.deepEqual(res1.effective.artificerSandbox.env, {
+        FROM_MANIFEST: "1",
+        FROM_GLOBAL: "2",
+        SHARED: "repo",
+      });
+      assert.deepEqual(res1.effective.artificerSandbox.passthroughEnv, ["GLOBAL_KEY", "REPO_KEY"]);
+      assert.deepEqual(res1.effective.artificerSandbox.mounts, [
+        {
+          source: path.resolve(guildRoot, "repo-auth"),
+          target: "/repo-auth",
+          readonly: false,
+        },
+      ]);
+
+      // CLI overrides beat localRepo
+      const resCli = resolveConfig({
+        guildRoot,
+        repoArg: "demo",
+        cliOverrides: { sandbox: false, sandboxImage: "cli/img:3" },
+      });
+      assert.equal(resCli.effective.artificerSandbox.enabled, false);
+      assert.equal(resCli.effective.artificerSandbox.image, "cli/img:3");
+
+      // Enabled without image does NOT throw in resolveConfig by default, but fails assertSandboxImageConfigured & requireSandboxImage: true
+      fs.writeFileSync(
+        path.join(reposDir, "demo.json"),
+        JSON.stringify(
+          makeValidManifest({
+            name: "demo",
+            artificerSandbox: { enabled: true, image: null },
+          }),
+          null,
+          2
+        ),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(guildRoot, "guild.local.json"),
+        JSON.stringify(
+          { schemaVersion: 1, repos: { demo: { repoPath: targetRepo } } },
+          null,
+          2
+        ),
+        "utf8"
+      );
+
+      const noImgDefault = resolveConfig({ guildRoot, repoArg: "demo" });
+      assert.equal(noImgDefault.effective.artificerSandbox.enabled, true);
+      assert.equal(noImgDefault.effective.artificerSandbox.image, null);
+      assert.throws(
+        () => assertSandboxImageConfigured(noImgDefault.effective.artificerSandbox),
+        (err) => err?.code === "SANDBOX_IMAGE_REQUIRED"
+      );
+      assert.throws(
+        () => resolveConfig({ guildRoot, repoArg: "demo", requireSandboxImage: true }),
+        (err) => err?.code === "SANDBOX_IMAGE_REQUIRED"
+      );
+
+      // Post-merge mount/path collision throws SCHEMA_VIOLATION
+      fs.writeFileSync(
+        path.join(guildRoot, "guild.local.json"),
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            artificerSandbox: {
+              mounts: [{ source: "auth", target: "/workspace/nested" }],
+            },
+            repos: { demo: { repoPath: targetRepo } },
+          },
+          null,
+          2
+        ),
+        "utf8"
+      );
+      assert.throws(
+        () => resolveConfig({ guildRoot, repoArg: "demo" }),
+        (err) => err?.code === "SCHEMA_VIOLATION"
+      );
+
+      // CLI arg parsing for --sandbox, --no-sandbox, --sandbox-image
+      const parsedOn = parseGuildCliArgs(["quest", "approve", "q1", "--sandbox", "--sandbox-image", "my/img:1"]);
+      assert.equal(parsedOn.values.sandbox, true);
+      assert.equal(parsedOn.values["sandbox-image"], "my/img:1");
+      const parsedOff = parseGuildCliArgs(["doctor", "--no-sandbox"]);
+      assert.equal(parsedOff.values["no-sandbox"], true);
+
+      let errMsg = "";
+      const badCombo = parseSandboxCliFlags(
+        { sandbox: true, "no-sandbox": true },
+        { write: (s) => { errMsg += s; } }
+      );
+      assert.equal(badCombo.ok, false);
+      assert.match(errMsg, /Cannot pass both/);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
