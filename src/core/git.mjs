@@ -491,7 +491,18 @@ export async function pushBranch(repoPath, branchName, expectedSquashedSha, opts
  * and (when `opts.preIgnoredSet` is provided) no newly created ignored files.
  */
 export async function assertUnchangedRepo(repoPath, expectedHeadSha, opts = {}) {
-  const headSha = await getHeadSha(repoPath, opts);
+  const checkIgnored = opts?.preIgnoredSet instanceof Set;
+  const statusArgs = checkIgnored
+    ? ["status", "--porcelain", "-uall", "--ignored"]
+    : ["status", "--porcelain"];
+
+  const [headSha, statusResult] = await Promise.all([
+    getHeadSha(repoPath, opts),
+    runGit(repoPath, statusArgs, opts, {
+      extraGlobalArgs: ["--no-optional-locks", "-c", "core.quotepath=false"],
+    }),
+  ]);
+
   if (headSha !== expectedHeadSha) {
     throw createGitError(
       `Read-only repository check failed: expected HEAD ${expectedHeadSha}, got ${headSha}.`,
@@ -500,15 +511,12 @@ export async function assertUnchangedRepo(repoPath, expectedHeadSha, opts = {}) 
     );
   }
 
-  const statusResult = await runGit(
-    repoPath,
-    ["status", "--porcelain"],
-    opts,
-    { extraGlobalArgs: ["--no-optional-locks", "-c", "core.quotepath=false"] }
-  );
   const entries = parsePorcelainStatus(statusResult.stdoutText);
-  if (entries.length > 0) {
-    const files = entries.map((e) => e.path);
+  const mutatedEntries = checkIgnored
+    ? entries.filter((e) => e.status !== "!!")
+    : entries;
+  if (mutatedEntries.length > 0) {
+    const files = mutatedEntries.map((e) => e.path);
     throw createGitError(
       `Read-only repository check failed: working tree mutated (${files.join(", ")}).`,
       "REPO_MUTATION_VIOLATION",
@@ -516,8 +524,13 @@ export async function assertUnchangedRepo(repoPath, expectedHeadSha, opts = {}) 
     );
   }
 
-  if (opts?.preIgnoredSet instanceof Set) {
-    const postIgnoredSet = await snapshotIgnoredFiles(repoPath, opts);
+  if (checkIgnored) {
+    const postIgnoredSet = new Set();
+    for (const entry of entries) {
+      if (entry.status === "!!") {
+        postIgnoredSet.add(entry.path);
+      }
+    }
     const newIgnored = [...postIgnoredSet]
       .filter((p) => !isPreIgnored(p, opts.preIgnoredSet))
       .sort();

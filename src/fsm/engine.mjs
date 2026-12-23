@@ -1178,6 +1178,7 @@ export function createRateLimitedRunner({
       cliEffort: effectiveCliEffort,
       workerModel,
       workerEffort,
+      activeAdapter: resolvedAdapter,
     });
 
     const wantsSandbox =
@@ -3497,6 +3498,9 @@ export async function startQuest({
     cliOverrides,
   });
 
+  // Fail fast on unknown adapter before acquiring locks, calling GitHub, or creating a quest store.
+  getAdapter(effective.adapter, localConfig);
+
   if (!repoPath || !fs.existsSync(repoPath)) {
     throw createCodeError(
       `Target repository path not found for "${repoSlug}": ${String(repoPath)}`,
@@ -5388,6 +5392,7 @@ export async function resumeQuest({
   const { questDir, repoSlug } = findQuestDir(guildRoot, questId);
   const state = readState(questDir);
   const persistedParallel = state.artificerParallel ?? null;
+  const adapterChanged = adapter !== undefined && adapter !== state.adapter;
   const persistedSandbox = state.artificerSandbox ?? null;
 
   const resolved = resolveConfig({
@@ -5396,7 +5401,11 @@ export async function resumeQuest({
     configArg,
     cliOverrides: {
       adapter: adapter !== undefined ? adapter : state.adapter,
-      ...(model !== undefined ? { model } : state.cliModel ? { model: state.cliModel } : {}),
+      ...(model !== undefined
+        ? { model }
+        : !adapterChanged && state.cliModel
+          ? { model: state.cliModel }
+          : {}),
       ...(effort !== undefined ? { effort } : state.cliEffort ? { effort: state.cliEffort } : {}),
       withPaladin: state.paladinEnabled,
       withIllusionist: Boolean(state.illusionistEnabled),
@@ -5412,7 +5421,7 @@ export async function resumeQuest({
           : {}),
       ...(workerModel !== undefined
         ? { workerModel }
-        : persistedParallel?.workerModel
+        : !adapterChanged && persistedParallel?.workerModel
           ? { workerModel: persistedParallel.workerModel }
           : {}),
       ...(workerEffort !== undefined
@@ -5441,6 +5450,10 @@ export async function resumeQuest({
   });
   const mainRepoPath = repoPathOverride ?? resolved.repoPath;
   const { manifest, localConfig, effective } = resolved;
+
+  // Validate adapter fail-fast before acquiring lock or mutating persisted quest state.
+  getAdapter(effective.adapter, localConfig);
+
   const checkoutMode = state.checkoutMode === "worktree" ? "worktree" : "in_place";
 
   const procLock = await acquireQuestLock(
@@ -5473,7 +5486,19 @@ export async function resumeQuest({
     const commentsEnabled = !offline && effective.issueComments !== false;
     const { persistState, recordEvent } = makePersister(questDir, secretValues, signalContext);
 
-    if (adapter !== undefined) state.adapter = effective.adapter;
+    if (adapterChanged) {
+      state.adapter = effective.adapter;
+      state.model = effective.model;
+      state.cliModel = model !== undefined ? effective.cliModel : null;
+      if (state.artificerParallel) {
+        state.artificerParallel = {
+          ...state.artificerParallel,
+          workerModel: workerModel !== undefined ? effective.artificerParallel.workerModel : null,
+        };
+      }
+    } else if (adapter !== undefined) {
+      state.adapter = effective.adapter;
+    }
     if (model !== undefined) {
       state.model = effective.model;
       state.cliModel = effective.cliModel;

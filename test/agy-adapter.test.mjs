@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { getAdapter } from "../src/adapters/index.mjs";
+import { SUPPORTED_ADAPTERS, getAdapter } from "../src/adapters/index.mjs";
 import {
   classifyAgyFailure,
   createAgyAdapter,
@@ -41,20 +41,20 @@ function runGit(cwd, args) {
   return res.stdout.trim();
 }
 
-test("getAdapter resolves agy and mock adapters and rejects unknown names", () => {
-  const agy = getAdapter("agy", { adapters: { agy: { binaryPath: "/opt/bin/agy" } } });
-  assert.equal(agy.name, "agy");
-  assert.equal(typeof agy.probe, "function");
-  assert.equal(typeof agy.requiredEnvVars, "function");
-  assert.equal(typeof agy.run, "function");
+test("getAdapter resolves all supported adapters and rejects unknown names", () => {
+  assert.deepEqual(SUPPORTED_ADAPTERS, ["agy", "claude", "codex", "gemini", "mock"]);
 
-  const mock = getAdapter("mock");
-  assert.equal(mock.name, "mock");
-  assert.equal(typeof mock.probe, "function");
-  assert.equal(typeof mock.requiredEnvVars, "function");
-  assert.equal(typeof mock.run, "function");
+  for (const name of SUPPORTED_ADAPTERS) {
+    const adapter = getAdapter(name, {
+      adapters: { [name]: { binaryPath: `/opt/bin/${name}` } },
+    });
+    assert.equal(adapter.name, name);
+    assert.equal(typeof adapter.probe, "function");
+    assert.equal(typeof adapter.requiredEnvVars, "function");
+    assert.equal(typeof adapter.run, "function");
+  }
 
-  assert.throws(() => getAdapter("claude"), /Unknown adapter "claude"/);
+  assert.throws(() => getAdapter("unknown-cli"), /Unknown adapter "unknown-cli"/);
   assert.throws(() => getAdapter(""), /non-empty string/);
 });
 

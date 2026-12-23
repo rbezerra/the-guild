@@ -37,6 +37,18 @@
     "agy": {
       "binaryPath": null,
       "containerBinaryPath": null
+    },
+    "claude": {
+      "binaryPath": null,
+      "containerBinaryPath": null
+    },
+    "codex": {
+      "binaryPath": null,
+      "containerBinaryPath": null
+    },
+    "gemini": {
+      "binaryPath": null,
+      "containerBinaryPath": null
     }
   },
   "repos": {

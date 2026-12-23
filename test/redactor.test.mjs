@@ -47,6 +47,8 @@ test("redact scrubs GitHub, tightened sk-, AIza, Bearer, postgres URLs, and PEM 
     "openai: sk-proj-AbCdEf0123456789_xyz",
     "not-secret: disk-partition-manager-tool and task-implementation-plan",
     "google: AIzaSyD_0123456789abcdefGhIj",
+    "google-oauth: ya29.a0AfB_byCdefghijklmnop0123456789",
+    "google-oauth-short: ya29.short",
     "auth: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
     "prose: Bearer ok and bearer authentication should stay",
     "db1: postgres://appuser:s3cr3tPass!@db.internal:5432/prod_db",
@@ -69,6 +71,9 @@ test("redact scrubs GitHub, tightened sk-, AIza, Bearer, postgres URLs, and PEM 
   assert.ok(out.includes("disk-partition-manager-tool"));
   assert.ok(out.includes("task-implementation-plan"));
   assert.ok(!out.includes("AIzaSyD_"));
+  assert.ok(!out.includes("ya29.a0AfB_byCdefghijklmnop0123456789"));
+  assert.ok(out.includes("google-oauth: [REDACTED]"));
+  assert.ok(out.includes("google-oauth-short: ya29.short"));
   assert.ok(!out.includes("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
   assert.ok(out.includes("Bearer [REDACTED]"));
   assert.ok(out.includes("bearer authentication should stay"));

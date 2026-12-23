@@ -4,6 +4,16 @@
  * for The Guild control plane.
  */
 
+export const SUPPORTED_ADAPTERS = Object.freeze([
+  "agy",
+  "claude",
+  "codex",
+  "gemini",
+  "mock",
+]);
+
+const SUPPORTED_ADAPTER_SET = new Set(SUPPORTED_ADAPTERS);
+
 export const DEFAULT_PROTECTED_PATHS = Object.freeze([
   ".github/workflows/**",
   "docker-compose*.yml",
@@ -1798,6 +1808,11 @@ export function validateLocalConfig(obj, { fromFile = true } = {}) {
   if (obj.defaultAdapter !== undefined) {
     if (!isNonEmptyString(obj.defaultAdapter)) {
       errors.push({ path: "$.defaultAdapter", message: "must be a non-empty string" });
+    } else if (!SUPPORTED_ADAPTER_SET.has(obj.defaultAdapter)) {
+      errors.push({
+        path: "$.defaultAdapter",
+        message: `must be one of: ${SUPPORTED_ADAPTERS.join(", ")}`,
+      });
     } else {
       defaultAdapter = obj.defaultAdapter;
     }

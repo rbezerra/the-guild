@@ -117,6 +117,7 @@ export async function runBard({
   state,
   manifest = null,
   lang = "pt-BR",
+  adapterName = null,
   invokeAdapter,
   secretValues = [],
   recordEvent = null,
@@ -149,6 +150,7 @@ export async function runBard({
   const emitEvent = typeof recordEvent === "function"
     ? async (event) => recordEvent(event)
     : null;
+  const recordedAdapter = adapterName ?? state.adapter ?? null;
 
   const startMs = Date.now();
   const stepId = `bard-${lang}`;
@@ -229,7 +231,7 @@ export async function runBard({
         toState: state.state,
         stage: state.state,
         actor: "bard",
-        adapter: state.adapter ?? null,
+        adapter: recordedAdapter,
         step: stepId,
         lang,
         status: "crash",
@@ -275,7 +277,7 @@ export async function runBard({
         toState: state.state,
         stage: state.state,
         actor: "bard",
-        adapter: state.adapter ?? null,
+        adapter: recordedAdapter,
         step: stepId,
         lang,
         status,
@@ -319,7 +321,7 @@ export async function runBard({
         toState: state.state,
         stage: state.state,
         actor: "bard",
-        adapter: state.adapter ?? null,
+        adapter: recordedAdapter,
         step: stepId,
         lang,
         status: "invalid_markdown",
@@ -362,7 +364,7 @@ export async function runBard({
       fromState: state.state,
       toState: state.state,
       actor: "bard",
-      adapter: state.adapter ?? null,
+      adapter: recordedAdapter,
       step: stepId,
       lang,
       status: "ok",
