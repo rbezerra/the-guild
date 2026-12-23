@@ -457,6 +457,7 @@ describe("observer/reader: redaction defense-in-depth, retry limits, and path-ja
     writeArtifact(questDir, "drafts/article-en.md", "# Article EN\nContent\n");
     writeArtifact(questDir, "drafts/article-pt-BR.md", "# Artigo PT\nConteúdo\n");
     writeArtifact(questDir, "logs/run.log", "line 1\nline 2\n");
+    writeArtifact(questDir, "logs/NOTES.MD", "# Uppercase Markdown\nFormatted log notes\n");
 
     // Create forbidden files on disk to verify 403
     const abortedEnvDir = path.join(questDir, "artifacts", "aborted-IMPLEMENTING-1", "files");
@@ -484,10 +485,19 @@ describe("observer/reader: redaction defense-in-depth, retry limits, and path-ja
       "artifacts/artificer-attempt-1.md",
       "drafts/article-en.md",
       "logs/run.log",
+      "logs/NOTES.MD",
     ]) {
       const res = readQuestArtifactPreview(questDir, allowed);
       assert.equal(res.ok, true, `Expected ${allowed} to be allowed`);
     }
+
+    assert.equal(readQuestArtifactPreview(questDir, "spec.md").contentType, "text/markdown; charset=utf-8");
+    assert.equal(readQuestArtifactPreview(questDir, "logs/NOTES.MD").contentType, "text/markdown; charset=utf-8");
+    assert.equal(
+      readQuestArtifactPreview(questDir, "artifacts/gauntlet-report-1.json").contentType,
+      "application/json; charset=utf-8"
+    );
+    assert.equal(readQuestArtifactPreview(questDir, "logs/run.log").contentType, "text/plain; charset=utf-8");
 
     // Forbidden paths MUST return 403 (lexical check BEFORE existence check)
     for (const forbidden of [

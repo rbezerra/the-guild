@@ -237,6 +237,7 @@ describe("observer/server: HTTP security, static assets, and REST API", () => {
       ["/", "text/html"],
       ["/assets/styles.css", "text/css"],
       ["/assets/viewmodel.js", "application/javascript"],
+      ["/assets/markdown.js", "application/javascript"],
       ["/assets/sprites.js", "application/javascript"],
       ["/assets/app.js", "application/javascript"],
     ];
@@ -247,6 +248,12 @@ describe("observer/server: HTTP security, static assets, and REST API", () => {
       assert.equal(res.headers["x-content-type-options"], "nosniff");
       assert.equal(res.headers["referrer-policy"], "no-referrer");
       assert.ok(String(res.headers["content-security-policy"]).includes("default-src 'self'"));
+      if (assetPath === "/") {
+        assert.ok(res.body.includes('id="drawer-markdown"'));
+      }
+      if (assetPath === "/assets/app.js") {
+        assert.ok(res.body.includes('from "/assets/markdown.js"'));
+      }
     }
 
     // 4. REST API routes

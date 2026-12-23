@@ -14,6 +14,10 @@ import {
   createBattleArenaRenderer,
   renderEmptyTavernFrame,
 } from "/assets/sprites.js";
+import {
+  isMarkdownArtifact,
+  renderMarkdownToFragment,
+} from "/assets/markdown.js";
 
 const ACTIVE_FSM_STATES = new Set([
   "INIT",
@@ -157,7 +161,9 @@ const state = {
     relPath: null,
     absPath: null,
     data: null,
-    showRawJson: false,
+    mode: "raw", // "raw" | "structured" | "markdown"
+    showRaw: false,
+    requestSeq: 0,
     triggerEl: null,
   },
   expandedGoldPersonas: new Set(),
@@ -266,6 +272,7 @@ const dom = {
   artifactsEmpty: document.getElementById("artifacts-empty"),
   artifactsGroups: document.getElementById("artifacts-groups"),
   artifactDrawer: document.getElementById("artifact-drawer"),
+  drawerInner: document.querySelector("#artifact-drawer .drawer-inner"),
   drawerTitle: document.getElementById("drawer-title"),
   drawerSubtitle: document.getElementById("drawer-subtitle"),
   drawerCopyPathBtn: document.getElementById("drawer-copy-path-btn"),
@@ -279,6 +286,7 @@ const dom = {
   drawerStructured: document.getElementById("drawer-structured"),
   drawerRawToggleRow: document.getElementById("drawer-raw-toggle-row"),
   drawerRawToggleBtn: document.getElementById("drawer-raw-toggle-btn"),
+  drawerMarkdown: document.getElementById("drawer-markdown"),
   drawerCodeWrap: document.getElementById("drawer-code-wrap"),
   drawerCode: document.getElementById("drawer-code"),
   shortcutsModal: document.getElementById("shortcuts-modal"),
@@ -1337,8 +1345,6 @@ function setReplaySpeed(speed) {
 function renderStructuredReport(relPath, parsedJson) {
   dom.drawerStructured.replaceChildren();
   if (!parsedJson || typeof parsedJson !== "object") {
-    dom.drawerStructured.classList.add("hidden");
-    dom.drawerRawToggleRow.classList.add("hidden");
     return false;
   }
 
@@ -1388,8 +1394,6 @@ function renderStructuredReport(relPath, parsedJson) {
       dom.drawerStructured.appendChild(table);
     }
 
-    dom.drawerStructured.classList.remove("hidden");
-    dom.drawerRawToggleRow.classList.remove("hidden");
     return true;
   }
 
@@ -1448,39 +1452,78 @@ function renderStructuredReport(relPath, parsedJson) {
       }
     }
 
-    dom.drawerStructured.classList.remove("hidden");
-    dom.drawerRawToggleRow.classList.remove("hidden");
     return true;
   }
 
+  return false;
+}
+
+function syncDrawerViewMode() {
+  if (state.drawer.mode === "markdown") {
+    dom.artifactDrawer.classList.add("drawer-wide");
+    dom.drawerStructured.classList.add("hidden");
+    dom.drawerRawToggleRow.classList.remove("hidden");
+    dom.drawerMarkdown.classList.toggle("hidden", state.drawer.showRaw);
+    dom.drawerCodeWrap.classList.toggle("hidden", !state.drawer.showRaw);
+    dom.drawerRawToggleBtn.textContent = state.drawer.showRaw
+      ? "Show Rendered Markdown"
+      : "Show Raw Markdown";
+    dom.drawerRawToggleBtn.setAttribute("aria-pressed", String(state.drawer.showRaw));
+    return;
+  }
+
+  if (state.drawer.mode === "structured") {
+    dom.artifactDrawer.classList.remove("drawer-wide");
+    dom.drawerStructured.classList.remove("hidden");
+    dom.drawerRawToggleRow.classList.remove("hidden");
+    dom.drawerMarkdown.classList.add("hidden");
+    dom.drawerCodeWrap.classList.toggle("hidden", !state.drawer.showRaw);
+    dom.drawerRawToggleBtn.textContent = state.drawer.showRaw
+      ? "Hide Raw Redacted JSON"
+      : "Show Raw Redacted JSON";
+    dom.drawerRawToggleBtn.setAttribute("aria-pressed", String(state.drawer.showRaw));
+    return;
+  }
+
+  dom.artifactDrawer.classList.remove("drawer-wide");
   dom.drawerStructured.classList.add("hidden");
   dom.drawerRawToggleRow.classList.add("hidden");
-  return false;
+  dom.drawerMarkdown.classList.add("hidden");
+  dom.drawerCodeWrap.classList.remove("hidden");
 }
 
 async function openArtifactPreview(relPath, absPath = null, triggerEl = null) {
   if (!state.selectedQuest?.questId) return;
 
+  const reqId = ++state.drawer.requestSeq;
   state.drawer.relPath = relPath;
   state.drawer.absPath =
     absPath ||
     state.liveSnapshot.artifacts.find((a) => a.relPath === relPath)?.absPath ||
     relPath;
   state.drawer.data = null;
-  state.drawer.showRawJson = false;
+  state.drawer.mode = "raw";
+  state.drawer.showRaw = false;
   state.drawer.triggerEl = triggerEl || document.activeElement;
 
   dom.drawerTitle.textContent = relPath;
   dom.drawerSubtitle.textContent = state.drawer.absPath;
   dom.drawerTruncatedBanner.classList.add("hidden");
   dom.drawerError.classList.add("hidden");
+  dom.drawerStructured.replaceChildren();
+  dom.drawerMarkdown.replaceChildren();
   dom.drawerStructured.classList.add("hidden");
+  dom.drawerMarkdown.classList.add("hidden");
   dom.drawerRawToggleRow.classList.add("hidden");
   dom.drawerCodeWrap.classList.add("hidden");
+  dom.artifactDrawer.classList.remove("drawer-wide");
   dom.drawerLoading.classList.remove("hidden");
 
   if (!dom.artifactDrawer.open) {
     dom.artifactDrawer.showModal();
+  }
+  if (dom.drawerInner) {
+    dom.drawerInner.scrollTop = 0;
   }
 
   const params = new URLSearchParams({ path: relPath });
@@ -1492,6 +1535,10 @@ async function openArtifactPreview(relPath, absPath = null, triggerEl = null) {
   try {
     const res = await fetch(url, { headers: { Accept: "application/json" } });
     const body = await res.json().catch(() => ({}));
+    if (reqId !== state.drawer.requestSeq || !dom.artifactDrawer.open) {
+      return;
+    }
+
     dom.drawerLoading.classList.add("hidden");
 
     if (!res.ok) {
@@ -1517,16 +1564,28 @@ async function openArtifactPreview(relPath, absPath = null, triggerEl = null) {
       dom.drawerTruncatedBanner.classList.remove("hidden");
     }
 
-    const hasStructured = renderStructuredReport(relPath, body.parsedJson);
-    dom.drawerCode.textContent = body.content ?? "";
+    const content = body.content ?? "";
+    dom.drawerCode.textContent = content;
 
-    if (hasStructured) {
-      dom.drawerRawToggleBtn.textContent = "Show Raw Redacted JSON";
-      dom.drawerCodeWrap.classList.add("hidden");
+    if (renderStructuredReport(relPath, body.parsedJson)) {
+      state.drawer.mode = "structured";
+    } else if (isMarkdownArtifact(relPath, body.contentType)) {
+      const frag = renderMarkdownToFragment(content, document);
+      if (frag.childNodes.length === 0) {
+        dom.drawerMarkdown.appendChild(el("p", "md-empty", "Empty Markdown file."));
+      } else {
+        dom.drawerMarkdown.appendChild(frag);
+      }
+      state.drawer.mode = "markdown";
     } else {
-      dom.drawerCodeWrap.classList.remove("hidden");
+      state.drawer.mode = "raw";
     }
+
+    syncDrawerViewMode();
   } catch (err) {
+    if (reqId !== state.drawer.requestSeq || !dom.artifactDrawer.open) {
+      return;
+    }
     dom.drawerLoading.classList.add("hidden");
     dom.drawerErrorTitle.textContent = "Network Error";
     dom.drawerErrorDetail.textContent = err?.message || "Failed to fetch artifact preview.";
@@ -1535,6 +1594,8 @@ async function openArtifactPreview(relPath, absPath = null, triggerEl = null) {
 }
 
 function closeArtifactDrawer() {
+  state.drawer.requestSeq += 1;
+  dom.artifactDrawer.classList.remove("drawer-wide");
   if (dom.artifactDrawer.open) {
     dom.artifactDrawer.close();
   }
@@ -1972,15 +2033,16 @@ function bindControls() {
 
   // Artifact Drawer controls
   dom.drawerCloseBtn.addEventListener("click", closeArtifactDrawer);
+  dom.artifactDrawer.addEventListener("close", () => {
+    state.drawer.requestSeq += 1;
+    dom.artifactDrawer.classList.remove("drawer-wide");
+  });
   dom.drawerCopyPathBtn.addEventListener("click", () =>
     copyText(state.drawer.absPath || state.drawer.relPath || "", "Copied local file path")
   );
   dom.drawerRawToggleBtn.addEventListener("click", () => {
-    state.drawer.showRawJson = !state.drawer.showRawJson;
-    dom.drawerCodeWrap.classList.toggle("hidden", !state.drawer.showRawJson);
-    dom.drawerRawToggleBtn.textContent = state.drawer.showRawJson
-      ? "Hide Raw Redacted JSON"
-      : "Show Raw Redacted JSON";
+    state.drawer.showRaw = !state.drawer.showRaw;
+    syncDrawerViewMode();
   });
 
   // Global keyboard shortcuts
