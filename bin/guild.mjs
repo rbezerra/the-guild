@@ -5,7 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { removeWorktree as defaultRemoveWorktree } from "../src/core/git.mjs";
-import { cleanupDockerContainers, killProcessTree } from "../src/core/process.mjs";
+import {
+  cleanupDockerContainers,
+  killProcessTree,
+  removeDockerContainer,
+} from "../src/core/process.mjs";
 import { withRepoGitLock, writeState } from "../src/core/store.mjs";
 import { runBardCommand } from "../src/commands/bard.mjs";
 import { runDoctorCommand } from "../src/commands/doctor.mjs";
@@ -28,6 +32,9 @@ export const CLI_PARSE_OPTIONS = {
     "worker-effort": { type: "string" },
     worktree: { type: "boolean" },
     "no-worktree": { type: "boolean" },
+    sandbox: { type: "boolean" },
+    "no-sandbox": { type: "boolean" },
+    "sandbox-image": { type: "string" },
     "dry-run": { type: "boolean" },
     "keep-last": { type: "string" },
     "max-age": { type: "string" },
@@ -113,11 +120,11 @@ export function formatHelpText() {
     "The Guild — Agent-Agnostic Software Factory",
     "",
     "Usage:",
-    "  guild doctor [--repo <path-or-name> | --config <path>] [--no-anim] [--verbose]",
-    "  guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--goldfish-concurrency <N>] [--branch <name>] [--with-illusionist] [--with-paladin] [--worktree | --no-worktree] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]",
+    "  guild doctor [--repo <path-or-name> | --config <path>] [--sandbox | --no-sandbox] [--sandbox-image <image>] [--no-anim] [--verbose]",
+    "  guild quest start [--repo <path-or-name> | --config <path>] [--issue <N>] [--lenses <list>] [--goldfish-concurrency <N>] [--branch <name>] [--with-illusionist] [--with-paladin] [--worktree | --no-worktree] [--sandbox | --no-sandbox] [--sandbox-image <image>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--adapter <name>] [--model <name>] [--effort <level>] [--no-anim] [--verbose]",
     "  guild quest revise <quest-id> [--re-audit] [--goldfish-concurrency <N>] [--no-comments] [--no-anim] [--verbose]",
-    "  guild quest approve <quest-id> [--with-paladin] [--worktree | --no-worktree] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]",
-    "  guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--goldfish-concurrency <N>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]",
+    "  guild quest approve <quest-id> [--with-paladin] [--worktree | --no-worktree] [--sandbox | --no-sandbox] [--sandbox-image <image>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]",
+    "  guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--goldfish-concurrency <N>] [--sandbox | --no-sandbox] [--sandbox-image <image>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]",
     "  guild quest status [<quest-id>]",
     "  guild quest abort <quest-id> [--to-base]",
     "  guild gc [--repo <slug>] [--dry-run] [--keep-last <N>] [--max-age <days>] [--logs-max-age <days>] [--archive-max-age <days>] [--no-worktrees] [--json]",
@@ -139,6 +146,7 @@ export function formatHelpText() {
  */
 export function createSignalHandler(signalContext, {
   killTree = killProcessTree,
+  removeContainer = removeDockerContainer,
   cleanupDocker = cleanupDockerContainers,
   removeWorktree = defaultRemoveWorktree,
   flushState = writeState,
@@ -178,6 +186,17 @@ export function createSignalHandler(signalContext, {
       if (pids.length > 0) {
         await Promise.allSettled(pids.map((pid) => killTree(pid)));
       }
+      // Tear down containers BEFORE removing ephemeral worktrees so bind-mount handles are released.
+      const containers = signalContext?.activeContainers
+        ? [...signalContext.activeContainers]
+        : [];
+      if (containers.length > 0) {
+        await Promise.allSettled(containers.map((name) => removeContainer(name)));
+        signalContext.activeContainers.clear();
+      }
+      if (signalContext?.activeQuestId) {
+        await cleanupDocker(signalContext.activeQuestId, { includeStopped: true }).catch(() => {});
+      }
       const worktrees = signalContext?.activeWorktrees ? [...signalContext.activeWorktrees.entries()] : [];
       if (worktrees.length > 0) {
         await Promise.allSettled(
@@ -192,9 +211,6 @@ export function createSignalHandler(signalContext, {
           })
         );
         signalContext.activeWorktrees.clear();
-      }
-      if (signalContext?.activeQuestId) {
-        await cleanupDocker(signalContext.activeQuestId).catch(() => {});
       }
       if (signalContext?.activeQuestDir && signalContext?.activeState) {
         try {
@@ -273,6 +289,7 @@ export async function runGuildCli(argv = process.argv.slice(2), {
 
   const signalContext = {
     activePids: new Set(),
+    activeContainers: new Set(),
     activeWorktrees: new Map(),
     aborted: false,
     abortControllers: new Set(),

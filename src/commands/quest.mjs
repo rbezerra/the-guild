@@ -5,6 +5,7 @@ import { createCliAnimator } from "../cli/animator.mjs";
 import { resolveConfig } from "../config/manifest.mjs";
 import * as defaultGithub from "../core/github.mjs";
 import { safeNotify } from "../core/progress.mjs";
+import { parseSandboxCliFlags } from "../core/sandbox.mjs";
 import { findQuestDir, listQuests, readState } from "../core/store.mjs";
 import { formatGold, summarizeTokenUsage } from "../core/usage.mjs";
 import { MAX_GOLDFISH_CONCURRENCY, isValidGoldfishConcurrency } from "../core/validators.mjs";
@@ -147,6 +148,11 @@ function printQuestDetail(questDir, state, stdout) {
         stdout.write(`Compose Project: ${state.worktree.composeProject}\n`);
       }
     }
+  }
+  if (state.artificerSandbox?.enabled) {
+    stdout.write(
+      `Artificer Sandbox: enabled (${state.artificerSandbox.image ?? "unconfigured"})\n`
+    );
   }
   const concurrencySuffix =
     isValidGoldfishConcurrency(state.goldfishConcurrency) && state.goldfishConcurrency > 1
@@ -364,6 +370,10 @@ export async function runQuestCommand({
     if (!worktreeFlags.ok) {
       return { exitCode: 1 };
     }
+    const sandboxFlags = parseSandboxCliFlags(values, stderr);
+    if (!sandboxFlags.ok) {
+      return { exitCode: 1 };
+    }
     const goldfishConcurrencyFlag = parseGoldfishConcurrencyFlag(values, stderr);
     if (!goldfishConcurrencyFlag.ok) {
       return { exitCode: 1 };
@@ -441,6 +451,8 @@ export async function runQuestCommand({
         workerModel: parallelFlags.workerModel,
         workerEffort: parallelFlags.workerEffort,
         worktree: worktreeFlags.worktree,
+        sandbox: sandboxFlags.sandbox,
+        sandboxImage: sandboxFlags.sandboxImage,
         verbose: Boolean(values.verbose),
         onVerboseLine,
         onProgress: dispatchProgress,
@@ -528,7 +540,7 @@ export async function runQuestCommand({
     const questId = positionals[2];
     if (!questId) {
       stderr.write(
-        "Usage: guild quest approve <quest-id> [--with-paladin] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]\n"
+        "Usage: guild quest approve <quest-id> [--with-paladin] [--worktree | --no-worktree] [--sandbox | --no-sandbox] [--sandbox-image <image>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--no-comments] [--allow-open-checkpoints] [--force] [--no-anim] [--verbose]\n"
       );
       return { exitCode: 1 };
     }
@@ -538,6 +550,10 @@ export async function runQuestCommand({
     }
     const worktreeFlags = parseWorktreeCliFlags(values, stderr);
     if (!worktreeFlags.ok) {
+      return { exitCode: 1 };
+    }
+    const sandboxFlags = parseSandboxCliFlags(values, stderr);
+    if (!sandboxFlags.ok) {
       return { exitCode: 1 };
     }
     const goldfishConcurrencyFlag = parseGoldfishConcurrencyFlag(values, stderr);
@@ -556,6 +572,8 @@ export async function runQuestCommand({
         workerModel: parallelFlags.workerModel,
         workerEffort: parallelFlags.workerEffort,
         worktree: worktreeFlags.worktree,
+        sandbox: sandboxFlags.sandbox,
+        sandboxImage: sandboxFlags.sandboxImage,
         comments: values["no-comments"] ? false : undefined,
         allowOpenCheckpoints: Boolean(values["allow-open-checkpoints"]),
         force: Boolean(values.force),
@@ -586,12 +604,16 @@ export async function runQuestCommand({
     const questId = positionals[2];
     if (!questId) {
       stderr.write(
-        "Usage: guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--goldfish-concurrency <N>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]\n"
+        "Usage: guild quest resume <quest-id> [--adapter <alt>] [--model <name>] [--effort <level>] [--goldfish-concurrency <N>] [--sandbox | --no-sandbox] [--sandbox-image <image>] [--parallel | --no-parallel] [--max-workers <N>] [--worker-model <name>] [--worker-effort <level>] [--grant-retries <N>] [--no-comments] [--no-anim] [--verbose]\n"
       );
       return { exitCode: 1 };
     }
     const parallelFlags = parseParallelCliFlags(values, stderr);
     if (!parallelFlags.ok) {
+      return { exitCode: 1 };
+    }
+    const sandboxFlags = parseSandboxCliFlags(values, stderr);
+    if (!sandboxFlags.ok) {
       return { exitCode: 1 };
     }
     const goldfishConcurrencyFlag = parseGoldfishConcurrencyFlag(values, stderr);
@@ -612,6 +634,8 @@ export async function runQuestCommand({
         maxWorkers: parallelFlags.maxWorkers,
         workerModel: parallelFlags.workerModel,
         workerEffort: parallelFlags.workerEffort,
+        sandbox: sandboxFlags.sandbox,
+        sandboxImage: sandboxFlags.sandboxImage,
         grantRetries: values["grant-retries"] !== undefined ? Number(values["grant-retries"]) : undefined,
         comments: values["no-comments"] ? false : undefined,
         verbose: Boolean(values.verbose),

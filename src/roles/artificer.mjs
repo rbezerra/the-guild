@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { getAdapter } from "../adapters/index.mjs";
 import { resolveRoleModelEffort } from "../config/manifest.mjs";
 import { ensureFreshContextPack } from "../core/context-pack.mjs";
 import {
@@ -127,7 +128,29 @@ function formatWavePlanErrors(errors) {
 
 const MAX_DIFF_STAT_CHARS = 4096;
 
-function writeReadOnlyPromptRefs(questDir, promptInputs, secretValues) {
+function resolveSandboxPromptDir(effective, state, localConfig) {
+  const sandboxCfg = effective?.artificerSandbox ?? null;
+  if (sandboxCfg?.enabled !== true) {
+    return null;
+  }
+  const adapterName = state?.adapter ?? effective?.adapter ?? localConfig?.defaultAdapter ?? "agy";
+  try {
+    const adapter = getAdapter(adapterName, localConfig ?? {});
+    if (adapter.supportsContainerSandbox !== true) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return sandboxCfg.containerPromptDir || "/guild-prompt";
+}
+
+function writeReadOnlyPromptRefs(
+  questDir,
+  promptInputs,
+  secretValues,
+  { containerPromptDir = null } = {}
+) {
   const specRef = writeArtifact(
     questDir,
     "logs/spec-ref.md",
@@ -138,6 +161,21 @@ function writeReadOnlyPromptRefs(questDir, promptInputs, secretValues) {
     "logs/context-pack-ref.md",
     redact(promptInputs.contextPackText, secretValues)
   );
+  const normPromptDir =
+    typeof containerPromptDir === "string" && containerPromptDir.length > 0
+      ? containerPromptDir.replace(/\/+$/, "")
+      : null;
+
+  const specRefPath = normPromptDir ? `${normPromptDir}/spec-ref.md` : specRef.absPath;
+  const contextPackRefPath = normPromptDir
+    ? `${normPromptDir}/context-pack-ref.md`
+    : contextPackRef.absPath;
+
+  const hostRefs = [
+    { hostPath: specRef.absPath, containerPath: specRefPath },
+    { hostPath: contextPackRef.absPath, containerPath: contextPackRefPath },
+  ];
+
   let designRefPath = null;
   if (promptInputs.hasDesign) {
     const designRef = writeArtifact(
@@ -145,14 +183,16 @@ function writeReadOnlyPromptRefs(questDir, promptInputs, secretValues) {
       "logs/design-ref.md",
       redact(promptInputs.designText, secretValues)
     );
-    designRefPath = designRef.absPath;
+    designRefPath = normPromptDir ? `${normPromptDir}/design-ref.md` : designRef.absPath;
+    hostRefs.push({ hostPath: designRef.absPath, containerPath: designRefPath });
   } else {
     fs.rmSync(path.join(questDir, "logs", "design-ref.md"), { force: true });
   }
   return {
-    specRefPath: specRef.absPath,
-    contextPackRefPath: contextPackRef.absPath,
+    specRefPath,
+    contextPackRefPath,
     designRefPath,
+    hostRefs,
   };
 }
 
@@ -427,6 +467,7 @@ export async function runArtificerAttempt({
   const attempt = (state.retryCounts?.artificerAttempts ?? 0) + 1;
   const expectedHeadSha = state.lastCheckpointSha || (await getHeadSha(repoPath, gitOpts));
   const attemptStartMs = Date.now();
+  const sandboxPromptDir = resolveSandboxPromptDir(effective, state, localConfig);
 
   const rawParallel =
     effective?.artificerParallel ??
@@ -665,8 +706,12 @@ export async function runArtificerAttempt({
     }
 
     let assembledPrompt;
+    let readOnlyRefFiles = null;
     if (isSurgicalFix) {
-      const refs = writeReadOnlyPromptRefs(questDir, promptInputs, secretValues);
+      const refs = writeReadOnlyPromptRefs(questDir, promptInputs, secretValues, {
+        containerPromptDir: sandboxPromptDir,
+      });
+      readOnlyRefFiles = refs.hostRefs;
       const changedFiles = await listChangedFiles(repoPath, state.baseSha, expectedHeadSha, gitOpts);
       const rawDiffStat = await getDiffStat(repoPath, state.baseSha, expectedHeadSha, gitOpts);
       const diffStat =
@@ -725,6 +770,7 @@ export async function runArtificerAttempt({
         stage: "IMPLEMENTING",
         attempt,
         promptFile: promptArtifact.absPath,
+        ...(readOnlyRefFiles ? { readOnlyRefFiles } : {}),
         cwd: repoPath,
         permissionMode: "workspace_write",
         timeoutMs: artificerTimeoutMs,
@@ -1643,7 +1689,9 @@ export async function runArtificerAttempt({
   // -------------------------------------------------------------------------
   // Step 3: Bounded parallel wave execution loop
   // -------------------------------------------------------------------------
-  const promptRefs = writeReadOnlyPromptRefs(questDir, promptInputs, secretValues);
+  const promptRefs = writeReadOnlyPromptRefs(questDir, promptInputs, secretValues, {
+    containerPromptDir: sandboxPromptDir,
+  });
   const runtimeDirs = ensureRuntimeDirs(guildRoot);
   const questHash8 = computeStringSha256(state.questId).slice(0, 8);
   const waveSummaries = [];
@@ -1933,6 +1981,7 @@ export async function runArtificerAttempt({
               stage: "IMPLEMENTING",
               attempt,
               promptFile: promptArtifact.absPath,
+              readOnlyRefFiles: promptRefs.hostRefs,
               cwd: worktreePath,
               permissionMode: "workspace_write",
               timeoutMs: workerTimeoutMs,
