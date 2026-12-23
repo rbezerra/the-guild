@@ -2,8 +2,11 @@
 
 - **Issue:** #8 — Evaluate ACP transport (`agy acp`) for structured streaming
 - **Status:** Evaluated — **Deferred for production adoption** (pending live workstation benchmarks)
-- **Evaluated Modules:** `src/adapters/agy.mjs`, `src/core/process.mjs`, `src/core/redactor.mjs`, `src/core/usage.mjs`, `src/core/validators.mjs`, `src/fsm/engine.mjs`, `src/roles/sage.mjs`
-- **Spike & Benchmark Harness:** `tools/acp-client.mjs`, `tools/bench-acp.mjs`, `test/acp-spike.test.mjs`
+- **Evaluated Modules:** [`src/adapters/agy.mjs`](../../src/adapters/agy.mjs), [`src/core/process.mjs`](../../src/core/process.mjs), [`src/core/redactor.mjs`](../../src/core/redactor.mjs), [`src/core/usage.mjs`](../../src/core/usage.mjs), [`src/core/validators.mjs`](../../src/core/validators.mjs), [`src/fsm/engine.mjs`](../../src/fsm/engine.mjs), [`src/roles/sage.mjs`](../../src/roles/sage.mjs)
+- **Spike & Benchmark Harness:** [`tools/acp-client.mjs`](../../tools/acp-client.mjs), [`tools/bench-acp.mjs`](../../tools/bench-acp.mjs), [`test/acp-spike.test.mjs`](../../test/acp-spike.test.mjs)
+- **Post-Evaluation Scope Note:** Drafted in parallel with PR #39 (Issue #7) and PR #40 (Issue #1). This evaluation covers [`src/adapters/agy.mjs`](../../src/adapters/agy.mjs) and [`src/core/process.mjs`](../../src/core/process.mjs) without yet addressing:
+  - [`src/adapters/shared.mjs`](../../src/adapters/shared.mjs) (introduced in PR #40 / Issue #1; currently imported by [`claude.mjs`](../../src/adapters/claude.mjs), [`codex.mjs`](../../src/adapters/codex.mjs), and [`gemini.mjs`](../../src/adapters/gemini.mjs), not yet by [`agy.mjs`](../../src/adapters/agy.mjs)).
+  - [`src/core/sandbox.mjs`](../../src/core/sandbox.mjs) (introduced in PR #39 / Issue #7; runs `workspace_write` Artificer turns in ephemeral `docker run --rm --init` containers using `-i` only for one-shot `stdinText` via `spawnProcess`), so containerized ACP would additionally need bidirectional streaming stdio forwarding, permission/path parity with read-only `.git` masking, and container teardown guarantees on cancel/timeout.
 
 ---
 
