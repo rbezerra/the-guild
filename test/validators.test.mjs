@@ -14,6 +14,7 @@ import {
   ALLOWED_ROLE_OVERRIDE_KEYS,
   ALLOWED_WORKTREE_CLEANUP_MODES,
   DEFAULT_ARTIFICER_PARALLEL,
+  DEFAULT_ARTIFICER_SANDBOX,
   DEFAULT_GOLDFISH_CONCURRENCY,
   DEFAULT_LENSES,
   DEFAULT_PROTECTED_PATHS,
@@ -24,14 +25,17 @@ import {
   HANDOFF_PLACEHOLDER_RE,
   MAX_GOLDFISH_CONCURRENCY,
   RESERVED_COMPOSE_ENV_KEYS,
+  RESERVED_SANDBOX_ENV_KEYS,
   compileGlobMatcher,
   estimateSpecTargetFiles,
   extractFirstH1Heading,
   extractSpecSections,
   findUnresolvedCheckpoints,
   getEffectiveProtectedPaths,
+  hasPosixPathOverlap,
   isForbiddenSecretFile,
   isOwnedPatternTargetingProtected,
+  isValidContainerPosixPath,
   isValidGoldfishConcurrency,
   matchesAnyOwnedPattern,
   normalizeHandoffTargetPath,
@@ -2559,4 +2563,144 @@ test("goldfishConcurrency constants, helper bounds, manifest validation, and loc
       { path: "$.goldfishConcurrency", message: "must be an integer between 1 and 4 or null" },
     ]);
   }
+});
+
+test("artificerSandbox defaults, portable manifest validation, and workstation local validation", () => {
+  assert.equal(DEFAULT_ARTIFICER_SANDBOX.enabled, false);
+  assert.equal(DEFAULT_ARTIFICER_SANDBOX.user, "auto");
+  assert.equal(DEFAULT_ARTIFICER_SANDBOX.containerRepoPath, "/workspace");
+  assert.equal(DEFAULT_ARTIFICER_SANDBOX.containerPromptDir, "/guild-prompt");
+  assert.equal(DEFAULT_ARTIFICER_SANDBOX.pidsLimit, 256);
+  assert.equal(DEFAULT_ARTIFICER_SANDBOX.dropCapabilities, true);
+  assert.ok(RESERVED_SANDBOX_ENV_KEYS.includes("GH_TOKEN"));
+  assert.ok(RESERVED_SANDBOX_ENV_KEYS.includes("GIT_SSH_COMMAND"));
+  assert.ok(RESERVED_SANDBOX_ENV_KEYS.includes("PATH"));
+  assert.ok(RESERVED_SANDBOX_ENV_KEYS.includes("DOCKER_HOST"));
+  assert.equal(isValidContainerPosixPath("/workspace"), true);
+  assert.equal(hasPosixPathOverlap("/workspace", "/workspace/sub"), true);
+  assert.equal(hasPosixPathOverlap("/workspace/sub", "/workspace"), true);
+  assert.equal(hasPosixPathOverlap("/workspace", "/guild-prompt"), false);
+
+  // Valid portable manifest config
+  const validManifest = validateManifest(
+    minimalManifest({
+      artificerSandbox: {
+        enabled: true,
+        image: "ghcr.io/org/agy-sandbox:1.0",
+        containerRepoPath: "/repo/",
+        containerPromptDir: "/prompts/",
+        network: "none",
+        user: "1000:1000",
+        cpus: 2.5,
+        memory: "4g",
+        pidsLimit: 512,
+        readOnlyRootfs: true,
+        dropCapabilities: true,
+        disableAdapterInnerSandbox: true,
+        env: { HOME: "/tmp/custom", NODE_ENV: "test" },
+      },
+    })
+  );
+  assert.equal(validManifest.ok, true, JSON.stringify(validManifest.errors));
+  assert.equal(validManifest.value.artificerSandbox.containerRepoPath, "/repo");
+  assert.equal(validManifest.value.artificerSandbox.containerPromptDir, "/prompts");
+  assert.equal(validManifest.value.artificerSandbox.env.HOME, "/tmp/custom");
+
+  // Portable manifest rejects mounts, passthroughEnv, unknown keys, reserved env (case-insensitively), and overlaps
+  const invalidManifest = validateManifest(
+    minimalManifest({
+      artificerSandbox: {
+        enabled: "yes",
+        image: "-bad image",
+        containerRepoPath: "/workspace",
+        containerPromptDir: "/workspace/prompts",
+        network: "-badnet",
+        user: "-baduser",
+        cpus: 0,
+        memory: "0m",
+        pidsLimit: 4,
+        mounts: [{ source: "/etc", target: "/host-etc" }],
+        passthroughEnv: ["AWS_SECRET_ACCESS_KEY"],
+        unknownField: 123,
+        env: {
+          gh_token: "leak",
+          git_ssh_command: "override",
+          path: "/evil",
+          docker_host: "tcp://evil",
+        },
+      },
+    })
+  );
+  assert.equal(invalidManifest.ok, false);
+  assert.equal(invalidManifest.code, "SCHEMA_VIOLATION");
+  const errPaths = new Set(invalidManifest.errors.map((e) => e.path));
+  assert.ok(errPaths.has("$.artificerSandbox.enabled"));
+  assert.ok(errPaths.has("$.artificerSandbox.image"));
+  assert.ok(errPaths.has("$.artificerSandbox.containerPromptDir"));
+  assert.ok(errPaths.has("$.artificerSandbox.network"));
+  assert.ok(errPaths.has("$.artificerSandbox.user"));
+  assert.ok(errPaths.has("$.artificerSandbox.cpus"));
+  assert.ok(errPaths.has("$.artificerSandbox.memory"));
+  assert.ok(errPaths.has("$.artificerSandbox.pidsLimit"));
+  assert.ok(errPaths.has("$.artificerSandbox.mounts"));
+  assert.ok(errPaths.has("$.artificerSandbox.passthroughEnv"));
+  assert.ok(errPaths.has("$.artificerSandbox.unknownField"));
+  assert.ok(errPaths.has("$.artificerSandbox.env.gh_token"));
+  assert.ok(errPaths.has("$.artificerSandbox.env.git_ssh_command"));
+  assert.ok(errPaths.has("$.artificerSandbox.env.path"));
+  assert.ok(errPaths.has("$.artificerSandbox.env.docker_host"));
+
+  // Valid workstation-local config with mounts, passthroughEnv, per-repo overrides, and containerBinaryPath
+  const validLocal = validateLocalConfig({
+    schemaVersion: 1,
+    adapters: {
+      agy: {
+        binaryPath: "C:\\Tools\\agy.exe",
+        containerBinaryPath: "/usr/local/bin/agy",
+      },
+    },
+    artificerSandbox: {
+      enabled: true,
+      image: "local/agy:latest",
+      passthroughEnv: ["OPENAI_API_KEY"],
+      mounts: [{ source: "./auth", target: "/tmp/auth" }],
+    },
+    repos: {
+      demo: {
+        repoPath: "/repos/demo",
+        artificerSandbox: {
+          enabled: false,
+          mounts: [{ source: "/opt/demo-auth", target: "/opt/auth", readonly: false }],
+        },
+      },
+    },
+  });
+  assert.equal(validLocal.ok, true, JSON.stringify(validLocal.errors));
+  assert.equal(validLocal.value.adapters.agy.containerBinaryPath, "/usr/local/bin/agy");
+  assert.equal(validLocal.value.artificerSandbox.mounts[0].readonly, true);
+  assert.equal(validLocal.value.repos.demo.artificerSandbox.mounts[0].readonly, false);
+
+  // Invalid workstation-local containerBinaryPath, reserved passthroughEnv, and overlapping mounts
+  const invalidLocal = validateLocalConfig({
+    schemaVersion: 1,
+    adapters: {
+      agy: { containerBinaryPath: "C:\\Tools\\agy.exe" },
+    },
+    artificerSandbox: {
+      passthroughEnv: ["GH_TOKEN", "docker_host"],
+      mounts: [
+        { source: "/a,b", target: "/" },
+        { source: "/valid", target: "/opt/a" },
+        { source: "/valid2", target: "/opt/a/nested" },
+      ],
+    },
+  });
+  assert.equal(invalidLocal.ok, false);
+  const localErrPaths = new Set(invalidLocal.errors.map((e) => e.path));
+  assert.ok(localErrPaths.has("$.adapters.agy.containerBinaryPath"));
+  assert.ok(localErrPaths.has("$.artificerSandbox.passthroughEnv[0]"));
+  assert.ok(localErrPaths.has("$.artificerSandbox.passthroughEnv[1]"));
+  assert.ok(localErrPaths.has("$.artificerSandbox.mounts[0].source"));
+  assert.ok(localErrPaths.has("$.artificerSandbox.mounts[0].target"));
+  assert.ok(localErrPaths.has("$.artificerSandbox.mounts[2].target"));
 });

@@ -159,6 +159,7 @@ function stripJsonFence(text) {
 export function createMockAdapter(localConfig = {}) {
   return {
     name: "mock",
+    supportsContainerSandbox: false,
 
     requiredEnvVars() {
       return { passthrough: ["GUILD_MOCK_SCENARIO_FILE"], secret: [] };

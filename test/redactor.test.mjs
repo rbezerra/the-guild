@@ -16,6 +16,7 @@ import {
   spawnProcess,
   createAdapterExec,
   cleanupDockerContainers,
+  removeDockerContainer,
 } from "../src/core/process.mjs";
 
 function makeTempDir(prefix = "guild-sec-test-") {
@@ -419,4 +420,83 @@ test("cleanupDockerContainers removes labeled containers best-effort", async () 
     },
   });
   assert.deepEqual(failSafe, { removed: [] });
+});
+
+test("ensureRuntimeDirs provisions emptyGitMaskDir and 0-byte emptyGitMaskFile and fails closed if tampered", () => {
+  const tmp = makeTempDir("guild-mask-test-");
+  try {
+    const dirs = ensureRuntimeDirs(tmp);
+    assert.ok(fs.lstatSync(dirs.emptyGitMaskDir).isDirectory());
+    assert.deepEqual(fs.readdirSync(dirs.emptyGitMaskDir), []);
+    assert.ok(fs.lstatSync(dirs.emptyGitMaskFile).isFile());
+    assert.equal(fs.lstatSync(dirs.emptyGitMaskFile).size, 0);
+
+    // Non-empty emptyGitMaskDir fails closed
+    fs.writeFileSync(path.join(dirs.emptyGitMaskDir, "tamper.txt"), "x", "utf8");
+    assert.throws(
+      () => ensureRuntimeDirs(tmp),
+      (err) => err?.code === "SANDBOX_INVALID_MASK_ASSET"
+    );
+    fs.rmSync(path.join(dirs.emptyGitMaskDir, "tamper.txt"), { force: true });
+
+    // Non-empty emptyGitMaskFile fails closed
+    fs.writeFileSync(dirs.emptyGitMaskFile, "non-empty", "utf8");
+    assert.throws(
+      () => ensureRuntimeDirs(tmp),
+      (err) => err?.code === "SANDBOX_INVALID_MASK_ASSET"
+    );
+
+    // Symlinked emptyGitMaskDir fails closed
+    fs.rmSync(dirs.emptyGitMaskFile, { force: true });
+    fs.rmSync(dirs.emptyGitMaskDir, { recursive: true, force: true });
+    const dummyDir = path.join(tmp, "dummy-target");
+    fs.mkdirSync(dummyDir, { recursive: true });
+    fs.symlinkSync(
+      dummyDir,
+      dirs.emptyGitMaskDir,
+      process.platform === "win32" ? "junction" : "dir"
+    );
+    assert.throws(
+      () => ensureRuntimeDirs(tmp),
+      (err) => err?.code === "SANDBOX_INVALID_MASK_ASSET"
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cleanupDockerContainers includeStopped uses ps -aq and removeDockerContainer removes named containers best-effort", async () => {
+  const calls = [];
+  const res = await cleanupDockerContainers("quest-789", {
+    includeStopped: true,
+    exec: async ({ command, args }) => {
+      calls.push([command, ...args]);
+      if (args[0] === "ps") {
+        return { exitCode: 0, stdoutText: "stopped1\nrunning2\n", stderrText: "" };
+      }
+      return { exitCode: 0, stdoutText: "stopped1\nrunning2\n", stderrText: "" };
+    },
+  });
+  assert.deepEqual(res, { removed: ["stopped1", "running2"] });
+  assert.deepEqual(calls, [
+    ["docker", "ps", "-aq", "--filter", "label=guild.quest=quest-789"],
+    ["docker", "rm", "-f", "stopped1", "running2"],
+  ]);
+
+  const rmCalls = [];
+  const rmOk = await removeDockerContainer("guild-sbx-12345678-art-abcdef", {
+    exec: async ({ command, args }) => {
+      rmCalls.push([command, ...args]);
+      return { exitCode: 0, timedOut: false, stdoutText: "guild-sbx-12345678-art-abcdef\n", stderrText: "" };
+    },
+  });
+  assert.equal(rmOk.removed, true);
+  assert.deepEqual(rmCalls, [["docker", "rm", "-f", "guild-sbx-12345678-art-abcdef"]]);
+
+  const rmErr = await removeDockerContainer("missing-container", {
+    exec: async () => {
+      throw new Error("daemon offline");
+    },
+  });
+  assert.equal(rmErr.removed, false);
 });
