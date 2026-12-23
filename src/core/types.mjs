@@ -312,6 +312,7 @@
  *   checkoutMode: "in_place" | "worktree",
  *   worktree: WorktreeState | null,
  *   lenses: string[],
+ *   goldfishConcurrency?: number,
  *   baseBranch: string,
  *   branchName: string,
  *   baseSha: string | null,

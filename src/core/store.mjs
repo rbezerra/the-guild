@@ -265,6 +265,7 @@ export function getQuestPaths(guildRoot, repoSlug, issueNumber, questId) {
  *   paladinEnabled?: boolean,
  *   illusionistEnabled?: boolean,
  *   lenses?: string[],
+ *   goldfishConcurrency?: number,
  *   baseBranch: string,
  *   branchName: string,
  *   issueSnapshot: Partial<import("./types.mjs").IssueSnapshot> & { number: number },

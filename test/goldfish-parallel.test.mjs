@@ -248,7 +248,9 @@ describe("Bounded parallel Goldfish lens execution (Issue #4)", () => {
         if (req.role === "goldfish") {
           inFlight += 1;
           peakInFlight = Math.max(peakInFlight, inFlight);
-          await new Promise((r) => setTimeout(r, 15));
+          await new Promise((r) => {
+            setTimeout(r, 15);
+          });
           inFlight -= 1;
           const lens = req.step.replace(/^goldfish-/, "");
           return { resultText: LENS_OUTPUTS[lens], durationMs: 20 };
@@ -347,7 +349,9 @@ describe("Bounded parallel Goldfish lens execution (Issue #4)", () => {
             await bothInitialStarted.promise;
           } else if (lens === "readiness") {
             // readiness runs in slot 2 while zoom-out is still active in slot 1
-            await new Promise((r) => setTimeout(r, 15));
+            await new Promise((r) => {
+              setTimeout(r, 15);
+            });
           }
 
           inFlight -= 1;
@@ -568,7 +572,10 @@ describe("Bounded parallel Goldfish lens execution (Issue #4)", () => {
         if (req.step === "goldfish-readiness") {
           readinessStarted.resolve();
           await new Promise((resolve) => {
-            if (req.signal?.aborted) return resolve();
+            if (req.signal?.aborted) {
+              resolve();
+              return;
+            }
             req.signal?.addEventListener("abort", () => resolve(), { once: true });
           });
           return { status: "aborted", durationMs: 10 };
@@ -637,7 +644,10 @@ describe("Bounded parallel Goldfish lens execution (Issue #4)", () => {
           startedCount += 1;
           if (startedCount === 2) bothStarted.resolve();
           await new Promise((resolve) => {
-            if (req.signal?.aborted) return resolve();
+            if (req.signal?.aborted) {
+              resolve();
+              return;
+            }
             req.signal?.addEventListener("abort", () => resolve(), { once: true });
           });
           // Mutate tracked file AND create ignored .env after abort signal fires
