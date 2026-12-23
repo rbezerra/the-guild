@@ -215,13 +215,14 @@ npm install
 | `npm run test:unit` | `node tools/check.mjs test:unit` | Fast unit-test slice excluding slow FSM/worktree integration suites |
 | `npm test` | `node --test` | Full unit + integration test suite |
 | `npm run check` | `node tools/check.mjs all` | Runs `lint` → `typecheck` → `test:unit` → `test` fail-fast |
+| `npm run ui` | `node bin/guild.mjs ui` | Starts the optional read-only 16-bit RPG Guild Hall Visual Observer (`127.0.0.1:4173`) |
 
 ### Fail-Fast Gauntlet Pipeline & `tools/check.mjs`
 
 `repos/the-guild.json` runs the 4-stage fail-fast Gauntlet pipeline in order (`required: true`, `continueOnFail: false`):
 
 1. **`lint`** (`node tools/check.mjs lint`) — catches syntax errors, undefined identifiers, unused variables, and structural async/Promise bugs in milliseconds.
-2. **`typecheck`** (`node tools/check.mjs typecheck`) — validates JSDoc contracts on opted-in `// @ts-check` core modules (`src/core/types.mjs`, `src/core/store.mjs`, `src/core/github.mjs`, `src/core/usage.mjs`, `src/core/validators.mjs`, `tools/check.mjs`) without emitting JS or requiring a build step.
+2. **`typecheck`** (`node tools/check.mjs typecheck`) — validates JSDoc contracts on all 14 opted-in `// @ts-check` modules (`src/adapters/claude.mjs`, `src/adapters/codex.mjs`, `src/adapters/gemini.mjs`, `src/adapters/index.mjs`, `src/adapters/shared.mjs`, `src/core/github.mjs`, `src/core/sandbox.mjs`, `src/core/store.mjs`, `src/core/types.mjs`, `src/core/usage.mjs`, `src/core/validators.mjs`, `tools/acp-client.mjs`, `tools/bench-acp.mjs`, `tools/check.mjs`) without emitting JS or requiring a build step.
 3. **`test:unit`** (`node tools/check.mjs test:unit`) — deterministically discovers fast unit tests under `test/`, excluding heavy integration suites (`test/fsm*.test.mjs`, `test/artificer-parallel.test.mjs`, `test/worktree-parallel.test.mjs`).
 4. **`test`** (`node --test`) — runs the full test suite only after all fast pre-checks pass.
 

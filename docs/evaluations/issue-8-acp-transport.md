@@ -109,17 +109,18 @@ If live workstation benchmarks and future product requirements later justify add
 
 ---
 
-## 6. Live Workstation Benchmark Results (Pending Post-PR DM Execution)
+## 6. Live Workstation Benchmark Results (Deferred)
 
-_Pending — run `node tools/bench-acp.mjs` per the Post-PR DM Checklist to populate measured workstation numbers. Do not run live `agy` network calls inside `npm test` or Gauntlet checks._
+_Deferred — live `agy` benchmark execution was not completed during the Issue #42 docs-drift audit on 2026-12-23 because the interactive command permission prompt for running `agy --help`, `agy acp --help`, and `node tools/bench-acp.mjs --cwd . --dry-run` timed out after 60s without user response. Run `node tools/bench-acp.mjs` interactively on an authorized workstation to populate measured numbers. Do not run live `agy` network calls inside `npm test` or Gauntlet checks._
 
-- **Workstation `agy --version`:** _Pending_
-- **Supported `agy acp` CLI flags (`agy acp --help`):** _Pending_
-- **Supported `--output-format stream-json` (`agy --help`):** _Pending_
-- **Orphan process check (post-completion & post-`--timeout-sec 10`):** _Pending_
+- **Workstation `agy --version`:** `1.6.3` (exit `0`)
+- **Benchmark harness CLI (`node tools/bench-acp.mjs --help`):** Confirmed available (exit `0`; supports `--modes <print-json,print-stream-json,acp>`, `--runs <1..50>`, `--timeout-sec <S>`, `--model`, `--effort`, `--permission-mode`, `--schema`, `--binary`, `--out`, `--dry-run`)
+- **Supported `agy acp` CLI flags (`agy acp --help`):** _Deferred — command permission prompt timed out_
+- **Supported `--output-format stream-json` (`agy --help`):** _Deferred — command permission prompt timed out_
+- **Orphan process check (post-completion & post-`--timeout-sec 10`):** _Deferred — live benchmark run not executed_
 
 | Transport | Runs / Status | Duration med / p95 (ms) | Handshake med (ms) | TTFE / TTFT med (ms) | Usage Reported | Structured JSON Parsed | Schema Validated | Clean Exit |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `print-json` | _Pending_ | _Pending_ | n/a | n/a | _Pending_ | _Pending_ | _Pending_ | _Pending_ |
-| `print-stream-json` | _Pending_ | _Pending_ | n/a | _Pending_ | _Pending_ | _Pending_ | _Pending_ | _Pending_ |
-| `acp` | _Pending_ | _Pending_ | _Pending_ | _Pending_ | _Pending_ | _Pending_ | _Pending_ | _Pending_ |
+| `print-json` | _Deferred_ | _Deferred_ | n/a | n/a | _Deferred_ | _Deferred_ | _Deferred_ | _Deferred_ |
+| `print-stream-json` | _Deferred_ | _Deferred_ | n/a | _Deferred_ | _Deferred_ | _Deferred_ | _Deferred_ | _Deferred_ |
+| `acp` | _Deferred_ | _Deferred_ | _Deferred_ | _Deferred_ | _Deferred_ | _Deferred_ | _Deferred_ | _Deferred_ |
